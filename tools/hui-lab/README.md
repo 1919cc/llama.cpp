@@ -1,6 +1,8 @@
 # hui-lab：端侧测速与验证（本地 8845 + QDC）
 
-原 `hexagon-lab`，后放在 EdgeAgent/validation，现归入引擎仓库 `llama.cpp_hui`（`hui_infer` 分支）的 `tools/hui-lab/`。数值一致性工具（logit-cmp、kvdiff）在 `tools/hui-debug/`，App 里的引擎 JNI 在 `tools/hui-jni/`。
+原 `hexagon-lab`，后放在 EdgeAgent/validation，现归入引擎仓库 `llama.cpp_hui`（`hui_infer` 分支）的 `tools/hui-lab/`。数值一致性工具（logit-cmp、kvdiff）在 `tools/hui-debug/`，App 里的引擎 JNI 在 `tools/hui-jni/`。实测数据和报告只保存在本地，不入库。
+
+门控测速：`bench_gate.py` 用 llama-bench（随机 token），`completion_gate.py` 用 `prompts/` 里的真实提示跑 llama-completion（同样的满频门控，报告 prefill / decode）。MoE 专家缓存类优化要用后者：随机 token 的路由和真实文本不同。
 
 日常优化用本地 SM8845。需要目标芯片的数据时，用同一个包、同一条命令在 QDC 真机上运行，再用 `compare` 对比。
 
