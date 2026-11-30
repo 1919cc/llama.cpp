@@ -115,7 +115,54 @@ struct htp_glu_context {
     const size_t dst_row_size_aligned  = gctx->dst_row_size_aligned;   \
     const int    nc                    = gctx->nc;
 
-// swiglu(x) = x1 * sigmoid(x0)
+static inline void hvx_swiglu_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
+    assert((unsigned long) dst  % 128 == 0);
+    assert((unsigned long) src0 % 128 == 0);
+    assert((unsigned long) src1 % 128 == 0);
+
+    HVX_Vector * restrict vdst        = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;
+    const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;
+
+    const uint32_t epv  = 128 / sizeof(float);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+
+    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+
+    uint32_t i = 0;
+
+    // 2-way interleaved without inner exit branches so VLIW scheduler dual-issues and hides FP latency
+    for (; i + 1 < nvec; i += 2) {
+        HVX_Vector x0   = vsrc0[i + 0];
+        HVX_Vector x1   = vsrc0[i + 1];
+        HVX_Vector g0   = vsrc1[i + 0];
+        HVX_Vector g1   = vsrc1[i + 1];
+        HVX_Vector sig0 = hvx_vec_fast_sigmoid_f32_guard_2it(x0, v_one, v_max_exp, v_min_exp);
+        HVX_Vector sig1 = hvx_vec_fast_sigmoid_f32_guard_2it(x1, v_one, v_max_exp, v_min_exp);
+        vdst[i + 0]     = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x0, sig0), g0);
+        vdst[i + 1]     = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x1, sig1), g1);
+    }
+    if (i < nvec) {
+        HVX_Vector x   = vsrc0[i];
+        HVX_Vector g   = vsrc1[i];
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard_2it(x, v_one, v_max_exp, v_min_exp);
+        vdst[i]        = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, sig), g);
+        i++;
+    }
+
+    if (nloe) {
+        HVX_Vector x   = vsrc0[i];
+        HVX_Vector g   = vsrc1[i];
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard_2it(x, v_one, v_max_exp, v_min_exp);
+        HVX_Vector res = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, sig), g);
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), res);
+    }
+}
+
+// swiglu(x, g) = x * sigmoid(x) * g
 static void swiglu_f32(const float * restrict src0,
                                                  const float * restrict src1,
                                                  float * restrict dst,
@@ -128,8 +175,7 @@ static void swiglu_f32(const float * restrict src0,
         const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
         uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        hvx_sigmoid_f32_aa(dst_ptr, src0_ptr, nc);
-        hvx_mul_mul_f32_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        hvx_swiglu_f32_aa(dst_ptr, src0_ptr, src1_ptr, nc);
     }
 }
 
@@ -240,24 +286,37 @@ static inline void hvx_geglu_f32_aa(uint8_t * restrict dst, const uint8_t * rest
 
     uint32_t i = 0;
 
-    _Pragma("unroll(4)")
-    for (; i < nvec; i++) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
+    for (; i + 1 < nvec; i += 2) {
+        HVX_Vector x0     = vsrc0[i + 0];
+        HVX_Vector x1     = vsrc0[i + 1];
+        HVX_Vector g0     = vsrc1[i + 0];
+        HVX_Vector g1     = vsrc1[i + 1];
 
-        HVX_Vector x2 = hvx_vec_mul_f32_f32(x, x);
-        HVX_Vector coef = hvx_vec_mul_f32_f32(x2, v_coef_a_times_sqrt);
-        coef = hvx_vec_add_f32_f32(coef, v_sqrt_2_pi);
-        HVX_Vector inner = hvx_vec_mul_f32_f32(x, coef);
+        HVX_Vector x2_0   = hvx_vec_mul_f32_f32(x0, x0);
+        HVX_Vector x2_1   = hvx_vec_mul_f32_f32(x1, x1);
+        HVX_Vector c0     = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x2_0, v_coef_a_times_sqrt), v_sqrt_2_pi);
+        HVX_Vector c1     = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x2_1, v_coef_a_times_sqrt), v_sqrt_2_pi);
+        HVX_Vector in0    = hvx_vec_mul_f32_f32(x0, c0);
+        HVX_Vector in1    = hvx_vec_mul_f32_f32(x1, c1);
+        HVX_Vector y2_0   = hvx_vec_add_f32_f32(in0, in0);
+        HVX_Vector y2_1   = hvx_vec_add_f32_f32(in1, in1);
 
-        // y2 = 2 * inner = inner + inner
-        HVX_Vector y2 = hvx_vec_add_f32_f32(inner, inner);
+        HVX_Vector sig0   = hvx_vec_fast_sigmoid_f32_guard_2it(y2_0, v_one, v_max_exp, v_min_exp);
+        HVX_Vector sig1   = hvx_vec_fast_sigmoid_f32_guard_2it(y2_1, v_one, v_max_exp, v_min_exp);
 
-        // Fast sigmoid approximation (2 iterations)
-        HVX_Vector sig2y = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
-
-        HVX_Vector gelu_x = hvx_vec_mul_f32_f32(x, sig2y);
-        vdst[i] = hvx_vec_mul_f32_f32(gelu_x, g);
+        vdst[i + 0]       = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x0, sig0), g0);
+        vdst[i + 1]       = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x1, sig1), g1);
+    }
+    if (i < nvec) {
+        HVX_Vector x      = vsrc0[i];
+        HVX_Vector g      = vsrc1[i];
+        HVX_Vector x2     = hvx_vec_mul_f32_f32(x, x);
+        HVX_Vector coef   = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x2, v_coef_a_times_sqrt), v_sqrt_2_pi);
+        HVX_Vector inner  = hvx_vec_mul_f32_f32(x, coef);
+        HVX_Vector y2     = hvx_vec_add_f32_f32(inner, inner);
+        HVX_Vector sig2y  = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
+        vdst[i]           = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, sig2y), g);
+        i++;
     }
 
     if (nloe) {
