@@ -14,6 +14,9 @@
 #define IEEE_VSF_MIMPMASK (0x800000)
 
 static inline HVX_Vector hvx_vec_truncate_f32(HVX_Vector in_vec) {
+#if __HVX_ARCH__ >= 73
+    return Q6_Vw_equals_Vsf(in_vec);
+#else
     HVX_Vector mask_mant_v  = Q6_V_vsplat_R(IEEE_VSF_MANTMASK);
     HVX_Vector mask_impl_v  = Q6_V_vsplat_R(IEEE_VSF_MIMPMASK);
     HVX_Vector const_zero_v = Q6_V_vzero();
@@ -40,9 +43,22 @@ static inline HVX_Vector hvx_vec_truncate_f32(HVX_Vector in_vec) {
     vout = Q6_V_vmux_QVV(q_negative, neg_vout, vout);  // handle negatives
 
     return (vout);
+#endif
 }
 
 static inline HVX_Vector hvx_vec_floor_f32(HVX_Vector in_vec) {
+#if __HVX_ARCH__ >= 73
+    const HVX_Vector v_max_int = Q6_V_vsplat_R(0x4b000000); // 2^23 = 8388608.0f
+    const HVX_Vector v_one     = Q6_V_vsplat_R(0x3f800000); // 1.0f
+    const HVX_Vector v_abs     = hvx_vec_abs_f32(in_vec);
+
+    HVX_Vector     t      = Q6_Vsf_equals_Vw(Q6_Vw_equals_Vsf(in_vec));
+    HVX_Vector     t_m1   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(t, v_one));
+    HVX_VectorPred q_gt   = Q6_Q_vcmp_gt_VsfVsf(t, in_vec);
+    HVX_Vector     fl_sm  = Q6_V_vmux_QVV(q_gt, t_m1, t);
+    HVX_VectorPred q_huge = Q6_Q_vcmp_gt_VsfVsf(v_max_int, v_abs);
+    return Q6_V_vmux_QVV(q_huge, fl_sm, in_vec);
+#else
     HVX_Vector mask_mant_v    = Q6_V_vsplat_R(IEEE_VSF_MANTMASK);
     HVX_Vector mask_impl_v    = Q6_V_vsplat_R(IEEE_VSF_MIMPMASK);
     HVX_Vector const_mnlen_v  = Q6_V_vsplat_R(IEEE_VSF_MANTLEN);
@@ -59,22 +75,6 @@ static inline HVX_Vector hvx_vec_floor_f32(HVX_Vector in_vec) {
     HVX_VectorPred q_expltmn    = Q6_Q_vcmp_gt_VwVw(const_mnlen_v, expval_v);
     HVX_VectorPred q_negexp_pos = Q6_Q_vcmp_gtand_QVwVw(q_negexp, in_vec, const_zero_v);
     HVX_VectorPred q_negexp_neg = Q6_Q_vcmp_gtand_QVwVw(q_negexp, const_zero_v, in_vec);
-
-    // if expval < 0 (q_negexp)         // <0, floor is 0
-    //    if vin > 0
-    //       floor = 0
-    //    if vin < 0
-    //       floor = -1
-    // if expval < mant_len (q_expltmn) // >0, but fraction may exist
-    //    get sign (q_negative)
-    //    mask >> expval                // fraction bits to mask off
-    //    vout = ~(mask)                // apply mask to remove fraction
-    //    if (qneg)                     // negative floor is one less (more, sign bit for neg)
-    //      vout += ((impl_mask) >> expval)
-    //    if (mask && vin)
-    //      vout = vin
-    // else                             // already an integer
-    //    ;                             // no change
 
     // compute floor
     mask_mant_v >>= expval_v;
@@ -95,6 +95,7 @@ static inline HVX_Vector hvx_vec_floor_f32(HVX_Vector in_vec) {
     vout = Q6_V_vmux_QVV(q_negexp_neg, const_negone_v, vout);  // expval<0 x<0 -> -1
 
     return vout;
+#endif
 }
 
 // ceil(x) = -floor(-x); keep +-0 as is since floor(-0) returns -1
