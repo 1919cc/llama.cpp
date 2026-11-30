@@ -158,7 +158,7 @@ static u32vec opt_pmu_evt { 0x3, 0x111, 0x100, 0x105, 0x240, 0x256, 0x7D, 0x8C }
 int    opt_opbatch   = 2048; // max number of ops in a batch
 int    opt_opqueue   = 8;    // max number of pending batches
 int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
-int    opt_oppoll    = 0;    // polling for batch completions
+int    opt_oppoll    = 2;    // polling for batch completions: 0 = block, 1 = spin, 2 = hybrid spin-then-block
 int    opt_opfusion  = 1;    // enable/disable op fusion
 int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
 
@@ -1849,14 +1849,25 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         // Read response packet from queue
-        const uint32_t timeo = opt_oppoll ? 0 : DSPQUEUE_TIMEOUT;
-
+        // Hybrid mode (opt_oppoll == 2) spins briefly to avoid FastRPC interrupt wake latency
+        // on decode/prefill bursts, then falls back to blocking sleep if idle/long.
         const int64_t t_wait_start = ggml_time_us();
+        constexpr int64_t hybrid_spin_us = 200000; // 200 ms: covers decode and prefill bursts without indefinite spin
+        uint32_t timeo = (opt_oppoll == 0) ? DSPQUEUE_TIMEOUT : 0;
+
         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
         while (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
+            const int64_t elapsed = ggml_time_us() - t_wait_start;
             // a lost response must not spin forever
-            if (ggml_time_us() - t_wait_start > 120 * 1000000LL) {
+            if (elapsed > 120 * 1000000LL) {
                 GGML_ABORT("ggml-hex: %s no response from DSP for 120 s (seq %u of %u)\n", this->c_name(), (unsigned) this->batch_rsp_seq, (unsigned) this->batch_req_seq);
+            }
+            if (opt_oppoll == 2 && elapsed >= hybrid_spin_us) {
+                timeo = DSPQUEUE_TIMEOUT;
+            } else if (timeo == 0) {
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
             }
             err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
         }
