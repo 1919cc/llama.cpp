@@ -449,3 +449,56 @@ App 用的配置没有回归。命令行默认配置 decode 慢 8%：图和分�
 | Gemma 4 E2B Q4_0 | decode（tg128） | 27.68 tok/s | 29.22 tok/s（主机缓冲关闭，#16） | 1.06× | 未达成 |
 
 下一步：decode 是剩下的主要差距，按上表从「HVX 矩阵向量乘的带宽利用率」和「输出层」开始，每项单独门控实测；其余模型（E4B、12B、27B、MoE）的门控基线随后逐个补齐。
+
+
+## 10. SM8975 (Snapdragon 8 Elite Gen 6) 架构画像、优化与 QDC 实测
+
+### 10.1 SM8975 真机硬件特征（QDC `c4fef9df` / `3fdd5511`）
+
+- **Hexagon NPU v85**：`threads=10, hvx=8, hmx=1, vtcm=12 MB, DMA64`，实测主频 **2.304 GHz**（相比 SM8845 v81：HVX +33%、VTCM +50%）；冷权重 DRAM 读取带宽实测 **66–76 GB/s**（Q6_K 417 MB 输出头 72–76 GB/s），SLC 命中时 `ADD` 可达 **114.5 GB/s**。
+- **Oryon Gen 4 CPU（3+3+2 三丛集拓扑）**：`cpu0-2` @ 3.744 GHz、`cpu3-5` @ 4.032 GHz、`cpu6-7` @ **5.011 GHz**。ISA 暴露 `sve sve2 svei8mm svebf16 sme smei8i32 smef16f32 smeb16f32 smef32f32`（SME VL=64B，`smidr_el1=0x51006000`），**不含 `sme2`**。
+- **Adreno 850 GPU**：OpenCL 3.0（实测 `LFM2-350M` pp512 `5,667 t/s`、tg128 `51.4 t/s`，远低于 HTP0）。
+
+### 10.2 优化改动与真机证伪
+
+| 项目 | 位置 | 说明 |
+|---|---|---|
+| Host-DSP 自适应混合自旋 (`opt_oppoll=2`) | `ggml-hexagon.cpp` | 默认以 ARM64 `yield` 自旋最多 200 ms 覆盖 decode/prefill 突发（消除 1.8–3.3 ms FastRPC 唤醒开销），超时自动回退 `DSPQUEUE_TIMEOUT` 休眠；显式 `OPPOLL=0/1` 行为不变 |
+| v73+ 硬件 `truncate` / `floor` | `htp/hvx-floor.h` | `__HVX_ARCH__ >= 73` 用单周期 `Q6_Vw_equals_Vsf` 替代 13/25 指令软件位操作，加速 `SWIGLU`/`GEGLU`/`ROPE`/`EXP`/`SOFT_MAX` |
+| 单遍 2-Way 交错 `SWIGLU` / `GEGLU` + 精简 Sigmoid | `htp/glu-ops.c`, `htp/hvx-sigmoid.h` | `swiglu_f32` 单遍融合 + 显式 `i += 2` 单基本块交错消除分支屏障；合并 `0.5 * log2(e)` 常量并移除死代码 |
+| FlashAttention Softmax 3 阶 Minimax `exp2_f16` + 融合扫描 | `htp/hvx-exp.h`, `htp/flash-attn-ops.c` | `exp2_f16` 从 6 阶降至 3 阶（全部 `[-24,0]` 有限 FP16 输入 <= 1 ULP）；外提 GQA `fastdiv` 并融合 S 解码与 Mask/rowmax（`FLASH_ATTN_EXT` 加速 4.1–6.9%） |
+| HMX Prefill 跨权重连续流水线 | `htp/matmul-ops.c` (`hmx_mm_nx_2d_f32`) | 统一 `n_weights` 全局分块流水线，消除 Q/K/V 与 Gate/Up 间 HMX 排空与冷启动（`MUL_MAT_NX` 加速 4.5–4.7%） |
+| HVX Decode 跨矩阵 / 跨 MoE 专家连续 DMA | `htp/matmul-ops.c` (`hvx_mm_nx_2d_tiled`, `hvx_mv_id_tiled`) | 消除矩阵与 MoE 活跃专家切换时的 DMA 队列排空气泡 |
+| 预取深度上限 `16 -> 32` | `htp/matmul-ops.h`, `htp-kparams.cpp` | 释放 SM8975 12 MB VTCM 与 256 槽 DMA 环容量（8 MB VTCM 设备自动回退至 16） |
+| **已回退实验**：DSP `-O3` & `GGML_CPU_KLEIDIAI=ON` | 实测证伪 | `-O3` 撑爆 32 KB L1 I-Cache 且破坏 VLIW 调度（Qwen3.5 pp512 -15%）；SM8975 无 `sme2` 导致 KleidiAI Q4_0 回退 NEON 慢 21–27%，两者均已回退 |
+
+### 10.3 QDC SM8975 实测对比（`-p 512 -n 128 -r 3 -fa 1 -ngl 99 -dev HTP0 -t 4`，Thermal Status 0）
+
+| 模型 | 测试 | 基线默认 (`OPPOLL=0`) | 基线轮询 (`OPPOLL=1`) | 优化版默认 (`OPPOLL=2`) | 相对基线默认 | 相对 `OPPOLL=1` |
+|---|---|---:|---:|---:|---:|---:|
+| LFM2-350M Q4_0 | pp512 | 10,662.09 | 11,549.83 | **12,520.06 – 13,050.95** | **+17.4% ~ +22.4%** | **+8.4% ~ +13.0%** |
+| LFM2-350M Q4_0 | tg128 | 183.54 | 225.51 | **225.73** | **+23.0%** | **+0.1%** |
+| MiniCPM5-1B Q4_K_M | pp512 | 5,945.86 | 6,420.95 | **6,797.88** | **+14.3%** | **+5.9%** |
+| MiniCPM5-1B Q4_K_M | tg128 | 85.73 | 102.39 | **104.16** | **+21.5%** | **+1.7%** |
+| Qwen3.5-2B Q4_0 | pp512 | 3,204.06 | 3,212.41 | **3,197.89** | -0.2% | -0.5% |
+| Qwen3.5-2B Q4_0 | tg128 | 43.81 | 47.70 | **50.85** | **+16.1%** | **+6.6%** |
+| Gemma 4 E2B QAT Q4_0 | pp512 | 5,416.42 | 5,852.25 | **5,992.27** | **+10.6%** | **+2.4%** |
+| Gemma 4 E2B QAT Q4_0 | tg128 | 37.47 | 42.92 | **42.25 – 43.69** | **+12.8% ~ +16.6%** | -1.6% ~ +1.8% |
+| Gemma 4 E4B QAT Q4_0 | pp512 | 2,085.54 | 2,117.34 | **2,208.66** | **+5.9%** | **+4.3%** |
+| Gemma 4 E4B QAT Q4_0 | tg128 | 20.75 | 22.31 | **22.93** | **+10.5%** | **+2.8%** |
+
+**SM8975 CPU 3+3+2 亲和性实测**（`LFM2-350M-Q4_0`, `-ngl 0`, `--cpu-strict 1`）：`-t 8 -C 0xFF` 最快（pp512 `2,236.7`, tg128 `302.5`）；`-t 4 -C 0xF0`（2 Prime + 2 Mid）decode 即达 `297.3`（98.3% 峰值）；避免使用不含 Prime 核的 `0x3F`（慢 20%）。
+
+### 10.4 与高通官方 QNN / GENIE / AI Hub `v0.67.0` 基线对照（仅公开可验证数据）
+
+直接提取自 `qualcomm/ai-hub-models` (`v0.67.0`, QAIRT 2.51 / GenieX v0.11.0 `perf.yaml`)；截至目前高通 AI Hub 覆盖至 Galaxy S25 (SM8750, v79) 与 Galaxy S26 (SM8850, v81)，尚未发布 SM8975 逐模型数据：
+
+| 模型（量化） | QAIHub S25 (`v79`) | QAIHub S26 (`v81`) | SM8975 优化前 (`OPPOLL=0`) | SM8975 优化后 (`OPPOLL=2`) | 相对 S26 官方 AI Hub |
+|---|---:|---:|---:|---:|---:|
+| Gemma 4 E2B-it (`Q4_0`, `ctx=512`) | `3,724.5 / 29.09` | `4,668.0 / 35.51` | `5,416.4 / 37.47` | **`5,992.3 / 43.69`** | **+28.4% / +23.0%** |
+| Gemma 4 E4B-it (`Q4_0`, `ctx=512`) | `1,376.7 / 15.03` | `1,545.4 / 18.64` | `2,085.5 / 20.75` | **`2,208.7 / 22.93`** | **+42.9% / +23.0%** |
+| Qwen3.5-2B (`Q4_0`, `ctx=512`) | `1,932.1 / 32.72` | `2,697.3 / 41.19` | `3,204.1 / 43.81` | **`3,197.9 / 50.85`** | **+18.6% / +23.5%** |
+
+同机（Galaxy S26, SM8850, `v0.67.0`）原生 QNN (`GENIE` / `GENIEX_QAIRT`, `W4A16`) vs `GENIEX_LLAMACPP` (`Q4_0`) 参考：`Qwen3-1.7B` (`ctx=512`) 下 `GENIEX_QAIRT` 为 `3,428.7 / 42.81`，`GENIEX_LLAMACPP` 为 `3,067.3 / 49.14`（decode 反超 +14.8%），`GENIE` (`ctx=4096`) 为 `1,245.3 / 58.30`；`Qwen3-4B` (`ctx=512`) 下 `GENIEX_QAIRT` 为 `1,932.9 / 23.44`，`GENIEX_LLAMACPP` 为 `922.6 / 21.93`；`Llama-3.2-1B / 3B` (`GENIE`, `ctx=4096`) 为 `1,626 / 65.24` 与 `775.8 / 28.17`。
+
+**验证**：全量构建（含 `v73/v75/v79/v81/v85` 五套 HTP skel）`-Wall -Werror` 通过；SM8975 `test-backend-ops -b HTP0`：`MUL_MAT_ID` 1170/1170、`ROPE` 297/297、`SOFT_MAX` 106/106、`SWIGLU` 24/24、`GEGLU` 24/24、`SIGMOID` 5/5、`SILU` 4/4、`EXP` 4/4、`TANH` 4/4 全部通过；`FLASH_ATTN_EXT` 3306/3308（与基线完全一致）。
