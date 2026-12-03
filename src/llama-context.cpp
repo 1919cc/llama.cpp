@@ -4,6 +4,7 @@
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
+#include "llama-hot-experts.h"
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
@@ -2159,6 +2160,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
     }
+
+    // between graph computes: observe prompt context for hot-expert prediction and prefill-to-decode warm-start
+    if (batch_inp.n_embd == 0) {
+        std::vector<llama_token> batch_toks;
+        batch_toks.reserve(batch_inp.tokens.size());
+        for (const auto & t : batch_inp.tokens) {
+            batch_toks.push_back(t.id);
+        }
+        llama_hot_experts_observe_batch(model, batch_toks.data(), (int32_t) batch_toks.size());
+    }
+    llama_hot_experts_maintain();
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
