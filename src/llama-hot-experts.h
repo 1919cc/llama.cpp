@@ -1,24 +1,21 @@
 #pragma once
 
 #include "ggml.h"
+#include "llama.h"
 
 struct llama_model;
 
-// Hot experts on the accelerator (LLAMA_HOT_EXPERTS_MB=<n>, LLAMA_HOT_EXPERTS_PROFILE=<file>).
+// Hot experts on the accelerator (LLAMA_HOT_EXPERTS_MB=<n>).
 //
-// A MoE whose routed experts stay mmap-ed in host memory computes all of them on the CPU while the accelerator that
-// runs the dense part of the layer waits. The experts are picked with a strong skew (Inkling 2 Mini: the top 8% of
-// the experts take half of the selections), so the most used ones are copied once into a bank on the device of
-// their layer, up to n MB: the device computes the selected hot experts while the CPU computes the others, and the
-// two partial results are added (each side reads the other's experts as id -1, which both backends compute as zero).
+// Expert ranking sources (combinable):
+// 1. Static profile: LLAMA_HOT_EXPERTS_PROFILE=<trace.bin> (from LLAMA_EXPERT_TRACE).
+// 2. Small-model context predictor: LLAMA_HOT_EXPERTS_CTX_MODEL=<embd.gguf> +
+//    LLAMA_HOT_EXPERTS_PREDICTOR=<model.hep> encodes incoming prompt context with a
+//    lightweight CPU embedding model and predicts per-layer hot experts before decode.
+// 3. Prefill-observed context fusion: LLAMA_HOT_EXPERTS_PREFILL_WARM=1 fuses empirical
+//    prefill routing counts with the predictor prior at the prefill-to-decode boundary.
 //
-// The experts are ranked by their selections in a routing profile, a trace written by LLAMA_EXPERT_TRACE on a
-// representative run. With LLAMA_HOT_EXPERTS_PERIOD=<n> the bank also follows the conversation, swapping hot experts
-// that fall out of use for the busiest cold ones every n tokens (Strata's adaptive expert cache; off by default, it
-// measured no gain on the PLR110). Layers that share their expert tensors (the loop passes of Inkling 2 Mini) share
-// one bank.
-// The bank shrinks to leave LLAMA_HOT_EXPERTS_RESERVE_MB (default 3584) of the available memory free for the compute
-// buffers, the KV cache and the device's reserve. No-op when the variables are unset.
+// Prediction only controls placement/prefetch; the exact main router always runs (0 accuracy loss).
 
 // the expert ids of the hot (on the device) and cold (in host memory) part of a layer, from its selected experts
 struct llama_hot_experts_ids {
@@ -26,8 +23,11 @@ struct llama_hot_experts_ids {
     ggml_tensor * cold = nullptr; // [n_expert_used, n_tokens] the selected expert, -1 if hot
 };
 
+// observes an incoming batch before graph compute: runs context predictor on prompts and
+// triggers prefill-to-decode bank promotion when transitioning into generation
+void llama_hot_experts_observe_batch(const llama_model & model, const llama_token * tokens, int32_t n_tokens);
+
 // splits the selected experts of layer il between its bank and host memory; empty ids if the layer has no hot experts
-// in generation it also adds the op that counts the selections for the adaptation
 llama_hot_experts_ids llama_hot_experts_split(ggml_context * ctx, ggml_cgraph * gf, const llama_model & model, int il, ggml_tensor * selected);
 
 // adapts the banks to the conversation (LLAMA_HOT_EXPERTS_PERIOD tokens, LLAMA_HOT_EXPERTS_SWAPS experts per step):

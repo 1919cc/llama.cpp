@@ -2149,7 +2149,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    // between graph computes: the hot expert banks follow the conversation (see llama-hot-experts.h)
+    // between graph computes: observe prompt context for hot-expert prediction and prefill-to-decode warm-start
+    if (batch_inp.n_embd == 0) {
+        std::vector<llama_token> batch_toks;
+        batch_toks.reserve(batch_inp.tokens.size());
+        for (const auto & t : batch_inp.tokens) {
+            batch_toks.push_back(t.id);
+        }
+        llama_hot_experts_observe_batch(model, batch_toks.data(), (int32_t) batch_toks.size());
+    }
     llama_hot_experts_maintain();
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
