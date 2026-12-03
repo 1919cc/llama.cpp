@@ -2454,6 +2454,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
+        if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && logits->op == GGML_OP_MUL_MAT) {
+            ggml_prec_set_acc(logits, GGML_PREC_F32); // wrong output with the router on Hexagon HMX
+        }
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
