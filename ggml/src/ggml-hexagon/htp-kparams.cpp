@@ -708,6 +708,11 @@ static bool htp_matmul_is_hmx_eligible(
         return false;
     }
 
+    // F32 weights that ask for F32 precision (Inkling 2 MoE router) gave wrong results with FP16 HMX on v85: use HVX
+    if (src0->type == GGML_TYPE_F32 && dst && ggml_prec_get_acc(dst) == GGML_PREC_F32) {
+        return false;
+    }
+
     const int m = is_matmul_id ? ne12 : ne11;
     if (m <= HTP_MM_HMX_MIN_NROWS) {
         return false;
