@@ -1720,6 +1720,39 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
     }
 }
 
+bool htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    switch (tensor->type) {
+        case GGML_TYPE_Q1_0:    repack_q1_0_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_IQ4_NL:  repack_q4_0_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q4_1:    repack_q4_1_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q5_0:    repack_q5_0_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q5_1:    repack_q5_1_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q8_0:    repack_q8_0_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_MXFP4:   repack_mxfp4_tiled(tensor, data, offset, size);   return true;
+        case GGML_TYPE_NVFP4:   repack_nvfp4_tiled(tensor, data, offset, size);   return true;
+        case GGML_TYPE_F8_E4M3: repack_f8_e4m3_to_tiled(tensor, data, offset, size); return true;
+        case GGML_TYPE_IQ2_XXS: repack_iq2_xxs_tiled(tensor, data, offset, size); return true;
+        case GGML_TYPE_Q2_0:    repack_q2_0_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q2_K:    repack_q2_K_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q3_K:    repack_q3_K_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q4_K:    repack_q4_K_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q5_K:    repack_q5_K_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_Q6_K:    repack_q6_K_tiled(tensor, data, offset, size);    return true;
+        case GGML_TYPE_F16:
+            repack_float_to_f16_tiled<uint16_t>(tensor, data, offset, size, [](uint16_t v) { return v; });
+            return true;
+        case GGML_TYPE_F32:
+            repack_float_to_f16_tiled<float>(tensor, data, offset, size, [](float v) { return (uint16_t) GGML_FP32_TO_FP16(v); });
+            return true;
+        case GGML_TYPE_BF16:
+            repack_float_to_f16_tiled<ggml_bf16_t>(tensor, data, offset, size, [](ggml_bf16_t v) { return (uint16_t) GGML_FP32_TO_FP16(GGML_BF16_TO_FP32(v)); });
+            return true;
+        default:
+            return false;
+    }
+}
+
 void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t offset, size_t size) {
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
 
