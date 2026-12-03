@@ -1,5 +1,9 @@
 #include "llama-model.h"
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
@@ -32,6 +36,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -40,6 +46,21 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// MemAvailable from /proc/meminfo (Linux, Android), 0 where unknown
+static size_t llama_mem_available_bytes() {
+#if defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        unsigned long long kib = 0;
+        if (sscanf(line.c_str(), "MemAvailable: %llu kB", &kib) == 1) {
+            return (size_t) kib * 1024;
+        }
+    }
+#endif
+    return 0;
+}
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
@@ -1851,6 +1872,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
             if (!props.caps.mmap_support) {
+                // hui: without mmap every CPU-side weight is read into anonymous memory. For a model
+                // larger than the RAM left that can only end out of memory (it rebooted a 12 GB phone
+                // loading a 14 GB MoE on the Hexagon NPU), so keep mmap there and let the page cache
+                // page the weights in and out.
+                const size_t avail = llama_mem_available_bytes();
+                if (avail > 0 && ml.n_bytes > avail) {
+                    LLAMA_LOG_WARN("%s: %s has no mmap support, but the model (%zu MiB) is larger than the "
+                                   "available memory (%zu MiB): keeping mmap\n", __func__,
+                                   ggml_backend_dev_name(dev.dev), ml.n_bytes >> 20, avail >> 20);
+                    break;
+                }
                 ml.use_mmap = false;
                 break;
             }
@@ -2001,7 +2033,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // prefetching the whole mapping (MAP_POPULATE / WILLNEED) only helps a model that stays in RAM: a model larger than
+    // half the RAM is paged from storage anyway and would be read in full at load (LLAMA_MMAP_PREFETCH=0/1 overrides)
+    bool mmap_prefetch = true;
+    if (const char * e = getenv("LLAMA_MMAP_PREFETCH")) {
+        mmap_prefetch = atoi(e) != 0;
+    } else {
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long psize = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && psize > 0 && ml.n_bytes > (uint64_t) pages * (uint64_t) psize / 2) {
+            mmap_prefetch = false;
+            LLAMA_LOG_INFO("%s: model (%.1f GiB) is larger than half the RAM, not prefetching the mapping\n", __func__, ml.n_bytes / 1073741824.0);
+        }
+#endif
+    }
+    ml.init_mappings(mmap_prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
