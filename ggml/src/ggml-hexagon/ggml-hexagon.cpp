@@ -92,9 +92,8 @@ size_t opt_vmem       = HTP_OP_MAX_VMEM_DEFAULT;  // max available va space for 
 int    opt_etm        = 0;
 int    opt_verbose    = 0;
 int    opt_profile    = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
-// hui: host buffers off by default. On, CPU-assigned weights (token_embd, per_layer_token_embd) are
-// pinned in rpcmem: +11% prefill on Gemma 4 E2B, but -5% decode and ~1.8 GB (E2B) / 2.2 GB (E4B) of
-// unpageable memory, so on a 12 GB phone E4B (and E2B with apps open) no longer loads. HUI_REPORT.md 4.13
+// hui: host buffers (CPU-assigned weights such as per_layer_token_embd pinned in rpcmem, ~1.8 GB for Gemma 4 E2B) give
+// +5..11% prefill on SM8975 but are unpageable memory: on by default only with enough memory free (see ggml_hexagon_init)
 bool   opt_hostbuf    = false;
 bool   opt_dma64      = false;
 int    opt_power_mode = HTP_POWER_MODE_BURST; // DCVS/HMX power profile requested at session start
@@ -143,6 +142,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
 int    opt_mm_hmx_min_nrows = HTP_MM_HMX_MIN_NROWS; // rows at or below this stay on HVX
+int    opt_graph_cache   = 16384; // lowered graphs kept for reuse, in nodes (0 = only the last graph)
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 0; // 1 = enable online block-32 FWHT rotation in W8A8 HMX matmul, 0 = off (default)
 int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
@@ -346,8 +346,15 @@ struct ggml_hexagon_session {
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
 
-    uint64_t                cached_uid = 0;
-    std::vector<htp_opnode> cached_nodes;
+    // lowered graphs by uid: a target and a draft context alternate, and a MoE model with experts on the CPU splits
+    // into many graphs per token, so one entry would be rebuilt on every call
+    struct cached_graph {
+        std::vector<htp_opnode> nodes;
+        uint64_t                last_use = 0;
+    };
+    std::unordered_map<uint64_t, cached_graph> cached_graphs;
+    size_t                                     cached_n_nodes  = 0;
+    uint64_t                                   cached_use_count = 0;
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -2748,15 +2755,34 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     HEX_VERBOSE("ggml-hex: %s graph-compute n_nodes %d\n", sess->c_name(), graph->n_nodes);
 
-    const bool cache_hit = graph->uid != 0 && sess->cached_uid == graph->uid;
-    if (!cache_hit) {
+    auto & graphs = sess->cached_graphs;
+
+    auto it = graph->uid != 0 ? graphs.find(graph->uid) : graphs.end();
+    if (it == graphs.end()) {
+        // uids are never reused: graphs that were rebuilt or freed age out
+        const size_t n_max = (size_t) std::max(0, opt_graph_cache);
+        while (!graphs.empty() && (n_max == 0 || sess->cached_n_nodes + graph->n_nodes > n_max)) {
+            auto lru = std::min_element(graphs.begin(), graphs.end(),
+                [](const auto & a, const auto & b) { return a.second.last_use < b.second.last_use; });
+            sess->cached_n_nodes -= lru->second.nodes.size();
+            graphs.erase(lru);
+        }
+
         ggml_hexagon_graph_repack(graph, sess);
 
         htp_lower_reset_graph(graph);
         htp_fusion_tag_graph(graph);
 
-        auto & nodes = sess->cached_nodes;
-        nodes.clear();
+        if (graph->uid == 0) {
+            auto old = graphs.find(0);
+            if (old != graphs.end()) {
+                sess->cached_n_nodes -= old->second.nodes.size();
+                graphs.erase(old);
+            }
+        }
+        it = graphs.emplace(graph->uid, ggml_hexagon_session::cached_graph{}).first;
+
+        auto & nodes = it->second.nodes;
         nodes.reserve(graph->n_nodes);
 
         for (int i = 0; i < graph->n_nodes; ++i) {
@@ -2781,10 +2807,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         htp_lower_graph(sess, graph, nodes);
 
-        sess->cached_uid = graph->uid;
+        sess->cached_n_nodes += nodes.size();
     }
+    it->second.last_use = ++sess->cached_use_count;
 
-    for (const auto & node : sess->cached_nodes) {
+    for (const auto & node : it->second.nodes) {
         sess->enqueue_op(node);
     }
 
@@ -3792,6 +3819,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
     const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
     const char * str_mm_hmx_min_nrows = getenv("GGML_HEXAGON_MM_HMX_MIN_NROWS");
+    const char * str_graph_cache = getenv("GGML_HEXAGON_GRAPH_CACHE");
     const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
     const char * str_mm_fwht   = getenv("GGML_HEXAGON_MM_FWHT");
     const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
@@ -3873,6 +3901,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
     opt_mm_hmx_min_nrows = str_mm_hmx_min_nrows ? atoi(str_mm_hmx_min_nrows) : opt_mm_hmx_min_nrows;
+    opt_graph_cache = str_graph_cache ? atoi(str_graph_cache) : opt_graph_cache;
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
     opt_mm_fwht   = str_mm_fwht   ? atoi(str_mm_fwht)                     : opt_mm_fwht;
     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
@@ -3901,7 +3930,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         }
     }
     opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
-    opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
+    opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : ggml_hexagon_mem_available() >= (size_t) 8 << 30;
 
     // Parse device configuration
     const char * str_devices  = getenv("GGML_HEXAGON_DEVICES");
