@@ -875,7 +875,7 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 class llm_graph_result;
 
 // LLAMA_EXPERT_PREFETCH level: 0 = off, 1 = the experts of each layer, 2 = also the predicted experts of the next layer
-int llama_expert_prefetch_level();
+int llama_expert_prefetch_level(const llama_model & model);
 
 // LLAMA_LAYER_PREFETCH: how many layers ahead to page in mmap-ed weights, 0 = off
 int llama_layer_prefetch_distance();
