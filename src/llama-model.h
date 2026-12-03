@@ -1029,6 +1029,9 @@ struct llama_model {
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 
+    // mmap-ed and larger than the memory available at load time: host weights are paged in from storage while running
+    bool paged = false;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // total number of parameters in the model

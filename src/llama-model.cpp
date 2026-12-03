@@ -1893,6 +1893,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (ml.use_mmap && !params.no_alloc) {
+        const size_t avail = llama_mem_available_bytes();
+        paged = avail > 0 && ml.n_bytes > avail;
+    }
+
     // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
     if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
         for (const auto & dev : devices) {

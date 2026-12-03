@@ -2905,12 +2905,12 @@ private:
     std::thread                     worker;
 };
 
-// LLAMA_EXPERT_PREFETCH: 0 = off (default), 1 = madvise(WILLNEED) the experts of the layer, 2 = also the predicted
+// LLAMA_EXPERT_PREFETCH: default 2 for a model larger than the available memory, else 0. 0 = off, 1 = madvise(WILLNEED) the experts of the layer, 2 = also the predicted
 // experts of the next layer, 3 = read the layer's experts into the page cache with parallel preads before they are used
 // and the predicted next ones in the background
-int llama_expert_prefetch_level() {
+int llama_expert_prefetch_level(const llama_model & model) {
     const char * s = getenv("LLAMA_EXPERT_PREFETCH");
-    return s ? atoi(s) : 0;
+    return s ? atoi(s) : (model.paged ? 2 : 0);
 }
 
 // the layer of an expert-prefetch op: build_expert_prefetch names it "ffn_moe_prefetch-<layer>" (the predicted layer
@@ -2995,7 +2995,8 @@ static void llama_expert_prefetch_op(ggml_tensor * dst, int ith, int nth, void *
             }
         }
     }
-    if (llama_expert_prefetch_level() >= 3) {
+    static const char * level = getenv("LLAMA_EXPERT_PREFETCH");
+    if (level && atoi(level) >= 3) {
         // userdata != nullptr: a prediction for the next layer, read in the background
         std::vector<std::pair<const void *, size_t>> ranges;
         for (const auto & r : mr) {
@@ -3113,7 +3114,7 @@ void llm_graph_context::build_expert_prefetch(
     // no_alloc (the memory-fit pass) builds the graph over unallocated buffers: tensor->data holds offsets,
     // not addresses, and advising them would hit whatever the process maps there (it split ART's Java heap
     // in the Android app, crashing its GC)
-    if (llama_expert_prefetch_level() <= 0 || model.no_alloc()) {
+    if (llama_expert_prefetch_level(model) <= 0 || model.no_alloc()) {
         return;
     }
 
