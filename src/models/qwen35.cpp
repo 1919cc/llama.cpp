@@ -166,6 +166,9 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
+        build_layer_prefetch(model, inpL, il);
+        build_layer_stream(model, inpL, il);
+
         ggml_tensor * inpSA = inpL;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
