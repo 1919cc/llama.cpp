@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-weight-stream.h"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
@@ -1575,6 +1576,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    llama_weight_stream_release(*this);
     for (auto * lora : loras) {
         delete lora;
     }
