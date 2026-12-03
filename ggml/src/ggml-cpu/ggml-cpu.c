@@ -1748,6 +1748,27 @@ static void ggml_compute_forward_mul_mat_id(
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
+    // fast-skip when all expert ids are -1 (e.g., all experts handled by NPU hot bank)
+    bool has_active_id = false;
+    for (int64_t iid1 = 0; iid1 < ids->ne[1] && !has_active_id; ++iid1) {
+        for (int id = 0; id < n_ids; ++id) {
+            const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+            if (i02 >= 0) {
+                has_active_id = true;
+                break;
+            }
+        }
+    }
+    if (!has_active_id) {
+        const int64_t total_rows = ids->ne[1] * (int64_t) n_ids;
+        for (int64_t r = ith; r < total_rows; r += nth) {
+            const int64_t iid1 = r / n_ids;
+            const int64_t id   = r % n_ids;
+            memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+        }
+        return;
+    }
+
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
@@ -1759,6 +1780,7 @@ static void ggml_compute_forward_mul_mat_id(
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
 
+        const bool skip_inactive = (ne13 == 1 && ne11 == n_ids && ne12 == ids->ne[1]);
 #if 0
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = ith; i12 < ne12; i12 += nth) {
@@ -1773,6 +1795,12 @@ static void ggml_compute_forward_mul_mat_id(
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    if (skip_inactive) {
+                        const int32_t i02 = *(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + i11*ids->nb[0]);
+                        if (i02 < 0) {
+                            continue;
+                        }
+                    }
                     size_t bs = ggml_blck_size(vec_dot_type);
                     int64_t ne10_block_start = (ith * ne10/bs) / nth;
                     int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
@@ -1831,7 +1859,7 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        const char * src0_cur = ggml_cpu_expert_data(src0, cur_a); // data + cur_a*nb02 unless an expert cache holds it
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
