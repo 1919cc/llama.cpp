@@ -3514,6 +3514,30 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
+        // Hexagon HMX FlashAttention supports per-head kq_mask natively (F16 and W8A8 Q8_0 KV)
+        // but rejects FA src[6]/src[7] bias: fold indexed bias into kq_mask when running on HTP.
+        if (bias && kq_mask && il >= 0) {
+            if (ggml_backend_dev_t dev = model.dev_layer(il)) {
+                const char * dname = ggml_backend_dev_name(dev);
+                if (dname && strncmp(dname, "HTP", 3) == 0) {
+                    ggml_tensor * bias_dense = bias;
+                    if (bias_idxs) {
+                        ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+                        bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
+                        bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+                        bias_dense = ggml_permute(ctx0, bias_dense, 2, 0, 1, 3);
+                    }
+                    if (kq_mask->ne[1] > bias_dense->ne[1]) {
+                        bias_dense = ggml_pad(ctx0, bias_dense, 0, kq_mask->ne[1] - bias_dense->ne[1], 0, 0);
+                    }
+                    ggml_tensor * mask_f32 = ggml_add(ctx0, ggml_cast(ctx0, bias_dense, GGML_TYPE_F32), ggml_cast(ctx0, kq_mask, GGML_TYPE_F32));
+                    kq_mask    = ggml_cast(ctx0, mask_f32, kq_mask->type);
+                    bias       = nullptr;
+                    bias_idxs  = nullptr;
+                }
+            }
+        }
+
         if (k_scale) {
             q = ggml_mul(ctx0, q, k_scale);
         }
