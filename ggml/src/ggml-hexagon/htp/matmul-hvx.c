@@ -44,6 +44,11 @@ struct htp_mm_context {
     hvx_flat_store_1x1_fn_t  flat_store_1x1;
     hvx_flat_store_2x1_fn_t  flat_store_2x1;
 
+    // hvx_mm_2d_flat_narrow: transposed src0, ne00 vectors per 32 rows, and two dst rows per thread
+    uint8_t * vtcm_narrow;
+    uint8_t * vtcm_narrow_dst;
+    size_t    narrow_dst_stride;
+
     // Precomputed values
     uint32_t src0_nrows_per_hvx;
     uint32_t src0_row_start;
@@ -982,6 +987,71 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
     }
+}
+
+// src0 rows of at most one vector of F32, e.g. 1025 rows of 16: the transpose of src0 fits VTCM, so each dst row is a
+// weighted sum of ne00 long columns. The dot product form stages 2 rows and stores 2 values per token by DMA at a time.
+static void hvx_mm_2d_flat_narrow(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    htp_matmul_preamble;
+
+    const uint32_t act_nrows = mmctx->cur_m_rows;
+    const uint32_t m_first   = act_nrows * ith / nth;
+    const uint32_t m_last    = act_nrows * (ith + 1) / nth;
+    if (m_first >= m_last) {
+        return;
+    }
+
+    struct htp_thread_trace * tr = th->trace;
+
+    const bool     is_f16       = dst->type == HTP_TYPE_F16;
+    const uint32_t nblk         = (ne01 + 31) / 32; // 32 src0 rows each
+    const size_t   dst_row_size = (size_t) ne01 * (is_f16 ? sizeof(__fp16) : sizeof(float));
+
+    const HVX_Vector * restrict cols = (const HVX_Vector *) mmctx->vtcm_narrow;
+
+    uint8_t * buf[2];
+    buf[0] = mmctx->vtcm_narrow_dst + 2u * ith * mmctx->narrow_dst_stride;
+    buf[1] = buf[0] + mmctx->narrow_dst_stride;
+
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, m_first);
+    for (uint32_t m = m_first; m < m_last; m++) {
+        if (m >= m_first + 2) {
+            dma_queue_pop(dma_q);
+        }
+        HVX_Vector * restrict out = (HVX_Vector *) buf[m & 1];
+
+        const float * restrict a = (const float *) (mmctx->vtcm_act + (size_t) m * mmctx->vtcm_act_stride);
+
+        HVX_Vector w[32];
+        for (uint32_t k = 0; k < ne00; k++) {
+            w[k] = hvx_vec_splat_f32(a[k]);
+        }
+
+        HVX_Vector prev = Q6_V_vzero();
+        for (uint32_t b = 0; b < nblk; b++) {
+            const HVX_Vector * restrict c = cols + (size_t) b * ne00;
+
+            HVX_Vector s = hvx_vec_mul_f32_f32(c[0], w[0]);
+            for (uint32_t k = 1; k < ne00; k++) {
+                s = hvx_vec_add_f32_f32(s, hvx_vec_mul_f32_f32(c[k], w[k]));
+            }
+            if (!is_f16) {
+                out[b] = s;
+            } else if (b & 1) {
+                out[b / 2] = hvx_vec_f32_to_f16_clamped(prev, s);
+            } else if (b + 1 == nblk) {
+                out[b / 2] = hvx_vec_f32_to_f16_clamped(s, Q6_V_vzero());
+            }
+            prev = s;
+        }
+
+        dma_queue_push(dma_q, dma_make_data(dst->data + (dma_addr_t) (mmctx->cur_m_start + m) * nb1, out),
+                       dst_row_size, dst_row_size, dst_row_size, 1);
+    }
+    for (uint32_t m = MAX(m_first + 2, m_last) - 2; m < m_last; m++) {
+        dma_queue_pop(dma_q);
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, m_first);
 }
 
 static void hvx_mv_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -1934,6 +2004,36 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
         mmctx->vtcm_act_raw_stride = hex_round_up(ne10 * act_elem_size, 128);
     } else {
         mmctx->vtcm_act_raw_stride = 0;
+    }
+
+    if (matmul_task_func == hvx_mm_2d_flat && kparams->kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM && nrows == ne01 &&
+        ne00 <= 32 && ne01 >= 64 && nb01 == ne00 * sizeof(float) && !bias && !scale) {
+        const size_t raw_bytes   = hex_round_up((size_t) ne01 * nb01, 128);
+        const size_t cols_bytes  = (size_t) ((ne01 + 31) / 32) * ne00 * 128;
+        mmctx->narrow_dst_stride = hex_round_up((size_t) ne01 * sizeof(float), 128);
+
+        const size_t off = hex_round_up(vtcm_size, 128);
+        if (off + raw_bytes + 128 + cols_bytes + 2 * mmctx->narrow_dst_stride * octx->n_hvx <= octx->ctx->vtcm_size) {
+            uint8_t * raw = base + off;
+            mmctx->vtcm_narrow     = raw + raw_bytes + 128; // the last row is loaded as a whole vector
+            mmctx->vtcm_narrow_dst = mmctx->vtcm_narrow + cols_bytes;
+
+            dma_sync_read(octx->ctx->dma[0], raw, src0->data, (size_t) ne01 * nb01);
+
+            HVX_Vector rows[32];
+            HVX_Vector tmp[32];
+            for (uint32_t ir = 0; ir < ne01; ir += 32) {
+                for (uint32_t i = 0; i < 32; i++) {
+                    rows[i] = ir + i < ne01 ? hvx_vmemu(raw + (size_t) (ir + i) * nb01) : Q6_V_vzero();
+                }
+                hvx_transpose_32x32_w_shuff_inplace(rows, tmp);
+                HVX_Vector * cols = (HVX_Vector *) mmctx->vtcm_narrow + (size_t) (ir / 32) * ne00;
+                for (uint32_t k = 0; k < ne00; k++) {
+                    cols[k] = rows[k];
+                }
+            }
+            matmul_task_func = hvx_mm_2d_flat_narrow;
+        }
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
