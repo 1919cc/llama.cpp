@@ -181,6 +181,7 @@ struct hmx_fa_context {
     uint8_t *    vtcm_hmx_scales_id;   // HMX output scales (identity)
     uint8_t *    vtcm_hmx_scales_qk;   // HMX output scales (qk_scale)
     __fp16 *     vtcm_mask_buf;        // VTCM mask buffer [Br * m_line], DMA'd per KV block
+    size_t       mask_gqa_buf_bytes;   // byte stride between double-buffered non-broadcast mask slots
     __fp16 *     vtcm_slopes;          // ALiBi slopes [g_br]
     float *      vtcm_sinks;           // Attention sinks
     float *      vtcm_q_scales;        // W8A8 Q per-row scales [g_br]
@@ -3314,14 +3315,16 @@ static void fa_push_mask_dma_gqa(
     uint32_t                  m_line_bytes,
     uint32_t                  kv_rows,
     uint32_t                  n_rows_q,
+    size_t                    buf_idx,
     struct hmx_fa_context *   factx
 ) {
+    uint8_t * slot_base = (uint8_t *) factx->vtcm_mask_buf + buf_idx * factx->mask_gqa_buf_bytes;
     for (uint32_t g = 0; g < G; ++g) {
         const uint32_t h_idx = kv_head * G + g;
         const uint32_t im2 = fastmodulo(h_idx, mask->ne[2], &factx->src3_div2);
         const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] +
                                   im2 * mask->nb[2] + im3 * mask->nb[3] + kv_start * sizeof(__fp16);
-        uint8_t * ms_dst = (uint8_t *) factx->vtcm_mask_buf + g * m_line_bytes;
+        uint8_t * ms_dst = slot_base + g * m_line_bytes;
         dma_queue_push(dma_q, dma_make_data(ms_dst, ms_src), G * m_line_bytes, mask->nb[1], kv_rows * sizeof(__fp16), n_rows_q);
     }
 }
@@ -3348,7 +3351,7 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor 
             const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + prefetch_start * sizeof(__fp16);
             dma_cache_fa_push(dma_q, factx->m_cache, ms_src, m_line_bytes, mask->nb[1], prefetch_rows * sizeof(__fp16), n_rows_q);
         } else {
-            fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, prefetch_start, kv_head, G, m_line_bytes, prefetch_rows, n_rows_q, factx);
+            fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, prefetch_start, kv_head, G, m_line_bytes, prefetch_rows, n_rows_q, prefetch_buf, factx);
         }
     }
 }
@@ -3563,6 +3566,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.vtcm_hmx_scales_id  = VTCM_LAYOUT_PTR(uint8_t, base, L.off_hmx_scales_id);
     factx.vtcm_hmx_scales_qk  = VTCM_LAYOUT_PTR(uint8_t, base, L.off_hmx_scales_qk);
     factx.vtcm_mask_buf       = VTCM_LAYOUT_PTR_OPTIONAL(__fp16, base, L.off_mask_buf, mask != NULL);
+    factx.mask_gqa_buf_bytes  = L.m_buf_slot_bytes * G;
     factx.mask_buf_row_stride = L.mask_buf_row_stride;
     factx.q_tile_bytes        = L.q_tile_bytes;
     factx.k_tile_bytes        = L.k_tile_bytes;
@@ -3701,7 +3705,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
                             } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
+                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, kv_head, G, m_line_bytes, b0_rows, n_rows_q, 0, &factx);
                             }
                         }
                     }
@@ -3784,7 +3788,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 current_mask_vtcm = (__fp16 *) dma_queue_pop(dma_q).dst;
                             } else {
                                 fa_pop_mask_dma_gqa(dma_q, G);
-                                current_mask_vtcm = factx.vtcm_mask_buf;
+                                current_mask_vtcm = (__fp16 *) ((uint8_t *) factx.vtcm_mask_buf + buf_idx * factx.mask_gqa_buf_bytes);
                             }
                         }
 
@@ -3953,7 +3957,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + kv_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], kv_rows * sizeof(__fp16), n_rows_q);
                             } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, kv_start, kv_head, G, m_line_bytes, kv_rows, n_rows_q, &factx);
+                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, kv_start, kv_head, G, m_line_bytes, kv_rows, n_rows_q, 0, &factx);
                             }
                         }
 
@@ -4008,7 +4012,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 current_mask_vtcm = (__fp16 *) dma_queue_pop(dma_q).dst;
                             } else {
                                 fa_pop_mask_dma_gqa(dma_q, G);
-                                current_mask_vtcm = factx.vtcm_mask_buf;
+                                current_mask_vtcm = (__fp16 *) ((uint8_t *) factx.vtcm_mask_buf + buf_idx * factx.mask_gqa_buf_bytes);
                             }
                         }
 
@@ -4114,7 +4118,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
                             } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, next_kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
+                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, next_kv_head, G, m_line_bytes, b0_rows, n_rows_q, 0, &factx);
                             }
                         }
                     }
