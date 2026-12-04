@@ -2056,6 +2056,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_INFO("%s: model (%.1f GiB) is larger than half the RAM, not prefetching the mapping\n", __func__, ml.n_bytes / 1073741824.0);
         }
 #endif
+#if defined(__ANDROID__)
+        // hui: with layers offloaded to an accelerator most of the file is copied into its buffers once, so reading the
+        // whole mapping in first only adds I/O and memory pressure on a phone; the CPU weights are faulted in on use.
+        // (SM8845, Hexagon: Gemma 4 E2B time to first token 1869 -> 1791 ms, same decode speed)
+        if (mmap_prefetch && n_gpu_layers > 0) {
+            for (const auto & dev : devices) {
+                if (ggml_backend_dev_type(dev.dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    mmap_prefetch = false;
+                    LLAMA_LOG_INFO("%s: layers offloaded to %s, not prefetching the mapping\n", __func__, ggml_backend_dev_name(dev.dev));
+                    break;
+                }
+            }
+        }
+#endif
     }
     ml.init_mappings(mmap_prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
