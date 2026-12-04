@@ -2994,12 +2994,12 @@ static void llama_expert_prefetch_op(ggml_tensor * dst, int ith, int nth, void *
         }
     }
 
-    // cached experts (a prediction may name them) are resident: nothing to read
+    // cached and NPU-resident hot experts are already in memory: nothing to read from storage
     llama_memory_ranges mr;
     for (int s = 1; s < GGML_MAX_SRC && dst->src[s]; ++s) {
         const ggml_tensor * w = dst->src[s];
         for (int32_t e : distinct) {
-            if (!llama_expert_cache_has(il, e)) {
+            if (!llama_expert_cache_has(il, e) && !llama_hot_experts_has(w, e)) {
                 mr.push_back({ (const char *) w->data + e * w->nb[2], w->nb[2] });
             }
         }
