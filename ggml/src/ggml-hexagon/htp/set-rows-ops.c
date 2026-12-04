@@ -78,6 +78,10 @@ static __attribute__((noinline)) void set_rows_row_q8_0_f32(void * restrict dst,
     hvx_quantize_row_q8_0_f32(dst, (const float *) src, n);
 }
 
+static __attribute__((noinline)) void set_rows_row_q4_0_f32(void * restrict dst, const void * restrict src, uint32_t n) {
+    hvx_quantize_row_q4_0_f32(dst, (const float *) src, n);
+}
+
 static __attribute__((noinline)) void set_rows_row_f32_f16(void * restrict dst, const void * restrict src, uint32_t n) {
     hvx_copy_f32_f16_uu((uint8_t *) dst, (const uint8_t *) src, n);
 }
@@ -88,6 +92,10 @@ static __attribute__((noinline)) void set_rows_row_f16_f16(void * restrict dst, 
 
 static __attribute__((noinline)) void set_rows_row_q8_0_f16(void * restrict dst, const void * restrict src, uint32_t n) {
     hvx_quantize_row_q8_0_f16(dst, (const __fp16 *) src, n);
+}
+
+static __attribute__((noinline)) void set_rows_row_q4_0_f16(void * restrict dst, const void * restrict src, uint32_t n) {
+    hvx_quantize_row_q4_0_f16(dst, (const __fp16 *) src, n);
 }
 
 struct set_rows_pipe_state {
@@ -281,6 +289,7 @@ int op_set_rows(struct htp_ops_context * octx) {
             case HTP_TYPE_F32:  srctx.compute = set_rows_row_f32_f32;  break;
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f32;  break;
             case HTP_TYPE_Q8_0: srctx.compute = set_rows_row_q8_0_f32; break;
+            case HTP_TYPE_Q4_0: srctx.compute = set_rows_row_q4_0_f32; break;
             default:            return HTP_STATUS_NO_SUPPORT;
         }
     } else if (octx->src[0]->type == HTP_TYPE_F16) {
@@ -288,6 +297,7 @@ int op_set_rows(struct htp_ops_context * octx) {
             case HTP_TYPE_F32:  srctx.compute = set_rows_row_f32_f16;  break;
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f16;  break;
             case HTP_TYPE_Q8_0: srctx.compute = set_rows_row_q8_0_f16; break;
+            case HTP_TYPE_Q4_0: srctx.compute = set_rows_row_q4_0_f16; break;
             default:            return HTP_STATUS_NO_SUPPORT;
         }
     } else {
