@@ -305,6 +305,17 @@ static __attribute__((noinline)) void fa_hvx_dequant_q8_0_block(
     }
 }
 
+static __attribute__((noinline)) void fa_hvx_dequant_q4_0_block(
+        uint8_t * base,
+        size_t    row_stride,
+        uint32_t  n_rows,
+        uint32_t  dim) {
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        __fp16 * row = (__fp16 *) (base + r * row_stride);
+        hvx_dequantize_row_flat_q4_0_f16(row, row, dim);
+    }
+}
+
 // Accumulate PV in dealt HVX_VectorPair order.
 static __attribute__((always_inline)) inline void fa_hvx_pv_accum_fixed(
         float * restrict         vkq,
@@ -799,10 +810,18 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
                 fa_hvx_dequant_q8_0_block(k_base, factx->size_k_row_padded, current_block_size, DK);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
+            } else if (factx->k->type == HTP_TYPE_Q4_0) {
+                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
+                fa_hvx_dequant_q4_0_block(k_base, factx->size_k_row_padded, current_block_size, DK);
+                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
             }
             if (factx->v->type == HTP_TYPE_Q8_0) {
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
                 fa_hvx_dequant_q8_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
+                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
+            } else if (factx->v->type == HTP_TYPE_Q4_0) {
+                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
+                fa_hvx_dequant_q4_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
             }
 
@@ -1020,10 +1039,18 @@ static void flash_attn_ext_f16_split_kv_thread(const htp_thread_t * th, unsigned
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, q_base);
             fa_hvx_dequant_q8_0_block(k_base, factx->size_k_row_padded, current_block_size, DK);
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, q_base);
+        } else if (factx->k->type == HTP_TYPE_Q4_0) {
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, q_base);
+            fa_hvx_dequant_q4_0_block(k_base, factx->size_k_row_padded, current_block_size, DK);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, q_base);
         }
         if (factx->v->type == HTP_TYPE_Q8_0) {
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
             fa_hvx_dequant_q8_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
+        } else if (factx->v->type == HTP_TYPE_Q4_0) {
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
+            fa_hvx_dequant_q4_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
         }
 
@@ -1217,6 +1244,11 @@ static void fa_k_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
             __fp16 * row_k = (__fp16 *)((char *)args->curr_k + r * args->src_stride * sizeof(__fp16));
             hvx_dequantize_row_flat_q8_0_f16(row_k, row_k, factx->DK);
         }
+    } else if (factx->k->type == HTP_TYPE_Q4_0) {
+        for (uint32_t r = start; r < end_valid; ++r) {
+            __fp16 * row_k = (__fp16 *)((char *)args->curr_k + r * args->src_stride * sizeof(__fp16));
+            hvx_dequantize_row_flat_q4_0_f16(row_k, row_k, factx->DK);
+        }
     }
     hmx_interleave_rows_to_tiles(factx->vtcm_k_tiles[args->buf_idx], (const __fp16 *) args->curr_k, total_rows, factx->DK_pad,
                              args->src_stride, start, end_tiled);
@@ -1304,6 +1336,11 @@ static void fa_v_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
         for (uint32_t r = start; r < end; ++r) {
             __fp16 * row_v = (__fp16 *)((char *)args->v_src + r * args->src_stride * sizeof(__fp16));
             hvx_dequantize_row_flat_q8_0_f16(row_v, row_v, factx->DV);
+        }
+    } else if (factx->v->type == HTP_TYPE_Q4_0) {
+        for (uint32_t r = start; r < end; ++r) {
+            __fp16 * row_v = (__fp16 *)((char *)args->v_src + r * args->src_stride * sizeof(__fp16));
+            hvx_dequantize_row_flat_q4_0_f16(row_v, row_v, factx->DV);
         }
     }
     hmx_interleave_cols_to_tiles(v_tiles_dst, (const __fp16 *) args->v_src, total_rows, factx->DV_pad,
