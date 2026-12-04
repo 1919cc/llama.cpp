@@ -454,8 +454,8 @@ static bool htp_kparams_solve_flash_attn(
             if (mask_broadcast) {
                 kparams->flags |= HTP_FA_FLAG_MASK_BCAST;
             }
-            // vtcm_mask_buf is single-buffered for non-broadcast masks, so disable block pipelining.
-            const bool pipeline = (kparams->n_kv_blocks >= 3 && n_hvx >= 2 && (!has_mask || mask_broadcast));
+            // non-broadcast masks are double-buffered when G <= 8 so DMA queue depth stays bounded.
+            const bool pipeline = (kparams->n_kv_blocks >= 3 && n_hvx >= 2 && (!has_mask || mask_broadcast || G <= 8));
             if (pipeline) {
                 kparams->flags |= HTP_FA_FLAG_PIPELINE;
             }

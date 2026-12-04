@@ -254,7 +254,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const size_t row_vec_size   = hex_align_up(Bc   * sizeof(__fp16), 256);
     const size_t m_line_size    = hex_align_up(Bc   * sizeof(__fp16), 128);
     const size_t m_buf_slot     = hex_align_up(Br * m_line_size, 256);
-    const size_t m_buf_slots    = mask_broadcast ? HMX_FA_DMA_CACHE_SIZE : gqa_factor;
+    const size_t m_buf_slots    = mask_broadcast ? HMX_FA_DMA_CACHE_SIZE : (pipeline ? 2 * gqa_factor : gqa_factor);
     const size_t m_buf_size     = m_buf_slot * m_buf_slots;
     const size_t slopes_size    = hex_align_up(g_br * sizeof(__fp16), 128);
     const size_t sinks_size     = hex_round_up(n_heads * sizeof(float), 128);
@@ -446,7 +446,7 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
     const size_t T            = HMX_FP16_TILE_N_ROWS;  // 32
     const size_t br_unit      = hmx_ceil_div(T, gqa_factor);
     const size_t bc_unit      = HMX_FP16_TILE_N_COLS * 2;  // 64
-    const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2 && (!p->has_mask || p->mask_broadcast));
+    const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2 && (!p->has_mask || p->mask_broadcast || gqa_factor <= 8));
 
     // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
     const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
