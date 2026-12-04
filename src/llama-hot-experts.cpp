@@ -565,6 +565,15 @@ public:
         return it == by_tensor.end() ? nullptr : it->second;
     }
 
+    bool has(const ggml_tensor * w, int32_t expert) const {
+        auto it = group_by_tensor.find(w);
+        if (it == group_by_tensor.end()) {
+            return false;
+        }
+        const hot_group * g = it->second;
+        return expert >= 0 && (size_t) expert < g->slot_of.size() && g->slot_of[expert] >= 0;
+    }
+
     // between two graph computes: every `period` calls, globally swap top cold experts against weakest hot ones
     void maintain() {
         if (!built || groups.empty() || g_in_ctx_predictor || ++n_calls % period != 0) {
@@ -1198,6 +1207,7 @@ private:
                                 s*g->banks[k]->nb[2], w->nb[2]);
                     }
                     by_tensor[w] = g->banks[k];
+                    group_by_tensor[w] = g;
                 }
             }
         }
@@ -1420,6 +1430,7 @@ private:
     std::vector<uint64_t>                   pred_cold_hi;    // [n_logical_layers] bits 64..127
     std::unordered_map<const ggml_tensor *, hot_group *>    by_key;    // the last expert tensor of a layer
     std::unordered_map<const ggml_tensor *, ggml_tensor *>  by_tensor; // host expert tensor -> bank
+    std::unordered_map<const ggml_tensor *, hot_group *>    group_by_tensor; // host expert tensor -> hot_group
     std::vector<ggml_context_ptr>        ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
 };
@@ -1458,4 +1469,8 @@ void llama_hot_experts_maintain() {
 
 ggml_tensor * llama_hot_experts_bank(const ggml_tensor * w) {
     return hot_experts::get().bank(w);
+}
+
+bool llama_hot_experts_has(const ggml_tensor * w, int32_t expert) {
+    return hot_experts::get().has(w, expert);
 }
