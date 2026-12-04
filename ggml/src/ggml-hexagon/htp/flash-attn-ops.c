@@ -327,7 +327,7 @@ static __attribute__((always_inline)) inline void fa_hvx_pv_accum_fixed(
         uint32_t                 block_size,
         const uint32_t           n_pairs) {
     HVX_VectorPair * restrict vp = (HVX_VectorPair *) vkq;
-    HVX_VectorPair acc[4];
+    HVX_VectorPair acc[8];
 
     #pragma clang loop unroll(full)
     for (uint32_t p = 0; p < n_pairs; ++p) {
@@ -384,6 +384,12 @@ static __attribute__((noinline)) void fa_hvx_pv_accum_256(
         float * restrict vkq, const uint8_t * restrict v_base, size_t v_stride,
         HVX_Vector P, HVX_Vector ms_vec, uint32_t block_size) {
     fa_hvx_pv_accum_fixed(vkq, v_base, v_stride, P, ms_vec, block_size, 4);
+}
+
+static __attribute__((noinline)) void fa_hvx_pv_accum_512(
+        float * restrict vkq, const uint8_t * restrict v_base, size_t v_stride,
+        HVX_Vector P, HVX_Vector ms_vec, uint32_t block_size) {
+    fa_hvx_pv_accum_fixed(vkq, v_base, v_stride, P, ms_vec, block_size, 8);
 }
 
 static __attribute__((noinline)) void fa_hvx_pv_accum_generic(
@@ -443,6 +449,8 @@ static inline void fa_hvx_pv_accum(
         fa_hvx_pv_accum_128(vkq, v_base, v_stride, P, ms_vec, block_size);
     } else if (DV == 256) {
         fa_hvx_pv_accum_256(vkq, v_base, v_stride, P, ms_vec, block_size);
+    } else if (DV == 512) {
+        fa_hvx_pv_accum_512(vkq, v_base, v_stride, P, ms_vec, block_size);
     } else {
         fa_hvx_pv_accum_generic(vkq, v_base, v_stride, P, ms_vec, block_size, DV);
     }
@@ -580,11 +588,12 @@ static __attribute__((noinline)) void fa_hvx_qk_block(
 static __attribute__((noinline)) void fa_hvx_sfm_pv_block(
         const struct htp_fa_context * factx,
         float * restrict              vkq,
-        const uint8_t * restrict      v_base,
+        uint8_t * restrict            v_base,
         const void * restrict         in_scores,
         uint32_t                      block_size,
         float * restrict              io_m,
-        float * restrict              io_s) {
+        float * restrict              io_s,
+        bool * restrict               v_ready) {
     const HVX_Vector     scores_f16  = *(const HVX_Vector *) in_scores;
     const HVX_Vector     v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
     const HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(block_size * sizeof(__fp16));
@@ -608,10 +617,25 @@ static __attribute__((noinline)) void fa_hvx_sfm_pv_block(
 
     const HVX_VectorPair P_pair    = hvx_vec_f16_to_f32(P);
     const HVX_Vector     p_sum_vec = hvx_vec_reduce_sum_f32(HVX_OP_ADD_F32(Q6_V_lo_W(P_pair), Q6_V_hi_W(P_pair)));
+
+    // if all weights underflow to 0 in FP16, m_new == m_prev and PV is a no-op
+    if (hvx_vec_get_f32(p_sum_vec) == 0.0f) {
+        return;
+    }
+
     const HVX_Vector     s_new     = HVX_OP_ADD_F32(HVX_OP_MUL_F32(s_prev, ms_vec), p_sum_vec);
 
     *io_m = hvx_vec_get_f32(m_new);
     *io_s = hvx_vec_get_f32(s_new);
+
+    if (!*v_ready) {
+        if (factx->v->type == HTP_TYPE_Q8_0) {
+            fa_hvx_dequant_q8_0_block(v_base, factx->size_v_row_padded, block_size, factx->v->ne[0]);
+        } else if (factx->v->type == HTP_TYPE_Q4_0) {
+            fa_hvx_dequant_q4_0_block(v_base, factx->size_v_row_padded, block_size, factx->v->ne[0]);
+        }
+        *v_ready = true;
+    }
 
     fa_hvx_pv_accum(vkq, v_base, factx->size_v_row_padded, P, ms_vec, block_size, factx->v->ne[0]);
 }
@@ -816,15 +840,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 fa_hvx_dequant_q4_0_block(k_base, factx->size_k_row_padded, current_block_size, DK);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
             }
-            if (factx->v->type == HTP_TYPE_Q8_0) {
-                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
-                fa_hvx_dequant_q8_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
-                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
-            } else if (factx->v->type == HTP_TYPE_Q4_0) {
-                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
-                fa_hvx_dequant_q4_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
-                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
-            }
+            bool v_ready = (factx->v->type == HTP_TYPE_F16);
 
             for (uint32_t g = 0; g < G_local; ++g) {
                 const uint32_t head_ir = ir + g;
@@ -844,7 +860,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 }
 
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, head_ir);
-                fa_hvx_sfm_pv_block(factx, vkq_ptrs[g], v_base, scores_buf, current_block_size, &M_vals[g], &S_vals[g]);
+                fa_hvx_sfm_pv_block(factx, vkq_ptrs[g], v_base, scores_buf, current_block_size, &M_vals[g], &S_vals[g], &v_ready);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, head_ir);
 
                 // prefetch V and mask for step + 2 after last head finished V accumulation
@@ -1045,15 +1061,7 @@ static void flash_attn_ext_f16_split_kv_thread(const htp_thread_t * th, unsigned
             fa_hvx_dequant_q4_0_block(k_base, factx->size_k_row_padded, current_block_size, DK);
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, q_base);
         }
-        if (factx->v->type == HTP_TYPE_Q8_0) {
-            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
-            fa_hvx_dequant_q8_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
-            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
-        } else if (factx->v->type == HTP_TYPE_Q4_0) {
-            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
-            fa_hvx_dequant_q4_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
-            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, q_base);
-        }
+        bool v_ready = (factx->v->type == HTP_TYPE_F16);
 
         for (uint32_t g = 0; g < G; ++g) {
             const uint32_t head_ir = q_base + g;
@@ -1072,7 +1080,7 @@ static void flash_attn_ext_f16_split_kv_thread(const htp_thread_t * th, unsigned
             }
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, head_ir);
-            fa_hvx_sfm_pv_block(factx, vkq_ptrs[g], v_base, scores_buf, current_block_size, &M_vals[g], &S_vals[g]);
+            fa_hvx_sfm_pv_block(factx, vkq_ptrs[g], v_base, scores_buf, current_block_size, &M_vals[g], &S_vals[g], &v_ready);
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, head_ir);
 
             if (g + 1 == G && step + 2 < step_end) {
