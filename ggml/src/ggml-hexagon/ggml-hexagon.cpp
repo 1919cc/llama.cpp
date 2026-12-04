@@ -754,6 +754,31 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
     return GGML_STATUS_SUCCESS;
 }
 
+// Copy into rpcmem with up to 4 threads. Model loading copies every NPU weight once, from the page cache of the mmapped
+// file: one thread spends most of its time on page faults, so large copies are split.
+static void ggml_hexagon_copy_parallel(void * dst, const void * src, size_t size) {
+    constexpr size_t min_chunk = 4u << 20;
+    const int n = (int) std::min<size_t>(4, size / min_chunk);
+    if (n <= 1) {
+        memcpy(dst, src, size);
+        return;
+    }
+    const size_t chunk = (size / n + 4095) & ~(size_t) 4095;
+    std::thread workers[3];
+    for (int i = 1; i < n; ++i) {
+        workers[i - 1] = std::thread([=]() {
+            const size_t off = chunk * i;
+            if (off < size) {
+                memcpy((char *) dst + off, (const char *) src + off, std::min(chunk, size - off));
+            }
+        });
+    }
+    memcpy(dst, src, std::min(chunk, size));
+    for (int i = 1; i < n; ++i) {
+        workers[i - 1].join();
+    }
+}
+
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                    ggml_tensor *         tensor,
                                                    const void *          data,
@@ -785,7 +810,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         return;
     }
 
-    memcpy((char *) tensor->data + offset, data, size);
+    ggml_hexagon_copy_parallel((char *) tensor->data + offset, data, size);
 }
 
 static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
