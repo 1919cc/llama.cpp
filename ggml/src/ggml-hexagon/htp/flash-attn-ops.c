@@ -662,16 +662,21 @@ static __attribute__((noinline)) void fa_hvx_sfm_pv_block(
 
     const HVX_VectorPair P_pair    = hvx_vec_f16_to_f32(P);
     const HVX_Vector     p_sum_vec = hvx_vec_reduce_sum_f32(HVX_OP_ADD_F32(Q6_V_lo_W(P_pair), Q6_V_hi_W(P_pair)));
+    const HVX_Vector     s_new     = HVX_OP_ADD_F32(HVX_OP_MUL_F32(s_prev, ms_vec), p_sum_vec);
+
+    // Extract p_sum, m_new, s_new in one aligned vector store instead of 3 separate stack bounces
+    HVX_Vector scalars = Q6_V_vmux_QVV(Q6_Q_vsetq_R(4), p_sum_vec, m_new);
+    scalars            = Q6_V_vmux_QVV(Q6_Q_vsetq_R(8), scalars, s_new);
+    float s_buf[32] __attribute__((aligned(128)));
+    *(HVX_Vector *) s_buf = scalars;
 
     // if all weights underflow to 0 in FP16, m_new == m_prev and PV is a no-op
-    if (hvx_vec_get_f32(p_sum_vec) == 0.0f) {
+    if (s_buf[0] == 0.0f) {
         return;
     }
 
-    const HVX_Vector     s_new     = HVX_OP_ADD_F32(HVX_OP_MUL_F32(s_prev, ms_vec), p_sum_vec);
-
-    *io_m = hvx_vec_get_f32(m_new);
-    *io_s = hvx_vec_get_f32(s_new);
+    *io_m = s_buf[1];
+    *io_s = s_buf[2];
 
     if (!*v_ready) {
         if (factx->v->type == HTP_TYPE_Q8_0) {
