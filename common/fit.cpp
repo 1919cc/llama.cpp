@@ -283,6 +283,14 @@ static void common_params_fit_impl(
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
     const bool     n_ctx_auto = cparams->n_ctx == 0;
 
+    // with both the context size and n_gpu_layers set by the user there is nothing left to change:
+    // the steps below can only return unchanged or abort, so skip the measurement, which loads the
+    // model metadata and opens the devices once more (about 0.3-0.5 s on a phone NPU)
+    if (!n_ctx_auto && mparams->n_gpu_layers != default_mparams.n_gpu_layers) {
+        LOG_TRC("%s: context size and n_gpu_layers set by user -> no change\n", __func__);
+        return;
+    }
+
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
 
