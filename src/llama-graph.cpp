@@ -2875,16 +2875,26 @@ public:
     void push(llama_memory_ranges mr) {
         {
             std::lock_guard<std::mutex> lock(mtx);
-            if (queue.size() >= 64) {
-                queue.pop_front(); // stale requests: the compute has moved past them
+            for (const auto & r : mr) {
+                if (queue.size() >= 8192) {
+                    queue.pop_front(); // stale requests: the compute has moved past them
+                }
+                queue.push_back(r);
             }
-            queue.push_back(std::move(mr));
         }
-        cv.notify_one();
+        cv.notify_all();
     }
 
 private:
-    llama_async_prefetcher() : worker([this] { run(); }) { worker.detach(); }
+    // the calling thread of madvise allocates the pages and submits the reads: one thread gives 2.5 GB/s of buffered
+    // reads on SM8975 storage, four give 6 GB/s
+    llama_async_prefetcher() {
+        const char * s = getenv("LLAMA_PREFETCH_THREADS");
+        const int n = s ? std::max(1, atoi(s)) : 4;
+        for (int i = 0; i < n; ++i) {
+            std::thread([this] { run(); }).detach();
+        }
+    }
 
     [[noreturn]] void run() {
         for (;;) {
@@ -2892,17 +2902,16 @@ private:
             {
                 std::unique_lock<std::mutex> lock(mtx);
                 cv.wait(lock, [this] { return !queue.empty(); });
-                mr = std::move(queue.front());
+                mr.push_back(queue.front());
                 queue.pop_front();
             }
             llama_prefetch(std::move(mr));
         }
     }
 
-    std::mutex                      mtx;
-    std::condition_variable         cv;
-    std::deque<llama_memory_ranges> queue;
-    std::thread                     worker;
+    std::mutex                             mtx;
+    std::condition_variable                cv;
+    std::deque<llama_memory_ranges::value_type> queue;
 };
 
 // LLAMA_EXPERT_PREFETCH: default 2 for a model larger than the available memory, else 0. 0 = off, 1 = madvise(WILLNEED) the experts of the layer, 2 = also the predicted

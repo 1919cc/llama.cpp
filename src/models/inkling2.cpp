@@ -203,23 +203,28 @@ std::vector<ggml_tensor *> llama_model_inkling2::graph::mix(const std::vector<gg
         ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, n_queries, n_tokens));
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+    ggml_prec_set_acc(scores, GGML_PREC_F32); // FP16 weights cost 1% of perplexity on Hexagon
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
     std::vector<ggml_tensor *> res;
 
-    // generation: the weighted sum of the K (<= 8) states as a broadcast MUL and K - 1 ADDs of whole rows per query. The
-    // matmul form below reduces over K, so it needs a transposed copy of the states and runs n_embd dot products of
-    // length K: on the Hexagon NPU ~260 us per call (the flat kernel stages each row by DMA) against ~6 us per vector op
-    if (n_tokens == 1 && n_states <= 8) {
-        ggml_tensor * rows = ggml_reshape_2d(ctx0, states, n_embd, n_states);
+    // the weighted sum of the K (<= 8) states as a broadcast MUL and K - 1 ADDs of whole rows per query. The matmul form
+    // below reduces over K, so it needs a transposed copy of the states and runs n_embd dot products of length K per
+    // token: on the Hexagon NPU ~260 us per call for one token and ~20 ms for 46 tokens (the flat kernel stages each
+    // row by DMA) against ~6 us per vector op and token
+    if (n_states <= 8) {
+        ggml_tensor * rows = ggml_reshape_3d(ctx0, states, n_embd, n_states, n_tokens);
         for (int64_t j = 0; j < n_queries; ++j) {
-            ggml_tensor * w = ggml_view_1d(ctx0, scores, n_states, j*scores->nb[1]);
-            ggml_tensor * weighted = ggml_mul(ctx0, rows, ggml_reshape_2d(ctx0, w, 1, n_states)); // [n_embd, n_states]
-            ggml_tensor * sum = ggml_view_1d(ctx0, weighted, n_embd, 0);
-            for (int64_t k = 1; k < n_states; ++k) {
-                sum = ggml_add(ctx0, sum, ggml_view_1d(ctx0, weighted, n_embd, k*weighted->nb[1]));
+            ggml_tensor * w = ggml_view_3d(ctx0, scores, 1, n_states, n_tokens, scores->nb[0], scores->nb[2], j*scores->nb[1]);
+            if (!ggml_is_contiguous(w)) {
+                w = ggml_cont(ctx0, w);
             }
-            res.push_back(ggml_reshape_2d(ctx0, sum, n_embd, 1));
+            ggml_tensor * weighted = ggml_mul(ctx0, rows, w); // [n_embd, n_states, n_tokens]
+            ggml_tensor * sum = ggml_view_2d(ctx0, weighted, n_embd, n_tokens, weighted->nb[2], 0);
+            for (int64_t k = 1; k < n_states; ++k) {
+                sum = ggml_add(ctx0, sum, ggml_view_2d(ctx0, weighted, n_embd, n_tokens, weighted->nb[2], k*weighted->nb[1]));
+            }
+            res.push_back(n_states == 1 ? ggml_cont(ctx0, sum) : sum);
         }
         return res;
     }

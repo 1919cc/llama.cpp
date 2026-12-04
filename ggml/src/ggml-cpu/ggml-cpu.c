@@ -1598,38 +1598,55 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
-    float tmp[16];
+    // kernels that compute 2 rows x 2 rows at once (i8mm) take two tokens of the same expert at a time
+    const bool two = type_traits_cpu[type].nrows == 2 && ne00 % (2*ggml_blck_size(type)) == 0;
+
+    float tmp[32];
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
-                const int64_t _i12 = ir1; // logical row index for this expert
+            const int64_t ir0_stop = MIN(iir0 + blck_0, ir0_end);
+            const int64_t ir1_stop = MIN(iir1 + blck_1, ir1_end);
 
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
-                const int id       = row_mapping.i1; // selected expert index
+            for (int64_t ir1 = iir1; ir1 < ir1_stop; ) {
+                const int n_row = two && ir1 + 1 < ir1_stop ? 2 : 1;
 
-                const int64_t  i11 = id % ne11;
-                const int64_t  i12 = row_mapping.i2; // row index in src1
+                const char * src1_col[2];
+                float      * dst_col[2];
+                for (int k = 0; k < n_row; ++k) {
+                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + k);
+                    const int64_t i1  = row_mapping.i1; // selected expert index
+                    const int64_t i12 = row_mapping.i2; // row index in src1
+                    const int64_t i11 = i1 % ne11;
 
-                const int64_t  i1 = id;  // selected expert index
-                const int64_t  i2 = i12; // row
-
-                // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
-                //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
-                //       the original src1 data pointer, so we should index using the indices directly
-                // TODO: this is a bit of a hack, we should probably have a better way to handle this
-                const char * src1_col = (const char *) wdata +
-                    (src1_cont || src1->type != vec_dot_type
-                    ? (i11      + i12*ne11)*row_size
-                    : (i11*nb11 + i12*nb12));
-
-                float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
-
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                    vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                    // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
+                    //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
+                    //       the original src1 data pointer, so we should index using the indices directly
+                    // TODO: this is a bit of a hack, we should probably have a better way to handle this
+                    src1_col[k] = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (i11      + i12*ne11)*row_size
+                        : (i11*nb11 + i12*nb12));
+                    dst_col[k] = (float *) ((char *) dst->data + (i1*nb1 + i12*nb2));
                 }
 
-                memcpy(&dst_col[iir0], tmp, (MIN(iir0 + blck_0, ir0_end) - iir0)*sizeof(float));
+                int64_t ir0 = iir0;
+                if (n_row == 2) {
+                    const size_t by = (size_t) (src1_col[1] - src1_col[0]); // the kernels only add it to the pointer
+                    for (; ir0 + 1 < ir0_stop; ir0 += 2) {
+                        vec_dot(ne00, &tmp[ir0 - iir0], 16, src0_cur + ir0*nb01, nb01, src1_col[0], by, 2);
+                    }
+                }
+                for (; ir0 < ir0_stop; ++ir0) {
+                    for (int k = 0; k < n_row; ++k) {
+                        vec_dot(ne00, &tmp[ir0 - iir0 + 16*k], 0, src0_cur + ir0*nb01, 0, src1_col[k], 0, 1);
+                    }
+                }
+
+                for (int k = 0; k < n_row; ++k) {
+                    memcpy(&dst_col[k][iir0], &tmp[16*k], (ir0_stop - iir0)*sizeof(float));
+                }
+                ir1 += n_row;
             }
         }
     }
