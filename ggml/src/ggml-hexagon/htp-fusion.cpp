@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
+#include <iterator>
+#include <unordered_map>
 
 static inline bool htp_same_tensor_data(const ggml_tensor * a, const ggml_tensor * b) {
     return a && b && (a == b || a->data == b->data);
@@ -1521,6 +1524,264 @@ static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, s
     }
 }
 
+// Fold the relative-position bias chain that build_attn_mha emits for HTP into a single op:
+//   S  = SUB(M, sinks)                     M [E, H, T], sinks [1, H, T]
+//   C  = CONT(PERMUTE(S, 1, 0, 2, 3))      [H, E, T]
+//   G  = GET_ROWS(C, idx)                  [H, n_kv, T]
+//   B  = CPY(PERMUTE(RESHAPE(G)))          [n_kv, T, H]
+//   K  = CPY(kq_mask)                      [n_kv, T]
+//   A  = ADD(B, K)
+//   D  = CPY(A)                            [n_kv, T, H] (F16)
+// into D = REL_MASK(M, sinks, idx, kq_mask).
+static void htp_fuse_rel_mask(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+    std::unordered_map<const ggml_tensor *, size_t> owner;
+    auto rebuild_owner = [&]() {
+        owner.clear();
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (nodes[i].fused.empty() && nodes[i].outputs.size() == 1 && nodes[i].outputs[0] == nodes[i].node) {
+                owner[nodes[i].node] = i;
+            }
+        }
+    };
+    rebuild_owner();
+
+    auto owned = [&](const ggml_tensor * t, ggml_op op, size_t * idx) -> bool {
+        if (!t || t->op != op || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+        auto it = owner.find(t);
+        if (it == owner.end()) {
+            return false;
+        }
+        *idx = it->second;
+        return true;
+    };
+    auto is_float = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16;
+    };
+
+    for (size_t f = 0; f < nodes.size(); ++f) {
+        const ggml_tensor * D = nodes[f].node;
+        if (!D || D->op != GGML_OP_CPY || !nodes[f].fused.empty() || nodes[f].outputs.size() != 1 ||
+            nodes[f].outputs[0] != D || D->type != GGML_TYPE_F16 || !ggml_is_contiguous(D) || D->ne[3] != 1) {
+            continue;
+        }
+
+        size_t ia, ib, im, ig, ik, is;
+        const ggml_tensor * A = D->src[0];
+        if (!owned(A, GGML_OP_ADD, &ia) || !ggml_are_same_shape(A, D)) {
+            continue;
+        }
+        const ggml_tensor * B = A->src[0];
+        const ggml_tensor * K = A->src[1];
+        if (!owned(B, GGML_OP_CPY, &ib) || !owned(K, GGML_OP_CPY, &im)) {
+            continue;
+        }
+
+        const ggml_tensor * P = B->src[0];
+        if (!P || P->op != GGML_OP_PERMUTE || !P->src[0] || P->src[0]->op != GGML_OP_RESHAPE) {
+            continue;
+        }
+        const ggml_tensor * G = P->src[0]->src[0];
+        if (!owned(G, GGML_OP_GET_ROWS, &ig)) {
+            continue;
+        }
+        const ggml_tensor * C   = G->src[0];
+        const ggml_tensor * idx = G->src[1];
+        if (!owned(C, GGML_OP_CONT, &ik) || !idx || idx->type != GGML_TYPE_I32) {
+            continue;
+        }
+        const ggml_tensor * P2 = C->src[0];
+        if (!P2 || P2->op != GGML_OP_PERMUTE) {
+            continue;
+        }
+        const ggml_tensor * S = P2->src[0];
+        if (!owned(S, GGML_OP_SUB, &is)) {
+            continue;
+        }
+        const ggml_tensor * M     = S->src[0];
+        const ggml_tensor * sinks = S->src[1];
+        const ggml_tensor * mask  = K->src[0];
+
+        const int64_t E    = M->ne[0];
+        const int64_t H    = M->ne[1];
+        const int64_t T    = M->ne[2];
+        const int64_t n_kv = D->ne[0];
+
+        if (!is_float(M) || !is_float(sinks) || !is_float(S) || !is_float(C) || !is_float(G) ||
+            !is_float(B) || !is_float(K) || !is_float(A) || mask->type != GGML_TYPE_F16) {
+            continue;
+        }
+        if (M->ne[3] != 1 || M->nb[0] != ggml_type_size(M->type) ||
+            sinks->ne[0] != 1 || sinks->ne[1] != H || sinks->ne[2] != T || sinks->ne[3] != 1 ||
+            !ggml_are_same_shape(S, M)) {
+            continue;
+        }
+        // C = cont(permute(S, 1, 0, 2, 3))
+        if (P2->ne[0] != H || P2->ne[1] != E || P2->ne[2] != T || P2->ne[3] != 1 ||
+            P2->nb[0] != S->nb[1] || P2->nb[1] != S->nb[0] || P2->nb[2] != S->nb[2]) {
+            continue;
+        }
+        // G = get_rows(C, idx): [H, n_kv, T]
+        if (idx->ne[0] != n_kv || idx->ne[1] != T || idx->ne[2] != 1 || idx->ne[3] != 1 ||
+            idx->nb[0] != sizeof(int32_t) ||
+            G->ne[0] != H || G->ne[1] != n_kv || G->ne[2] != T || G->ne[3] != 1) {
+            continue;
+        }
+        // B = cpy(permute(G, 2, 0, 1)): [n_kv, T, H]
+        if (P->ne[0] != n_kv || P->ne[1] != T || P->ne[2] != H || P->ne[3] != 1 ||
+            P->nb[0] != G->nb[1] || P->nb[1] != G->nb[2] || P->nb[2] != G->nb[0] ||
+            !ggml_are_same_shape(B, D)) {
+            continue;
+        }
+        // mask broadcast over heads, no padded rows
+        if (mask->ne[0] != n_kv || mask->ne[1] != T || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            mask->nb[0] != sizeof(ggml_fp16_t) || !ggml_are_same_shape(K, mask) ||
+            D->ne[1] != T || D->ne[2] != H) {
+            continue;
+        }
+
+        const size_t absorbed[] = { is, ik, ig, ib, im, ia };
+        bool ordered = is < ik && ik < ig && ig < ib && ib < ia && im < ia && ia < f;
+        if (!ordered) {
+            continue;
+        }
+        auto is_absorbed = [&](size_t k) {
+            return std::find(std::begin(absorbed), std::end(absorbed), k) != std::end(absorbed);
+        };
+
+        // intermediates must have no consumers outside the chain
+        const ggml_tensor * inter[] = { S, C, G, B, K, A };
+        bool safe = true;
+        for (size_t k = 0; k < nodes.size() && safe; ++k) {
+            if (k == f || is_absorbed(k)) {
+                continue;
+            }
+            for (const ggml_tensor * in : nodes[k].inputs) {
+                for (const ggml_tensor * t : inter) {
+                    if (htp_tensor_is_view_of(in, t)) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (!safe) {
+                    break;
+                }
+            }
+        }
+        if (!safe) {
+            continue;
+        }
+
+        // Inputs are read at the position of D: nothing in between may overwrite them. The sinks are
+        // preloaded into VTCM by the kernel, so only M, idx and the mask must not alias the output.
+        const ggml_tensor * ins[] = { M, sinks, idx, mask };
+        for (size_t k = is + 1; k < f && safe; ++k) {
+            if (is_absorbed(k)) {
+                continue;
+            }
+            for (const ggml_tensor * out : nodes[k].outputs) {
+                for (const ggml_tensor * t : ins) {
+                    if (out && htp_tensors_overlap(out, t)) {
+                        safe = false;
+                    }
+                }
+            }
+        }
+        if (!safe) {
+            continue;
+        }
+
+        auto aliases_inputs = [&](const ggml_tensor * t) {
+            return htp_tensors_overlap(t, M) || htp_tensors_overlap(t, idx) || htp_tensors_overlap(t, mask);
+        };
+
+        // SUB runs in place on M, so the allocator usually hands M's memory to D. In that case write
+        // the result into the buffer of C instead: C is allocated while M is still live, and its
+        // memory is otherwise unused by the fused chain. D's single consumer is redirected to it.
+        size_t      fa = nodes.size();
+        ggml_tensor redirect;
+        const bool  need_redirect = aliases_inputs(D);
+        if (need_redirect) {
+            if ((D->flags & GGML_TENSOR_FLAG_OUTPUT) || C->buffer != D->buffer || ggml_nbytes(C) < ggml_nbytes(D)) {
+                continue;
+            }
+            size_t n_users = 0;
+            for (size_t k = 0; k < nodes.size(); ++k) {
+                if (k == f || is_absorbed(k)) {
+                    continue;
+                }
+                for (const ggml_tensor * in : nodes[k].inputs) {
+                    if (htp_tensor_is_view_of(in, D)) {
+                        if (in != D || k < f) {
+                            safe = false;
+                        }
+                        if (fa != k) {
+                            fa = k;
+                            ++n_users;
+                        }
+                    }
+                }
+            }
+            if (!safe || n_users != 1) {
+                continue;
+            }
+
+            redirect           = *D;
+            redirect.data      = C->data;
+            redirect.view_src  = nullptr;
+            redirect.view_offs = 0;
+            if (aliases_inputs(&redirect)) {
+                continue;
+            }
+            for (size_t k = ik + 1; k < fa && safe; ++k) {
+                if (k == f || is_absorbed(k)) {
+                    continue;
+                }
+                for (const ggml_tensor * out : nodes[k].outputs) {
+                    if (out && htp_tensors_overlap(out, &redirect)) {
+                        safe = false;
+                    }
+                }
+            }
+            if (!safe) {
+                continue;
+            }
+        }
+
+        htp_opnode cand = nodes[f];
+        cand.opcode = HTP_OP_REL_MASK;
+        cand.inputs = { M, sinks, idx, mask };
+        cand.outputs = { need_redirect ? cand.add_dummy(redirect) : D };
+        cand.fused.clear();
+        for (const ggml_tensor * t : inter) {
+            cand.fused.push_back(t);
+        }
+        memset(cand.params, 0, sizeof(cand.params));
+        memset(cand.kernel_params, 0, sizeof(cand.kernel_params));
+        if (!htp_kparams_solve(sess, cand)) {
+            continue;
+        }
+
+        if (need_redirect) {
+            for (auto & in : nodes[fa].inputs) {
+                if (in == D) {
+                    in = cand.outputs[0];
+                }
+            }
+        }
+        nodes[f] = std::move(cand);
+        size_t sorted[std::size(absorbed)];
+        std::copy(std::begin(absorbed), std::end(absorbed), sorted);
+        std::sort(std::begin(sorted), std::end(sorted), std::greater<size_t>());
+        for (size_t k : sorted) {
+            nodes.erase(nodes.begin() + (ptrdiff_t) k);
+        }
+        f -= std::size(absorbed);
+        rebuild_owner();
+    }
+}
+
 void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     GGML_UNUSED(graph);
 
@@ -1535,5 +1796,8 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
     }
     if (htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
         htp_fuse_concat_ssm_conv(sess, nodes);
+    }
+    if (htp_fusion_enabled(HTP_FUSE_REL_MASK)) {
+        htp_fuse_rel_mask(sess, nodes);
     }
 }

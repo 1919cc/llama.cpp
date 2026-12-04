@@ -6206,6 +6206,92 @@ static bool htp_kparams_solve_binary_node(
     return false;
 }
 
+static bool htp_kparams_solve_rel_mask(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * m,
+    const struct ggml_tensor * sinks,
+    const struct ggml_tensor * idx,
+    const struct ggml_tensor * mask,
+    const struct ggml_tensor * dst,
+    struct htp_rel_mask_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    if (!m || !sinks || !idx || !mask || !dst) {
+        return false;
+    }
+    if ((m->type != GGML_TYPE_F32 && m->type != GGML_TYPE_F16) ||
+        (sinks->type != GGML_TYPE_F32 && sinks->type != GGML_TYPE_F16) ||
+        idx->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F16) {
+        return false;
+    }
+
+    const int64_t E    = m->ne[0];
+    const int64_t H    = m->ne[1];
+    const int64_t T    = m->ne[2];
+    const int64_t n_kv = dst->ne[0];
+
+    if (m->ne[3] != 1 || m->nb[0] != ggml_type_size(m->type) ||
+        sinks->ne[0] != 1 || sinks->ne[1] != H || sinks->ne[2] != T || sinks->ne[3] != 1 ||
+        sinks->nb[1] != ggml_type_size(sinks->type) ||
+        idx->ne[0] != n_kv || idx->ne[1] != T || idx->ne[2] != 1 || idx->ne[3] != 1 || idx->nb[0] != sizeof(int32_t) ||
+        mask->ne[0] != n_kv || mask->ne[1] != T || mask->ne[2] != 1 || mask->ne[3] != 1 || mask->nb[0] != sizeof(ggml_fp16_t) ||
+        dst->ne[1] != T || dst->ne[2] != H || dst->ne[3] != 1 || dst->nb[0] != sizeof(ggml_fp16_t)) {
+        return false;
+    }
+    if (E <= 0 || H <= 0 || T <= 0 || n_kv <= 0) {
+        return false;
+    }
+
+    const uint32_t m_es      = (uint32_t) ggml_type_size(m->type);
+    const size_t   vtcm_size = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx   = htp_session_n_hvx(sess);
+
+    uint32_t jc   = (std::min)(hex_round_up((uint32_t) n_kv, 64), 1024u);
+    uint32_t n_jc = (uint32_t) ((n_kv + jc - 1) / jc);
+
+    // split heads only when (t, kv chunk) pairs cannot keep every HVX thread busy
+    uint32_t n_hc = 1;
+    if ((uint64_t) T * n_jc < max_hvx) {
+        n_hc = (uint32_t) (std::min)((int64_t) ((max_hvx + T * n_jc - 1) / (T * n_jc)), H);
+    }
+    uint32_t hc = (uint32_t) ((H + n_hc - 1) / n_hc);
+
+    uint32_t n_tasks = 0;
+    uint32_t n_hvx   = 0;
+    struct htp_rel_mask_vtcm_layout layout;
+    while (true) {
+        n_hc    = (uint32_t) ((H + hc - 1) / hc);
+        n_tasks = (uint32_t) (T * n_hc * n_jc);
+        n_hvx   = (std::min)(max_hvx, n_tasks);
+        htp_rel_mask_vtcm_layout_build(&layout, (uint32_t) E, hc, jc, m_es, (uint32_t) (H * T), (uint32_t) ggml_type_size(sinks->type), n_hvx);
+        const bool fits_gather = m_es != sizeof(ggml_fp16_t) || (uint64_t) hc * E * m_es <= 65536;
+        if (fits_gather && layout.total_bytes <= vtcm_size) {
+            break;
+        }
+        if (hc > 1) {
+            hc = (hc + 1) / 2;
+        } else if (jc > 64) {
+            jc   = hex_round_up(jc / 2, 64);
+            n_jc = (uint32_t) ((n_kv + jc - 1) / jc);
+        } else {
+            return false;
+        }
+    }
+
+    kparams->n_hvx     = n_hvx;
+    kparams->vtcm_size = (uint32_t) layout.total_bytes;
+    kparams->hc        = hc;
+    kparams->jc        = jc;
+    kparams->n_hc      = n_hc;
+    kparams->n_jc      = n_jc;
+    kparams->n_tasks   = n_tasks;
+    kparams->div_n_hc  = init_fastdiv_values(n_hc);
+    kparams->div_n_jc  = init_fastdiv_values(n_jc);
+
+    return true;
+}
+
 bool htp_kparams_solve(
     const struct ggml_hexagon_session * sess,
     htp_opnode & node
@@ -6255,6 +6341,8 @@ bool htp_kparams_solve(
             return commit(htp_kparams_solve_lightning_indexer_impl(sess, src0, src1, src2, src3, dst, tmp.kparams<htp_lid_kernel_params>()));
         case HTP_OP_GET_ROWS:
             return commit(htp_kparams_solve_repeat_get_rows(sess, src0, src1, dst, tmp.kparams<htp_get_rows_kernel_params>()));
+        case HTP_OP_REL_MASK:
+            return commit(htp_kparams_solve_rel_mask(sess, src0, src1, src2, src3, dst, tmp.kparams<htp_rel_mask_kernel_params>()));
         default:
             break;
     }
