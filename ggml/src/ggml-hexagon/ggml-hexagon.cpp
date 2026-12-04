@@ -3374,7 +3374,10 @@ static void ggml_backend_hexagon_device_get_props(ggml_backend_dev_t dev, struct
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ true,
-        /* .mmap_support          = */ false,
+        // with host buffers (opt_hostbuf) CPU weights are better read into rpcmem, so keep the default load mode off
+        // mmap; otherwise mmap lets CPU weights stay in the page cache and NPU weights be copied once from it instead
+        // of being read into a staging buffer first
+        /* .mmap_support          = */ !opt_hostbuf,
         /* .fast_async_host_input = */ false,
     };
 }
