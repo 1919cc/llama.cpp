@@ -327,7 +327,50 @@ static __attribute__((always_inline)) inline void fa_hvx_pv_accum_fixed(
         uint32_t                 block_size,
         const uint32_t           n_pairs) {
     HVX_VectorPair * restrict vp = (HVX_VectorPair *) vkq;
-    HVX_VectorPair acc[8];
+    uint16_t p_buf[64] __attribute__((aligned(128)));
+    *(HVX_Vector *) p_buf = P;
+
+    if (n_pairs == 1) {
+        HVX_VectorPair acc0 = Q6_W_vcombine_VV(
+            HVX_OP_MUL_F32(Q6_V_hi_W(vp[0]), ms_vec),
+            HVX_OP_MUL_F32(Q6_V_lo_W(vp[0]), ms_vec)
+        );
+        HVX_VectorPair acc1 = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
+
+        const uint8_t * v_ptr   = v_base;
+        const size_t    stride4 = v_stride * 4;
+        uint32_t j = 0;
+        for (; j + 3 < block_size; j += 4) {
+            const HVX_Vector S0  = Q6_Vh_vsplat_R(p_buf[j + 0]);
+            const HVX_Vector S1  = Q6_Vh_vsplat_R(p_buf[j + 1]);
+            const HVX_Vector S2  = Q6_Vh_vsplat_R(p_buf[j + 2]);
+            const HVX_Vector S3  = Q6_Vh_vsplat_R(p_buf[j + 3]);
+
+            const HVX_Vector vx0 = *(const HVX_Vector *) (v_ptr + 0 * v_stride);
+            const HVX_Vector vx1 = *(const HVX_Vector *) (v_ptr + 1 * v_stride);
+            const HVX_Vector vx2 = *(const HVX_Vector *) (v_ptr + 2 * v_stride);
+            const HVX_Vector vx3 = *(const HVX_Vector *) (v_ptr + 3 * v_stride);
+
+            acc0 = hvx_vec_mpyacc_f32_f16(acc0, vx0, S0);
+            acc1 = hvx_vec_mpyacc_f32_f16(acc1, vx1, S1);
+            acc0 = hvx_vec_mpyacc_f32_f16(acc0, vx2, S2);
+            acc1 = hvx_vec_mpyacc_f32_f16(acc1, vx3, S3);
+            v_ptr += stride4;
+        }
+        for (; j < block_size; ++j) {
+            const HVX_Vector S0  = Q6_Vh_vsplat_R(p_buf[j]);
+            const HVX_Vector vx0 = *(const HVX_Vector *) v_ptr;
+            acc0 = hvx_vec_mpyacc_f32_f16(acc0, vx0, S0);
+            v_ptr += v_stride;
+        }
+        vp[0] = Q6_W_vcombine_VV(
+            HVX_OP_ADD_F32(Q6_V_hi_W(acc0), Q6_V_hi_W(acc1)),
+            HVX_OP_ADD_F32(Q6_V_lo_W(acc0), Q6_V_lo_W(acc1))
+        );
+        return;
+    }
+
+    HVX_VectorPair acc[4];
 
     #pragma clang loop unroll(full)
     for (uint32_t p = 0; p < n_pairs; ++p) {
@@ -341,8 +384,8 @@ static __attribute__((always_inline)) inline void fa_hvx_pv_accum_fixed(
     const size_t    stride2 = v_stride * 2;
     uint32_t j = 0;
     for (; j + 1 < block_size; j += 2) {
-        const HVX_Vector   S0  = hvx_vec_repl_f16(Q6_V_vror_VR(P, j * 2));
-        const HVX_Vector   S1  = hvx_vec_repl_f16(Q6_V_vror_VR(P, (j + 1) * 2));
+        const HVX_Vector   S0  = Q6_Vh_vsplat_R(p_buf[j + 0]);
+        const HVX_Vector   S1  = Q6_Vh_vsplat_R(p_buf[j + 1]);
         const HVX_Vector * vx0 = (const HVX_Vector *) v_ptr;
         const HVX_Vector * vx1 = (const HVX_Vector *) (v_ptr + v_stride);
 
@@ -354,7 +397,7 @@ static __attribute__((always_inline)) inline void fa_hvx_pv_accum_fixed(
         v_ptr += stride2;
     }
     if (j < block_size) {
-        const HVX_Vector   S0  = hvx_vec_repl_f16(Q6_V_vror_VR(P, j * 2));
+        const HVX_Vector   S0  = Q6_Vh_vsplat_R(p_buf[j]);
         const HVX_Vector * vx0 = (const HVX_Vector *) v_ptr;
         #pragma clang loop unroll(full)
         for (uint32_t p = 0; p < n_pairs; ++p) {
@@ -389,7 +432,9 @@ static __attribute__((noinline)) void fa_hvx_pv_accum_256(
 static __attribute__((noinline)) void fa_hvx_pv_accum_512(
         float * restrict vkq, const uint8_t * restrict v_base, size_t v_stride,
         HVX_Vector P, HVX_Vector ms_vec, uint32_t block_size) {
-    fa_hvx_pv_accum_fixed(vkq, v_base, v_stride, P, ms_vec, block_size, 8);
+    // Split into two 256-dim passes to avoid HVX register spilling
+    fa_hvx_pv_accum_fixed(vkq,       v_base,       v_stride, P, ms_vec, block_size, 4);
+    fa_hvx_pv_accum_fixed(vkq + 256, v_base + 512, v_stride, P, ms_vec, block_size, 4);
 }
 
 static __attribute__((noinline)) void fa_hvx_pv_accum_generic(
