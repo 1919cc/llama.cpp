@@ -4700,3 +4700,138 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+
+void ggml_q4_0_i8mm_pack_rows(const void * GGML_RESTRICT x0v, const void * GGML_RESTRICT x1v, int nb, void * GGML_RESTRICT dst) {
+    const block_q4_0 * GGML_RESTRICT x0 = x0v;
+    const block_q4_0 * GGML_RESTRICT x1 = x1v;
+    uint8_t * GGML_RESTRICT          d  = dst;
+
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
+    const int8x16_t  s8b = vdupq_n_s8(0x8);
+
+    for (int i = 0; i < nb; i++, d += GGML_Q4_0_I8MM_PACK_BLOCK) {
+        const uint8x16_t v0 = vld1q_u8(x0[i].qs);
+        const uint8x16_t v1 = vld1q_u8(x1[i].qs);
+
+        const int8x16_t x0_l = vsubq_s8(vreinterpretq_s8_u8(vandq_u8  (v0, m4b)), s8b);
+        const int8x16_t x0_h = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)),   s8b);
+        const int8x16_t x1_l = vsubq_s8(vreinterpretq_s8_u8(vandq_u8  (v1, m4b)), s8b);
+        const int8x16_t x1_h = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)),   s8b);
+
+        vst1q_s8((int8_t *) d +  0, vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x0_l), vreinterpretq_s64_s8(x1_l))));
+        vst1q_s8((int8_t *) d + 16, vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(x0_l), vreinterpretq_s64_s8(x1_l))));
+        vst1q_s8((int8_t *) d + 32, vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x0_h), vreinterpretq_s64_s8(x1_h))));
+        vst1q_s8((int8_t *) d + 48, vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(x0_h), vreinterpretq_s64_s8(x1_h))));
+
+        const float d0 = GGML_CPU_FP16_TO_FP32(x0[i].d);
+        const float d1 = GGML_CPU_FP16_TO_FP32(x1[i].d);
+        const float sc[4] = { d0, d0, d1, d1 };
+        vst1q_f32((float *) (d + 64), vld1q_f32(sc));
+    }
+}
+
+void ggml_q8_0_i8mm_pack_cols(const void * GGML_RESTRICT y0v, const void * GGML_RESTRICT y1v, int nb, void * GGML_RESTRICT dst) {
+    const block_q8_0 * GGML_RESTRICT y0 = y0v;
+    const block_q8_0 * GGML_RESTRICT y1 = y1v;
+    uint8_t * GGML_RESTRICT          d  = dst;
+
+    for (int i = 0; i < nb; i++, d += GGML_Q4_0_I8MM_PACK_BLOCK) {
+        const int8x16_t y0_l = vld1q_s8(y0[i].qs);
+        const int8x16_t y0_h = vld1q_s8(y0[i].qs + 16);
+        const int8x16_t y1_l = vld1q_s8(y1[i].qs);
+        const int8x16_t y1_h = vld1q_s8(y1[i].qs + 16);
+
+        vst1q_s8((int8_t *) d +  0, vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y0_l), vreinterpretq_s64_s8(y1_l))));
+        vst1q_s8((int8_t *) d + 16, vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y0_l), vreinterpretq_s64_s8(y1_l))));
+        vst1q_s8((int8_t *) d + 32, vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y0_h), vreinterpretq_s64_s8(y1_h))));
+        vst1q_s8((int8_t *) d + 48, vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y0_h), vreinterpretq_s64_s8(y1_h))));
+
+        const float d0 = GGML_CPU_FP16_TO_FP32(y0[i].d);
+        const float d1 = GGML_CPU_FP16_TO_FP32(y1[i].d);
+        const float sc[4] = { d0, d1, d0, d1 };
+        vst1q_f32((float *) (d + 64), vld1q_f32(sc));
+    }
+}
+
+// RP row pairs x TP token pairs; each 2x2 lane accumulates fma(dx*dy, (float) dot, acc) block by block,
+// the same operation sequence as the nrc == 2 path of ggml_vec_dot_q4_0_q8_0
+static inline __attribute__((always_inline)) void ggml_gemm_q4_0_q8_0_i8mm_tile(
+        int nb, const uint8_t * GGML_RESTRICT w, size_t ws, const uint8_t * GGML_RESTRICT a, size_t as,
+        float * GGML_RESTRICT out, int ld, const int RP, const int TP) {
+    float32x4_t acc[4][2];
+    for (int r = 0; r < RP; r++) {
+        for (int t = 0; t < TP; t++) {
+            acc[r][t] = vdupq_n_f32(0.0f);
+        }
+    }
+
+    for (int i = 0; i < nb; i++) {
+        const size_t off = (size_t) i * GGML_Q4_0_I8MM_PACK_BLOCK;
+
+        int8x16_t   b0[2], b1[2], b2[2], b3[2];
+        float32x4_t dy[2];
+        for (int t = 0; t < TP; t++) {
+            const int8_t * p = (const int8_t *) (a + t*as + off);
+            b0[t] = vld1q_s8(p +  0);
+            b1[t] = vld1q_s8(p + 16);
+            b2[t] = vld1q_s8(p + 32);
+            b3[t] = vld1q_s8(p + 48);
+            dy[t] = vld1q_f32((const float *) (p + 64));
+        }
+        for (int r = 0; r < RP; r++) {
+            const int8_t *    p  = (const int8_t *) (w + r*ws + off);
+            const int8x16_t   a0 = vld1q_s8(p +  0);
+            const int8x16_t   a1 = vld1q_s8(p + 16);
+            const int8x16_t   a2 = vld1q_s8(p + 32);
+            const int8x16_t   a3 = vld1q_s8(p + 48);
+            const float32x4_t dx = vld1q_f32((const float *) (p + 64));
+            for (int t = 0; t < TP; t++) {
+                int32x4_t s = vmmlaq_s32(vdupq_n_s32(0), a0, b0[t]);
+                s = vmmlaq_s32(s, a1, b1[t]);
+                s = vmmlaq_s32(s, a2, b2[t]);
+                s = vmmlaq_s32(s, a3, b3[t]);
+                acc[r][t] = vfmaq_f32(acc[r][t], vmulq_f32(dx, dy[t]), vcvtq_f32_s32(s));
+            }
+        }
+    }
+
+    // lanes: [r0 t0, r0 t1, r1 t0, r1 t1]
+    for (int r = 0; r < RP; r++) {
+        for (int t = 0; t < TP; t++) {
+            float * o0 = out + (2*r + 0)*ld + 2*t;
+            float * o1 = out + (2*r + 1)*ld + 2*t;
+            vst1_f32(o0, vget_low_f32 (acc[r][t]));
+            vst1_f32(o1, vget_high_f32(acc[r][t]));
+        }
+    }
+}
+
+void ggml_gemm_q4_0_q8_0_i8mm_packed(int nb, const void * GGML_RESTRICT wv, int n_rp, const void * GGML_RESTRICT av, int n_tp, float * GGML_RESTRICT out, int ld) {
+    const uint8_t * w  = wv;
+    const uint8_t * a  = av;
+    const size_t    ps = (size_t) nb * GGML_Q4_0_I8MM_PACK_BLOCK;
+
+    assert(n_rp >= 1 && n_rp <= 4);
+
+    int t = 0;
+    for (; t + 2 <= n_tp; t += 2) {
+        switch (n_rp) {
+            case 4: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 4, 2); break;
+            case 3: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 3, 2); break;
+            case 2: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 2, 2); break;
+            default: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 1, 2); break;
+        }
+    }
+    if (t < n_tp) {
+        switch (n_rp) {
+            case 4: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 4, 1); break;
+            case 3: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 3, 1); break;
+            case 2: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 2, 1); break;
+            default: ggml_gemm_q4_0_q8_0_i8mm_tile(nb, w, ps, a + t*ps, ps, out + 2*t, ld, 1, 1); break;
+        }
+    }
+}
+
+#endif // __aarch64__ && __ARM_FEATURE_MATMUL_INT8

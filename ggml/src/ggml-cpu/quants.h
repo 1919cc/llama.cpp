@@ -103,6 +103,18 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+// Q4_0 x Q8_0 GEMM on packed operands for i8mm (SMMLA), bit-exact with ggml_vec_dot_q4_0_q8_0 (nrc == 2).
+// A packed row pair / token pair holds, per block, the four 2x8 SMMLA operands (64 bytes)
+// followed by the four fp32 lane scales (16 bytes).
+#define GGML_Q4_0_I8MM_PACK_BLOCK 80
+void ggml_q4_0_i8mm_pack_rows(const void * GGML_RESTRICT x0, const void * GGML_RESTRICT x1, int nb, void * GGML_RESTRICT dst);
+void ggml_q8_0_i8mm_pack_cols(const void * GGML_RESTRICT y0, const void * GGML_RESTRICT y1, int nb, void * GGML_RESTRICT dst);
+// w: n_rp packed row pairs (stride nb*80), a: n_tp packed token pairs (stride nb*80)
+// out[r * ld + t] for r < 2*n_rp, t < 2*n_tp; n_rp <= 4
+void ggml_gemm_q4_0_q8_0_i8mm_packed(int nb, const void * GGML_RESTRICT w, int n_rp, const void * GGML_RESTRICT a, int n_tp, float * GGML_RESTRICT out, int ld);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

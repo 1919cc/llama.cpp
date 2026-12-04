@@ -1660,6 +1660,127 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+// Q4_0 experts on i8mm: the stock chunk loop re-unpacks every weight block for each pair of tokens.
+// Unpack row pairs once per tile instead and reuse them for all tokens of the expert. The result is
+// bit-exact with the stock loop: the same (row, token) entries go through the 2x2 kernel arithmetic,
+// and the leftovers of each 16-wide block still go through vec_dot with nrc == 1.
+#define MMID_I8MM_ROW_PAIRS 4   // row pairs per weight tile
+#define MMID_I8MM_TOK_PAIRS 32  // token pairs per activation group
+
+static size_t ggml_mmid_i8mm_ws_size(const struct ggml_tensor * src0) {
+    const size_t nb = (size_t) (src0->ne[0] / QK4_0);
+    return GGML_PAD((MMID_I8MM_ROW_PAIRS + MMID_I8MM_TOK_PAIRS) * nb * GGML_Q4_0_I8MM_PACK_BLOCK +
+                    2*MMID_I8MM_ROW_PAIRS * 2*MMID_I8MM_TOK_PAIRS * sizeof(float), 64);
+}
+
+static bool ggml_mmid_i8mm_supported(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
+    return src0->type == GGML_TYPE_Q4_0 && type_traits_cpu[GGML_TYPE_Q4_0].nrows == 2 &&
+           src1->type == GGML_TYPE_F32 && src0->ne[0] % (2*QK4_0) == 0;
+}
+
+static size_t ggml_mmid_i8mm_wdata_size(int n_tasks, const struct ggml_tensor * dst) {
+    if (!ggml_mmid_i8mm_supported(dst->src[0], dst->src[1])) {
+        return 0;
+    }
+    return 64 + (size_t) n_tasks * ggml_mmid_i8mm_ws_size(dst->src[0]);
+}
+
+static void ggml_compute_forward_mul_mat_id_i8mm_chunk(
+    struct ggml_tensor * dst,
+    const int64_t cur_a,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end,
+    const char * src0_cur,
+    const struct mmid_row_mapping * matrix_rows,
+    const size_t row_size,
+    const void * wdata,
+    char * ws) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    ggml_vec_dot_t const vec_dot = type_traits_cpu[GGML_TYPE_Q4_0].vec_dot;
+
+    const int    nb = (int) (ne00 / QK4_0);
+    const size_t ps = (size_t) nb * GGML_Q4_0_I8MM_PACK_BLOCK;
+
+    char  * w_pack = ws;
+    char  * a_pack = ws + MMID_I8MM_ROW_PAIRS * ps;
+    float * out    = (float *) (a_pack + MMID_I8MM_TOK_PAIRS * ps);
+    const int ld   = 2*MMID_I8MM_TOK_PAIRS;
+
+#define MMID_SRC1(ir1) ((const char *) wdata + (MMID_MATRIX_ROW(cur_a, ir1).i1 % ne11 + MMID_MATRIX_ROW(cur_a, ir1).i2*ne11)*row_size)
+#define MMID_DST(ir1)  ((float *) ((char *) dst->data + MMID_MATRIX_ROW(cur_a, ir1).i1*nb1 + MMID_MATRIX_ROW(cur_a, ir1).i2*nb2))
+
+    // the stock loop pairs entries inside 16-wide blocks; an odd block leaves its last entry unpaired
+    int64_t tok[2*MMID_I8MM_TOK_PAIRS]; // paired tokens of the current group
+    for (int64_t g1 = ir1_start; g1 < ir1_end; ) {
+        // collect up to MMID_I8MM_TOK_PAIRS pairs, whole 16-blocks at a time
+        int     n_tok = 0;
+        int64_t g1_end = g1;
+        while (g1_end < ir1_end && n_tok + 16 <= 2*MMID_I8MM_TOK_PAIRS) {
+            const int64_t cnt = MIN(16, ir1_end - g1_end);
+            for (int64_t k = 0; k < (cnt & ~1); ++k) {
+                tok[n_tok++] = g1_end + k;
+            }
+            if (cnt & 1) {
+                // unpaired token: every row through nrc == 1
+                const int64_t ir1 = g1_end + cnt - 1;
+                const char * y = MMID_SRC1(ir1);
+                float      * d = MMID_DST(ir1);
+                for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                    vec_dot(ne00, &d[ir0], 0, src0_cur + ir0*nb01, 0, y, 0, 1);
+                }
+            }
+            g1_end += cnt;
+        }
+
+        const int n_tp = n_tok / 2;
+        for (int p = 0; p < n_tp; ++p) {
+            ggml_q8_0_i8mm_pack_cols(MMID_SRC1(tok[2*p]), MMID_SRC1(tok[2*p + 1]), nb, a_pack + p*ps);
+        }
+
+        for (int64_t b0 = ir0_start; b0 < ir0_end; b0 += 16) {
+            const int64_t b0_end = MIN(b0 + 16, ir0_end);
+            const int64_t paired = b0 + ((b0_end - b0) & ~1);
+
+            for (int64_t r0 = b0; r0 < paired; r0 += 2*MMID_I8MM_ROW_PAIRS) {
+                const int n_rp = (int) MIN(MMID_I8MM_ROW_PAIRS, (paired - r0) / 2);
+                for (int rp = 0; rp < n_rp; ++rp) {
+                    ggml_q4_0_i8mm_pack_rows(src0_cur + (r0 + 2*rp)*nb01, src0_cur + (r0 + 2*rp + 1)*nb01, nb, w_pack + rp*ps);
+                }
+                if (n_tp > 0) {
+                    ggml_gemm_q4_0_q8_0_i8mm_packed(nb, w_pack, n_rp, a_pack, n_tp, out, ld);
+                    for (int t = 0; t < 2*n_tp; ++t) {
+                        float * d = MMID_DST(tok[t]);
+                        for (int r = 0; r < 2*n_rp; ++r) {
+                            d[r0 + r] = out[r*ld + t];
+                        }
+                    }
+                }
+            }
+            if (paired < b0_end) {
+                // unpaired row of an odd block: paired tokens through nrc == 1
+                for (int t = 0; t < 2*n_tp; ++t) {
+                    vec_dot(ne00, &MMID_DST(tok[t])[paired], 0, src0_cur + paired*nb01, 0, MMID_SRC1(tok[t]), 0, 1);
+                }
+            }
+        }
+
+        g1 = g1_end;
+    }
+
+#undef MMID_SRC1
+#undef MMID_DST
+}
+#endif
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -1770,6 +1891,11 @@ static void ggml_compute_forward_mul_mat_id(
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+    char * i8mm_scratch = incr_ptr_aligned(&wdata_cur, ggml_mmid_i8mm_wdata_size(nth, dst), 64);
+    const bool use_i8mm = !params->use_ref && ggml_mmid_i8mm_supported(src0, src1);
+#endif
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
@@ -1924,6 +2050,16 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_start = dr1 * ith1;
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+            if (use_i8mm && ir1_end - ir1_start >= 4) {
+                ggml_compute_forward_mul_mat_id_i8mm_chunk(
+                    dst, cur_a,
+                    ir0_start, ir0_end, ir1_start, ir1_end,
+                    src0_cur, matrix_rows, row_size, wdata,
+                    (char *) GGML_PAD((uintptr_t) i8mm_scratch, 64) + (size_t) ith * ggml_mmid_i8mm_ws_size(src0)
+                );
+            } else
+#endif
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
@@ -3119,6 +3255,9 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+                        cur += 64 + ggml_mmid_i8mm_wdata_size(n_tasks, node);
+#endif
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
