@@ -2738,6 +2738,11 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
     if (todo.empty()) {
         return;
     }
+    // biggest first: a large weight (the token embedding of a tied output, 215-330 MB in q6_K) started last would
+    // run alone after the other worker has finished
+    std::stable_sort(todo.begin(), todo.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
+        return ggml_nbytes(a) > ggml_nbytes(b);
+    });
 
     const int n_workers = todo.size() > 1 ? 2 : 1;
     std::atomic<size_t> next{0};
