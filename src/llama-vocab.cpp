@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <deque>
 #include <forward_list>
+#include <future>
 #include <limits>
 #include <map>
 #include <queue>
@@ -2165,8 +2166,18 @@ struct llama_vocab::impl {
                    (std::hash<std::string_view>{}(p.second) << 1);
         }
     };
-    std::deque<std::string> bpe_rank_strs; // stable backing storage for bpe_ranks keys
+    std::string bpe_merges_text; // the merges, "left right" each, back to back: backing storage of the bpe_ranks keys
+    uint32_t    n_merges = 0;
     std::unordered_map<bpe_rank_key, int, pair_hash> bpe_ranks;
+    // bpe_ranks is built on a worker thread while the model loads (130 ms for the 514k merges of Gemma 4 on a phone);
+    // everything that reads it waits for it first
+    std::shared_future<void> bpe_ranks_built;
+
+    void wait_bpe_ranks() const {
+        if (bpe_ranks_built.valid()) {
+            bpe_ranks_built.wait();
+        }
+    }
 
     // set of all tokens that cause "end of generation"
     std::set<llama_token> special_eog_ids;
@@ -2182,7 +2193,9 @@ struct llama_vocab::impl {
 
     impl(const impl &) = delete;
 
-    ~impl() = default;
+    ~impl() {
+        wait_bpe_ranks();
+    }
 
     void load(llama_model_loader & ml, const LLM_KV & kv);
 
@@ -2266,17 +2279,35 @@ bool llama_vocab::impl::load_bpe_ranks(const gguf_context * ctx, const LLM_KV & 
         throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_MERGES).c_str()));
     }
 
-    const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
-    bpe_ranks.reserve(n_merges);
-    for (int i = 0; i < n_merges; i++) {
-        const char * word = gguf_get_arr_str(ctx, merges_keyidx, i);
-
-        const char * sep = *word ? strchr(word + 1, ' ') : nullptr;
-
-        auto & left  = bpe_rank_strs.emplace_back(word, sep ? sep - word : 0);
-        auto & right = bpe_rank_strs.emplace_back(sep ? sep + 1 : "");
-        bpe_ranks.emplace(bpe_rank_key(left, right), i);
+    // copy the merges out of the GGUF context, which is freed after loading, then build the map in the background
+    GGML_ASSERT(!bpe_ranks_built.valid() && "BPE merges loaded twice");
+    n_merges = gguf_get_arr_n(ctx, merges_keyidx);
+    std::vector<uint32_t> ends(n_merges);
+    size_t total = 0;
+    for (uint32_t i = 0; i < n_merges; i++) {
+        total += strlen(gguf_get_arr_str(ctx, merges_keyidx, i));
     }
+    bpe_merges_text.reserve(total);
+    for (uint32_t i = 0; i < n_merges; i++) {
+        bpe_merges_text += gguf_get_arr_str(ctx, merges_keyidx, i);
+        ends[i] = (uint32_t) bpe_merges_text.size();
+    }
+
+    bpe_ranks_built = std::async(std::launch::async, [this, ends = std::move(ends)]() {
+        const std::string_view text(bpe_merges_text);
+        bpe_ranks.reserve(n_merges);
+        size_t begin = 0;
+        for (uint32_t i = 0; i < n_merges; i++) {
+            const std::string_view word = text.substr(begin, ends[i] - begin);
+            begin = ends[i];
+
+            // same split as before: the first space after the first character
+            const size_t sep = word.empty() ? std::string_view::npos : word.find(' ', 1);
+            const std::string_view left  = sep == std::string_view::npos ? std::string_view() : word.substr(0, sep);
+            const std::string_view right = sep == std::string_view::npos ? std::string_view() : word.substr(sep + 1);
+            bpe_ranks.emplace(bpe_rank_key(left, right), (int) i);
+        }
+    }).share();
     return true;
 }
 
@@ -4331,7 +4362,7 @@ int32_t llama_vocab::impl::detokenize(
 void llama_vocab::impl::print_info() const {
     LLAMA_LOG_INFO("%s: vocab type            = %s\n",     __func__, type_name().c_str());
     LLAMA_LOG_INFO("%s: n_vocab               = %u\n",     __func__, vocab.n_tokens());
-    LLAMA_LOG_INFO("%s: n_merges              = %u\n",     __func__, (uint32_t) bpe_ranks.size());
+    LLAMA_LOG_INFO("%s: n_merges              = %u\n",     __func__, n_merges);
 
     // special tokens
     if (special_bos_id  != LLAMA_TOKEN_NULL)    { LLAMA_LOG_INFO( "%s: BOS token             = %d '%s'\n", __func__, special_bos_id,     id_to_token.at(special_bos_id).text.c_str() );  }
@@ -4622,6 +4653,7 @@ int llama_vocab::find_bpe_rank(std::string_view token_left, std::string_view tok
     GGML_ASSERT(token_left.find(' ')  == std::string_view::npos);
     GGML_ASSERT(token_right.find(' ') == std::string_view::npos);
 
+    pimpl->wait_bpe_ranks();
     auto it = pimpl->bpe_ranks.find(std::make_pair(token_left, token_right));
     if (it == pimpl->bpe_ranks.end()) {
         return -1;
@@ -4631,6 +4663,7 @@ int llama_vocab::find_bpe_rank(std::string_view token_left, std::string_view tok
 }
 
 std::vector<std::string> llama_vocab::get_bpe_merges() const {
+    pimpl->wait_bpe_ranks();
     int max_rank = -1;
     for (const auto & pair : pimpl->bpe_ranks) {
         max_rank = std::max(max_rank, pair.second);
