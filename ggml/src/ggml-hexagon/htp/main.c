@@ -1062,6 +1062,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_DIAG:
             return op_diag(octx);
 
+        case HTP_OP_REL_MASK:
+            return op_rel_mask(octx);
+
         case HTP_OP_SOLVE_TRI:
             return op_solve_tri(octx);
 

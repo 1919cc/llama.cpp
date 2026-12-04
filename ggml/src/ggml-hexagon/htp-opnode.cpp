@@ -16,6 +16,7 @@
 #include "htp/lightning-indexer-ops.h"
 #include "htp/matmul-ops.h"
 #include "htp/pad-ops.h"
+#include "htp/rel-mask-ops.h"
 #include "htp/repeat-ops.h"
 #include "htp/roll-ops.h"
 #include "htp/set-rows-ops.h"
@@ -52,6 +53,7 @@ std::string htp_opnode::name() const {
         }
         case HTP_OP_MUL_MAT_ID_NX:  return "MUL_MAT_ID_NX";
         case HTP_OP_MUL_ID:         return "MUL_ID";
+        case HTP_OP_REL_MASK:       return "REL_MASK";
         case HTP_OP_ADD:
         case HTP_OP_SUB:
         case HTP_OP_MUL:
@@ -297,6 +299,10 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_roll_kernel_params>();
         snprintf(str, max_size, "k%d nhvx %u vtcm %u", (int) kparams->kernel_type,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_REL_MASK) {
+        const auto * kparams = node.kparams<htp_rel_mask_kernel_params>();
+        snprintf(str, max_size, "nhvx %u hc %u jc %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->hc,
+                 (unsigned int) kparams->jc, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_DIAG) {
         const auto * kparams = node.kparams<htp_diag_kernel_params>();
         snprintf(str, max_size, "nhvx %u chunk %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_elems, (unsigned int) kparams->vtcm_size);
