@@ -810,6 +810,16 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         return;
     }
 
+    // tile a weight as it is uploaded: the tiles are written straight from the loader's data (the file mapping),
+    // which saves the raw copy and the repack of the first graph. ggml_hexagon_graph_repack() turns it back if no
+    // MUL_MAT reads it.
+    if (offset == 0 && size == ggml_nbytes(tensor) &&
+        ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_hexagon_tensor_can_tile(tensor)) {
+        htp_repack_tensor_tiled(tensor, data, size);
+        ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+        return;
+    }
+
     ggml_hexagon_copy_parallel((char *) tensor->data + offset, data, size);
 }
 
@@ -2748,17 +2758,50 @@ static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_sessio
 static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {
     std::vector<ggml_tensor *> todo;
     std::unordered_set<const ggml_tensor *> seen;
+    std::unordered_set<ggml_tensor *> mm_weights;
+    std::unordered_set<ggml_tensor *> other_tiled;
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * n = graph->nodes[i];
         if (!ggml_hexagon_op_is_compute(n)) {
             continue;
         }
-        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+        const bool mm = n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID;
+        if (mm) {
             ggml_tensor * w = n->src[0];
+            mm_weights.insert(w);
             if (ggml_hexagon_tensor_needs_repack(w) && seen.insert(w).second) {
                 todo.push_back(w);
             }
         }
+        // a weight tiled on upload that is read by other ops (GET_ROWS reads tiles)
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            ggml_tensor * s = n->src[j];
+            if (s == nullptr) {
+                continue;
+            }
+            ggml_tensor * root = s;
+            while (root->view_src) {
+                root = root->view_src;
+            }
+            if (!ggml_hexagon_tensor_is_tiled(root)) {
+                continue;
+            }
+            if (j == 0 && s == root && (mm || n->op == GGML_OP_GET_ROWS)) {
+                continue;
+            }
+            other_tiled.insert(root);
+        }
+    }
+    for (ggml_tensor * t : other_tiled) {
+        if (mm_weights.count(t)) {
+            continue;
+        }
+        const size_t size = ggml_nbytes(t);
+        HEX_VERBOSE("ggml-hex: %s rt-untile %s|size %zu\n", sess->c_name(), htp_format_tensor(t, HTP_OPFMT_TENSOR).c_str(), size);
+        std::unique_ptr<uint8_t[]> flat(new uint8_t[size]);
+        htp_unpack_tensor_tiled(flat.get(), t, 0, size);
+        ggml_hexagon_tensor_clear_flags(t, HTP_TENSOR_TILED);
+        memcpy(t->data, flat.get(), size);
     }
     if (todo.empty()) {
         return;
