@@ -2699,26 +2699,62 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
     return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE);
 }
 
-static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
-    if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
-        return;
+static bool ggml_hexagon_tensor_needs_repack(const ggml_tensor * tensor) {
+    return tensor->data != nullptr && !ggml_hexagon_tensor_is_tiled(tensor) && ggml_hexagon_tensor_can_tile(tensor);
+}
+
+// scratch holds the raw copy; it is reused across tensors and left uninitialized (a std::vector would zero it first)
+static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess,
+                                       std::unique_ptr<uint8_t[]> & scratch, size_t & scratch_size) {
+    const size_t size = ggml_nbytes(tensor);
+    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), size);
+    if (scratch_size < size) {
+        scratch.reset(new uint8_t[size]);
+        scratch_size = size;
     }
-    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(tensor));
-    std::vector<uint8_t> raw(ggml_nbytes(tensor));
-    memcpy(raw.data(), tensor->data, raw.size());
-    htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
+    memcpy(scratch.get(), tensor->data, size);
+    htp_repack_tensor_tiled(tensor, scratch.get(), size);
     ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 }
 
+// The first graph that uses the weights repacks all of them (on SM8845, 0.5 s for the 1 GB of LFM3-1.7B, part of
+// the time to first token). Each repack splits its matrix over at most 4 threads, so 2 tensors at a time keep 8
+// cores busy and overlap the copy of one tensor with the tiling of the other.
 static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {
+    std::vector<ggml_tensor *> todo;
+    std::unordered_set<const ggml_tensor *> seen;
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * n = graph->nodes[i];
         if (!ggml_hexagon_op_is_compute(n)) {
             continue;
         }
         if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
-            ggml_hexagon_tensor_repack(n->src[0], sess);
+            ggml_tensor * w = n->src[0];
+            if (ggml_hexagon_tensor_needs_repack(w) && seen.insert(w).second) {
+                todo.push_back(w);
+            }
         }
+    }
+    if (todo.empty()) {
+        return;
+    }
+
+    const int n_workers = todo.size() > 1 ? 2 : 1;
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        std::unique_ptr<uint8_t[]> scratch;
+        size_t scratch_size = 0;
+        for (size_t i = next++; i < todo.size(); i = next++) {
+            ggml_hexagon_tensor_repack(todo[i], sess, scratch, scratch_size);
+        }
+    };
+    std::vector<std::thread> workers;
+    for (int i = 1; i < n_workers; ++i) {
+        workers.emplace_back(work);
+    }
+    work();
+    for (auto & t : workers) {
+        t.join();
     }
 }
 
