@@ -2716,10 +2716,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
-                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
-                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                    ggml_tensor * act = ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta));
                     if (lb > 0.0f) {
-                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                        act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                        up  = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), beta*lb);
+                    } else {
+                        act = ggml_mul(ctx0, ggml_scale(ctx0, act, beta), ggml_sigmoid(ctx0, cur));
                     }
                     cur = ggml_mul(ctx0, act, up);
                     cb(cur, "ffn_moe_situ", il);
