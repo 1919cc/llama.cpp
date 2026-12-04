@@ -296,12 +296,6 @@ static bool htp_flash_attn_is_hmx_eligible(
         return true;
     }
 
-    // W8A8 HMX pads M=1 decode rows to 64, so HVX is much faster for quantized KV decode.
-    if (k->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q8_0 ||
-        k->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q4_0) {
-        return false;
-    }
-
     if (DK == 256 && n_kv_heads < total_threads) {
         return true;
     }
@@ -418,7 +412,9 @@ static bool htp_kparams_solve_flash_attn(
     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
         const uint32_t DK_pad = hex_round_up(DK, 64);
         const uint32_t DV_pad = hex_round_up(DV, 64);
-        const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+        // Prefer HMX_F16 with overlapped HVX dequant over W8A8 across all DK/DV; opt-in via FA_SELECT>=5
+        const bool use_w8a8 = (opt_fa_select >= 5 && neq1 > 1 &&
+                               k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
                                DK % 32 == 0 && DV % 32 == 0 && DK <= 768);
         const bool has_mask       = (mask != nullptr);
         const bool mask_broadcast = (has_mask && mask->ne[2] == 1);
