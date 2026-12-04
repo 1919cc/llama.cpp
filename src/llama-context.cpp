@@ -321,6 +321,35 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // On Hexagon the Inkling 2 position bias is folded into a per-head F32 mask of
+    // n_ctx x n_ubatch x n_head values. All of the compute buffer must fit in the NPU
+    // address space (about 3.2 GB, KV cache included), so cap n_ubatch for long
+    // contexts: 36864 cells needed 3.6 GB at n_ubatch 512 and 1.8 GB at 256, about
+    // 1.6 mask-sized tensors, so count 2 against a 2.5 GiB budget.
+    if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        bool on_htp = false;
+        for (uint32_t il = 0; il < hparams.n_layer() && !on_htp; ++il) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            const char * dname = dev ? ggml_backend_dev_name(dev) : nullptr;
+            on_htp = dname && strncmp(dname, "HTP", 3) == 0;
+        }
+        uint32_t n_head_max = 1;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            n_head_max = std::max(n_head_max, hparams.n_head(il));
+        }
+        const uint64_t budget    = 5ull << 29;
+        const uint64_t per_token = (uint64_t) cparams.n_ctx * n_head_max * sizeof(float) * 2;
+        if (on_htp && (uint64_t) cparams.n_ubatch * per_token > budget) {
+            uint32_t n_ub = 32;
+            while ((uint64_t) n_ub * 2 * per_token <= budget && n_ub * 2 < cparams.n_ubatch) {
+                n_ub *= 2;
+            }
+            LLAMA_LOG_WARN("%s: n_ubatch %u -> %u so the folded position bias fits the Hexagon address space\n",
+                    __func__, cparams.n_ubatch, n_ub);
+            cparams.n_ubatch = n_ub;
+        }
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
