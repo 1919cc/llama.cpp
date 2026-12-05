@@ -68,11 +68,14 @@ static inline void hmx_w8a8_emit_scales_and_bias_zp0(
     bias_out[3] = v_ib;
 }
 
-static inline HVX_Vector hmx_w8a8_scale_qf_from_max_f32(HVX_Vector v_max_sf, float num) {
+static inline HVX_Vector hmx_w8a8_scale_sf_from_max_f32(HVX_Vector v_max_sf, float num) {
     HVX_VectorPred q_pos  = Q6_Q_vcmp_gt_VsfVsf(v_max_sf, hvx_vec_splat_f32(1e-30f));
     HVX_Vector v_inv_raw  = hvx_vec_inverse_f32(v_max_sf);
-    HVX_Vector v_scale_sf = Q6_V_vmux_QVV(q_pos, hvx_vec_mul_f32_f32(v_inv_raw, hvx_vec_splat_f32(num)), Q6_V_vzero());
-    return hvx_vec_f32_to_qf32(v_scale_sf);
+    return Q6_V_vmux_QVV(q_pos, hvx_vec_mul_f32_f32(v_inv_raw, hvx_vec_splat_f32(num)), Q6_V_vzero());
+}
+
+static inline HVX_Vector hmx_w8a8_scale_qf_from_max_f32(HVX_Vector v_max_sf, float num) {
+    return hvx_vec_f32_to_qf32(hmx_w8a8_scale_sf_from_max_f32(v_max_sf, num));
 }
 
 static inline HVX_Vector hmx_w8a8_inv127_from_max_f32(HVX_Vector v_max_sf) {
@@ -195,6 +198,55 @@ static inline void hmx_pack_hf_quad_to_u8_cm_pair(
         Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_lo_W(w_u8), v_zp_u8), v_min_u8b);
     ((HVX_Vector *) (tile_base + (size_t) (kt + 1) * HMX_W8A8_ACT_TILE_SIZE))[rg] =
         Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_hi_W(w_u8), v_zp_u8), v_min_u8b);
+}
+
+static inline bool hmx_w8a8_f16_inv_scales_quad(
+        HVX_Vector vmax0,
+        HVX_Vector vmax1,
+        HVX_Vector vmax2,
+        HVX_Vector vmax3,
+        float scale_out,
+        float * restrict d_a_out,
+        HVX_Vector * restrict v_inv0_hf,
+        HVX_Vector * restrict v_inv1_hf,
+        HVX_Vector * restrict v_inv2_hf,
+        HVX_Vector * restrict v_inv3_hf,
+        HVX_Vector * restrict v_inv0_sf,
+        HVX_Vector * restrict v_inv1_sf,
+        HVX_Vector * restrict v_inv2_sf,
+        HVX_Vector * restrict v_inv3_sf) {
+    const HVX_Vector v_scale_out = hvx_vec_splat_f32(scale_out);
+    const HVX_Vector v_127       = hvx_vec_splat_f32(127.0f);
+    const HVX_Vector v_eps       = hvx_vec_splat_f32(1e-30f);
+
+    HVX_Vector v_m02 = Q6_V_lo_W(Q6_W_vshuff_VVR(vmax2, vmax0, -4));
+    HVX_Vector v_m13 = Q6_V_lo_W(Q6_W_vshuff_VVR(vmax3, vmax1, -4));
+    HVX_Vector v_m4  = Q6_V_lo_W(Q6_W_vshuff_VVR(v_m13, v_m02, -4));
+    hvx_vec_store_u(d_a_out, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_m4, v_scale_out));
+
+    HVX_Vector v_inv4 = Q6_V_vmux_QVV(
+        Q6_Q_vcmp_gt_VsfVsf(v_m4, v_eps),
+        hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(v_m4), v_127),
+        Q6_V_vzero());
+
+    uint32_t u0 = (uint32_t) Q6_R_vextract_VR(v_inv4, 0);
+    uint32_t u1 = (uint32_t) Q6_R_vextract_VR(v_inv4, 4);
+    uint32_t u2 = (uint32_t) Q6_R_vextract_VR(v_inv4, 8);
+    uint32_t u3 = (uint32_t) Q6_R_vextract_VR(v_inv4, 12);
+    // Use native Vhf multiply when all 4 scales fit in FP16 normal range (<= 32768.0f).
+    if ((u0 <= 0x47000000u) & (u1 <= 0x47000000u) & (u2 <= 0x47000000u) & (u3 <= 0x47000000u)) {
+        HVX_Vector inv_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_vzero(), hvx_vec_f32_to_qf32(v_inv4)));
+        *v_inv0_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 0)  & 0xffffu);
+        *v_inv1_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 4)  & 0xffffu);
+        *v_inv2_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 8)  & 0xffffu);
+        *v_inv3_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 12) & 0xffffu);
+        return true;
+    }
+    *v_inv0_sf = Q6_V_vsplat_R(u0);
+    *v_inv1_sf = Q6_V_vsplat_R(u1);
+    *v_inv2_sf = Q6_V_vsplat_R(u2);
+    *v_inv3_sf = Q6_V_vsplat_R(u3);
+    return false;
 }
 #endif
 
