@@ -539,7 +539,11 @@ static __attribute__((noinline)) void hvx_swiglu_f16_vec(HVX_Vector * restrict v
                                                          const HVX_Vector * restrict vsrc0,
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
+#if __HVX_ARCH__ >= 81
+    _Pragma("clang loop unroll(disable)")
+#else
     _Pragma("clang loop pipeline(disable) unroll(disable)")
+#endif
     for (uint32_t i = 0; i + 1 < nvec; i += 2) {
         HVX_Vector     x0   = vsrc0[i + 0];
         HVX_Vector     x1   = vsrc0[i + 1];
@@ -726,6 +730,14 @@ static __attribute__((noinline)) void hvx_sigglu_f16_vec(HVX_Vector * restrict v
                                                          const HVX_Vector * restrict vsrc0,
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
+#if __HVX_ARCH__ >= 81
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i + 1 < nvec; i += 2) {
+        HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(vsrc0[i + 0], vsrc0[i + 1]);
+        vdst[i + 0]         = hvx_vec_mul_f16_f16(Q6_V_lo_W(sigp), vsrc1[i + 0]);
+        vdst[i + 1]         = hvx_vec_mul_f16_f16(Q6_V_hi_W(sigp), vsrc1[i + 1]);
+    }
+#else
     for (uint32_t i = 0; i + 2 < nvec; i += 3) {
         HVX_Vector sig0 = hvx_vec_fast_sigmoid_f16(vsrc0[i + 0]);
         HVX_Vector sig1 = hvx_vec_fast_sigmoid_f16(vsrc0[i + 1]);
@@ -734,6 +746,7 @@ static __attribute__((noinline)) void hvx_sigglu_f16_vec(HVX_Vector * restrict v
         vdst[i + 1]     = hvx_vec_mul_f16_f16(sig1, vsrc1[i + 1]);
         vdst[i + 2]     = hvx_vec_mul_f16_f16(sig2, vsrc1[i + 2]);
     }
+#endif
 }
 
 static __attribute__((noinline)) void hvx_sigglu_f16_tail(HVX_Vector * restrict vdst,
@@ -759,11 +772,19 @@ static inline void hvx_sigglu_f16_aa(uint8_t * restrict dst, const uint8_t * res
     const uint32_t nloe = n % epv;
     uint32_t       i    = 0;
 
+#if __HVX_ARCH__ >= 81
+    if (nvec >= 2) {
+        const uint32_t nvec2 = nvec & ~1u;
+        hvx_sigglu_f16_vec(vdst, vsrc0, vsrc1, nvec2);
+        i = nvec2;
+    }
+#else
     if (nvec >= 3) {
         const uint32_t nvec3 = nvec - (nvec % 3);
         hvx_sigglu_f16_vec(vdst, vsrc0, vsrc1, nvec3);
         i = nvec3;
     }
+#endif
     for (; i < nvec; i++) {
         hvx_sigglu_f16_tail(vdst + i, vsrc0 + i, vsrc1 + i, epv);
     }
