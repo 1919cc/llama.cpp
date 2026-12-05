@@ -54,180 +54,264 @@ static inline void hvx_dot_f16_f16_aa(float * restrict r, const void * restrict 
     hvx_vec_store_u(r, 4, rsum);
 }
 
-static inline HVX_Vector hvx_dot_f16_f16_aa_rx4(const void * restrict y,
-                                                const uint8_t * restrict x,
-                                                const size_t stride_x,
-                                                const size_t nvec,
-                                                const size_t nloe) {
-    const HVX_Vector * restrict vx0 = (const HVX_Vector * restrict) x;                   // fp16
-    const HVX_Vector * restrict vx1 = (const HVX_Vector * restrict) (x + stride_x);      // fp16
-    const HVX_Vector * restrict vx2 = (const HVX_Vector * restrict) (x + stride_x * 2);  // fp16
-    const HVX_Vector * restrict vx3 = (const HVX_Vector * restrict) (x + stride_x * 3);  // fp16
-    const HVX_Vector * restrict vy  = (const HVX_Vector * restrict) y;                   // fp16
+static __attribute__((always_inline)) inline HVX_Vector hvx_fa_reduce_pair_f32(HVX_Vector v0, HVX_Vector v1, int32_t rt) {
+    HVX_VectorPair p = Q6_W_vshuff_VVR(v1, v0, rt);
+    return HVX_OP_ADD_F32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+}
 
-    HVX_VectorPair rsum0_p = Q6_W_vcombine_VV(Q6_V_vsplat_R(0), Q6_V_vsplat_R(0));
-    HVX_VectorPair rsum1_p = Q6_W_vcombine_VV(Q6_V_vsplat_R(0), Q6_V_vsplat_R(0));
-    HVX_VectorPair rsum2_p = Q6_W_vcombine_VV(Q6_V_vsplat_R(0), Q6_V_vsplat_R(0));
-    HVX_VectorPair rsum3_p = Q6_W_vcombine_VV(Q6_V_vsplat_R(0), Q6_V_vsplat_R(0));
+static __attribute__((always_inline)) inline HVX_Vector hvx_fa_reduce_quad_f32(HVX_VectorPair p0, HVX_VectorPair p1, HVX_VectorPair p2, HVX_VectorPair p3) {
+    HVX_Vector s01 = hvx_fa_reduce_pair_f32(
+        HVX_OP_ADD_F32(Q6_V_lo_W(p0), Q6_V_hi_W(p0)),
+        HVX_OP_ADD_F32(Q6_V_lo_W(p1), Q6_V_hi_W(p1)), 4);
+    HVX_Vector s23 = hvx_fa_reduce_pair_f32(
+        HVX_OP_ADD_F32(Q6_V_lo_W(p2), Q6_V_hi_W(p2)),
+        HVX_OP_ADD_F32(Q6_V_lo_W(p3), Q6_V_hi_W(p3)), 4);
+    return hvx_fa_reduce_pair_f32(s01, s23, 8);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector hvx_fa_dot4_f16_64(HVX_Vector y0, size_t stride_x, const uint8_t * restrict x) {
+    const HVX_VectorPair p0 = hvx_vec_mpy_f32_f16(*(const HVX_Vector *) (x + 0 * stride_x), y0);
+    const HVX_VectorPair p1 = hvx_vec_mpy_f32_f16(*(const HVX_Vector *) (x + 1 * stride_x), y0);
+    const HVX_VectorPair p2 = hvx_vec_mpy_f32_f16(*(const HVX_Vector *) (x + 2 * stride_x), y0);
+    const HVX_VectorPair p3 = hvx_vec_mpy_f32_f16(*(const HVX_Vector *) (x + 3 * stride_x), y0);
+    return hvx_fa_reduce_quad_f32(p0, p1, p2, p3);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector hvx_fa_dot4_f16_128(HVX_Vector y0, HVX_Vector y1, size_t stride_x, const uint8_t * restrict x) {
+    const HVX_Vector * vx0 = (const HVX_Vector *) (x + 0 * stride_x);
+    const HVX_Vector * vx1 = (const HVX_Vector *) (x + 1 * stride_x);
+    const HVX_Vector * vx2 = (const HVX_Vector *) (x + 2 * stride_x);
+    const HVX_Vector * vx3 = (const HVX_Vector *) (x + 3 * stride_x);
+
+    HVX_VectorPair p0 = hvx_vec_mpy_f32_f16(vx0[0], y0);
+    HVX_VectorPair p1 = hvx_vec_mpy_f32_f16(vx1[0], y0);
+    HVX_VectorPair p2 = hvx_vec_mpy_f32_f16(vx2[0], y0);
+    HVX_VectorPair p3 = hvx_vec_mpy_f32_f16(vx3[0], y0);
+
+    p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[1], y1);
+    p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[1], y1);
+    p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[1], y1);
+    p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[1], y1);
+
+    return hvx_fa_reduce_quad_f32(p0, p1, p2, p3);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector hvx_fa_dot4_f16_256(
+        HVX_Vector y0, HVX_Vector y1, HVX_Vector y2, HVX_Vector y3,
+        size_t stride_x, const uint8_t * restrict x) {
+    const HVX_Vector * vx0 = (const HVX_Vector *) (x + 0 * stride_x);
+    const HVX_Vector * vx1 = (const HVX_Vector *) (x + 1 * stride_x);
+    const HVX_Vector * vx2 = (const HVX_Vector *) (x + 2 * stride_x);
+    const HVX_Vector * vx3 = (const HVX_Vector *) (x + 3 * stride_x);
+
+    HVX_VectorPair p0 = hvx_vec_mpy_f32_f16(vx0[0], y0);
+    HVX_VectorPair p1 = hvx_vec_mpy_f32_f16(vx1[0], y0);
+    HVX_VectorPair p2 = hvx_vec_mpy_f32_f16(vx2[0], y0);
+    HVX_VectorPair p3 = hvx_vec_mpy_f32_f16(vx3[0], y0);
+
+    p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[1], y1);
+    p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[1], y1);
+    p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[1], y1);
+    p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[1], y1);
+
+    p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[2], y2);
+    p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[2], y2);
+    p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[2], y2);
+    p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[2], y2);
+
+    p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[3], y3);
+    p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[3], y3);
+    p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[3], y3);
+    p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[3], y3);
+
+    return hvx_fa_reduce_quad_f32(p0, p1, p2, p3);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector hvx_fa_dot4_f16_512(
+        HVX_Vector y0, HVX_Vector y1, HVX_Vector y2, HVX_Vector y3,
+        const HVX_Vector * restrict vy, size_t stride_x, const uint8_t * restrict x) {
+    const HVX_Vector * vx0 = (const HVX_Vector *) (x + 0 * stride_x);
+    const HVX_Vector * vx1 = (const HVX_Vector *) (x + 1 * stride_x);
+    const HVX_Vector * vx2 = (const HVX_Vector *) (x + 2 * stride_x);
+    const HVX_Vector * vx3 = (const HVX_Vector *) (x + 3 * stride_x);
+
+    HVX_VectorPair p0 = hvx_vec_mpy_f32_f16(vx0[0], y0);
+    HVX_VectorPair p1 = hvx_vec_mpy_f32_f16(vx1[0], y0);
+    HVX_VectorPair p2 = hvx_vec_mpy_f32_f16(vx2[0], y0);
+    HVX_VectorPair p3 = hvx_vec_mpy_f32_f16(vx3[0], y0);
+
+    p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[1], y1);
+    p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[1], y1);
+    p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[1], y1);
+    p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[1], y1);
+
+    p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[2], y2);
+    p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[2], y2);
+    p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[2], y2);
+    p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[2], y2);
+
+    p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[3], y3);
+    p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[3], y3);
+    p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[3], y3);
+    p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[3], y3);
+
+    #pragma clang loop unroll(full)
+    for (uint32_t k = 4; k < 8; ++k) {
+        const HVX_Vector yk = vy[k];
+        p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[k], yk);
+        p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[k], yk);
+        p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[k], yk);
+        p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[k], yk);
+    }
+
+    return hvx_fa_reduce_quad_f32(p0, p1, p2, p3);
+}
+
+static inline HVX_Vector hvx_fa_dot4_f16_generic(
+        const void * restrict y, size_t stride_x, size_t nvec, size_t nloe, const uint8_t * restrict x) {
+    const HVX_Vector * restrict vx0 = (const HVX_Vector * restrict) x;
+    const HVX_Vector * restrict vx1 = (const HVX_Vector * restrict) (x + stride_x);
+    const HVX_Vector * restrict vx2 = (const HVX_Vector * restrict) (x + stride_x * 2);
+    const HVX_Vector * restrict vx3 = (const HVX_Vector * restrict) (x + stride_x * 3);
+    const HVX_Vector * restrict vy  = (const HVX_Vector * restrict) y;
+
+    HVX_VectorPair p0 = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
+    HVX_VectorPair p1 = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
+    HVX_VectorPair p2 = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
+    HVX_VectorPair p3 = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
 
     uint32_t i = 0;
-
     for (i = 0; i < nvec; i++) {
-        HVX_Vector y_hf  = vy[i];
-        HVX_Vector x0_hf = vx0[i];
-        HVX_Vector x1_hf = vx1[i];
-        HVX_Vector x2_hf = vx2[i];
-        HVX_Vector x3_hf = vx3[i];
-
-        rsum0_p = hvx_vec_mpyacc_f32_f16(rsum0_p, x0_hf, y_hf);
-        rsum1_p = hvx_vec_mpyacc_f32_f16(rsum1_p, x1_hf, y_hf);
-        rsum2_p = hvx_vec_mpyacc_f32_f16(rsum2_p, x2_hf, y_hf);
-        rsum3_p = hvx_vec_mpyacc_f32_f16(rsum3_p, x3_hf, y_hf);
+        HVX_Vector y_hf = vy[i];
+        p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[i], y_hf);
+        p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[i], y_hf);
+        p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[i], y_hf);
+        p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[i], y_hf);
     }
 
     if (nloe) {
-        // Load x (fp16) and zero-out unused elements
         HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 2);
         HVX_Vector     y_hf  = Q6_V_vand_QV(bmask, vy[i]);
-        HVX_Vector     x0_hf = Q6_V_vand_QV(bmask, vx0[i]);
-        HVX_Vector     x1_hf = Q6_V_vand_QV(bmask, vx1[i]);
-        HVX_Vector     x2_hf = Q6_V_vand_QV(bmask, vx2[i]);
-        HVX_Vector     x3_hf = Q6_V_vand_QV(bmask, vx3[i]);
-
-        rsum0_p = hvx_vec_mpyacc_f32_f16(rsum0_p, x0_hf, y_hf);
-        rsum1_p = hvx_vec_mpyacc_f32_f16(rsum1_p, x1_hf, y_hf);
-        rsum2_p = hvx_vec_mpyacc_f32_f16(rsum2_p, x2_hf, y_hf);
-        rsum3_p = hvx_vec_mpyacc_f32_f16(rsum3_p, x3_hf, y_hf);
+        p0 = hvx_vec_mpyacc_f32_f16(p0, Q6_V_vand_QV(bmask, vx0[i]), y_hf);
+        p1 = hvx_vec_mpyacc_f32_f16(p1, Q6_V_vand_QV(bmask, vx1[i]), y_hf);
+        p2 = hvx_vec_mpyacc_f32_f16(p2, Q6_V_vand_QV(bmask, vx2[i]), y_hf);
+        p3 = hvx_vec_mpyacc_f32_f16(p3, Q6_V_vand_QV(bmask, vx3[i]), y_hf);
     }
 
-    HVX_Vector rsum0 = HVX_OP_ADD_F32(Q6_V_lo_W(rsum0_p), Q6_V_hi_W(rsum0_p));
-    HVX_Vector rsum1 = HVX_OP_ADD_F32(Q6_V_lo_W(rsum1_p), Q6_V_hi_W(rsum1_p));
-    HVX_Vector rsum2 = HVX_OP_ADD_F32(Q6_V_lo_W(rsum2_p), Q6_V_hi_W(rsum2_p));
-    HVX_Vector rsum3 = HVX_OP_ADD_F32(Q6_V_lo_W(rsum3_p), Q6_V_hi_W(rsum3_p));
-
-    HVX_Vector_x4 rsum0123 = { .v = { rsum0, rsum1, rsum2, rsum3 } };
-    return hvx_vec_reduce_sum_f32x4(rsum0123);
+    return hvx_fa_reduce_quad_f32(p0, p1, p2, p3);
 }
+
+// Schedule barrier between groups to prevent HVX register spilling
+#define HVX_FA_SCHED_FENCE(v, ptr) __asm__ volatile("" : "+v"(v), "+r"(ptr))
+
+// 32-row dot product using full binary-tree vshuff reduction (4 -> 8 -> 16 -> 32 -> 64)
+#define HVX_FA_REDUCE_32_OCT(FN, ...)                                                          \
+    do {                                                                                       \
+        const size_t _s4 = stride_x * 4;                                                       \
+        HVX_Vector _q0 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _q1 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _o0 = hvx_fa_reduce_pair_f32(_q0, _q1, 16);                                 \
+        HVX_FA_SCHED_FENCE(_o0, x);                                                            \
+        HVX_Vector _q2 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _q3 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _o1 = hvx_fa_reduce_pair_f32(_q2, _q3, 16);                                 \
+        HVX_Vector _h0 = hvx_fa_reduce_pair_f32(_o0, _o1, 32);                                 \
+        HVX_FA_SCHED_FENCE(_h0, x);                                                            \
+        HVX_Vector _q4 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _q5 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _o2 = hvx_fa_reduce_pair_f32(_q4, _q5, 16);                                 \
+        HVX_FA_SCHED_FENCE(_o2, x);                                                            \
+        HVX_Vector _q6 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _q7 = FN(__VA_ARGS__, x);                                                   \
+        HVX_Vector _o3 = hvx_fa_reduce_pair_f32(_q6, _q7, 16);                                 \
+        HVX_Vector _h1 = hvx_fa_reduce_pair_f32(_o2, _o3, 32);                                 \
+        return HVX_OP_MUL_F32(hvx_vec_splat_f32(s), hvx_fa_reduce_pair_f32(_h0, _h1, 64));     \
+    } while (0)
+
+#define HVX_FA_REDUCE_32_QUAD(FN, ...)                                                         \
+    do {                                                                                       \
+        const size_t _s4 = stride_x * 4;                                                       \
+        HVX_Vector _q0 = FN(__VA_ARGS__, x); x += _s4; HVX_FA_SCHED_FENCE(_q0, x);             \
+        HVX_Vector _q1 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _o0 = hvx_fa_reduce_pair_f32(_q0, _q1, 16); HVX_FA_SCHED_FENCE(_o0, x);     \
+        HVX_Vector _q2 = FN(__VA_ARGS__, x); x += _s4; HVX_FA_SCHED_FENCE(_q2, x);             \
+        HVX_Vector _q3 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _o1 = hvx_fa_reduce_pair_f32(_q2, _q3, 16);                                 \
+        HVX_Vector _h0 = hvx_fa_reduce_pair_f32(_o0, _o1, 32); HVX_FA_SCHED_FENCE(_h0, x);     \
+        HVX_Vector _q4 = FN(__VA_ARGS__, x); x += _s4; HVX_FA_SCHED_FENCE(_q4, x);             \
+        HVX_Vector _q5 = FN(__VA_ARGS__, x); x += _s4;                                         \
+        HVX_Vector _o2 = hvx_fa_reduce_pair_f32(_q4, _q5, 16); HVX_FA_SCHED_FENCE(_o2, x);     \
+        HVX_Vector _q6 = FN(__VA_ARGS__, x); x += _s4; HVX_FA_SCHED_FENCE(_q6, x);             \
+        HVX_Vector _q7 = FN(__VA_ARGS__, x);                                                   \
+        HVX_Vector _o3 = hvx_fa_reduce_pair_f32(_q6, _q7, 16);                                 \
+        HVX_Vector _h1 = hvx_fa_reduce_pair_f32(_o2, _o3, 32);                                 \
+        return HVX_OP_MUL_F32(hvx_vec_splat_f32(s), hvx_fa_reduce_pair_f32(_h0, _h1, 64));     \
+    } while (0)
+
+static __attribute__((unused, noinline)) HVX_Vector hvx_dot_f16_f16_aa_rx32_64(
+        const void * restrict y, const uint8_t * restrict x, size_t stride_x, float s) {
+    const HVX_Vector * restrict vy = (const HVX_Vector * restrict) y;
+    const HVX_Vector y0 = vy[0];
+    HVX_FA_REDUCE_32_OCT(hvx_fa_dot4_f16_64, y0, stride_x);
+}
+
+static __attribute__((unused, noinline)) HVX_Vector hvx_dot_f16_f16_aa_rx32_128(
+        const void * restrict y, const uint8_t * restrict x, size_t stride_x, float s) {
+    const HVX_Vector * restrict vy = (const HVX_Vector * restrict) y;
+    const HVX_Vector y0 = vy[0];
+    const HVX_Vector y1 = vy[1];
+    HVX_FA_REDUCE_32_OCT(hvx_fa_dot4_f16_128, y0, y1, stride_x);
+}
+
+static __attribute__((unused, noinline)) HVX_Vector hvx_dot_f16_f16_aa_rx32_256(
+        const void * restrict y, const uint8_t * restrict x, size_t stride_x, float s) {
+    const HVX_Vector * restrict vy = (const HVX_Vector * restrict) y;
+    const HVX_Vector y0 = vy[0];
+    const HVX_Vector y1 = vy[1];
+    const HVX_Vector y2 = vy[2];
+    const HVX_Vector y3 = vy[3];
+    HVX_FA_REDUCE_32_QUAD(hvx_fa_dot4_f16_256, y0, y1, y2, y3, stride_x);
+}
+
+static __attribute__((unused, noinline)) HVX_Vector hvx_dot_f16_f16_aa_rx32_512(
+        const void * restrict y, const uint8_t * restrict x, size_t stride_x, float s) {
+    const HVX_Vector * restrict vy = (const HVX_Vector * restrict) y;
+    const HVX_Vector y0 = vy[0];
+    const HVX_Vector y1 = vy[1];
+    const HVX_Vector y2 = vy[2];
+    const HVX_Vector y3 = vy[3];
+    HVX_FA_REDUCE_32_QUAD(hvx_fa_dot4_f16_512, y0, y1, y2, y3, vy, stride_x);
+}
+
+static __attribute__((unused, noinline)) HVX_Vector hvx_dot_f16_f16_aa_rx32_generic(
+        const void * restrict y, const uint8_t * restrict x, size_t stride_x, size_t n, float s) {
+    const size_t nvec = n / VLEN_FP16;
+    const size_t nloe = n % VLEN_FP16;
+    HVX_FA_REDUCE_32_QUAD(hvx_fa_dot4_f16_generic, y, stride_x, nvec, nloe);
+}
+
+#undef HVX_FA_REDUCE_32_QUAD
+#undef HVX_FA_REDUCE_32_OCT
+#undef HVX_FA_SCHED_FENCE
 
 static inline HVX_Vector hvx_dot_f16_f16_aa_rx32(const void * restrict y,
                                                  const uint8_t * restrict x,
                                                  const size_t stride_x,
                                                  const size_t n,
                                                  float        s) {
-    const HVX_Vector * restrict vy = (const HVX_Vector * restrict) y;
-    HVX_Vector   sums              = Q6_V_vzero();
-    const size_t stride_x_4        = stride_x * 4;
-
     if (n == 64) {
-        const HVX_Vector y0 = vy[0];
-        for (uint32_t j = 0; j < VLEN_FP32; j += 4) {
-            const HVX_Vector x0 = *(const HVX_Vector *) (x + 0 * stride_x);
-            const HVX_Vector x1 = *(const HVX_Vector *) (x + 1 * stride_x);
-            const HVX_Vector x2 = *(const HVX_Vector *) (x + 2 * stride_x);
-            const HVX_Vector x3 = *(const HVX_Vector *) (x + 3 * stride_x);
-
-            const HVX_VectorPair p0 = hvx_vec_mpy_f32_f16(x0, y0);
-            const HVX_VectorPair p1 = hvx_vec_mpy_f32_f16(x1, y0);
-            const HVX_VectorPair p2 = hvx_vec_mpy_f32_f16(x2, y0);
-            const HVX_VectorPair p3 = hvx_vec_mpy_f32_f16(x3, y0);
-
-            HVX_Vector_x4 rsum0123 = { .v = {
-                HVX_OP_ADD_F32(Q6_V_lo_W(p0), Q6_V_hi_W(p0)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p1), Q6_V_hi_W(p1)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p2), Q6_V_hi_W(p2)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p3), Q6_V_hi_W(p3)),
-            } };
-            sums = Q6_V_vmux_QVV(Q6_Q_vsetq_R(j * SIZEOF_FP32), sums, hvx_vec_reduce_sum_f32x4(rsum0123));
-            x += stride_x_4;
-        }
-        return HVX_OP_MUL_F32(hvx_vec_splat_f32(s), sums);
+        return hvx_dot_f16_f16_aa_rx32_64(y, x, stride_x, s);
     }
-
     if (n == 128) {
-        const HVX_Vector y0 = vy[0];
-        const HVX_Vector y1 = vy[1];
-        for (uint32_t j = 0; j < VLEN_FP32; j += 4) {
-            const HVX_Vector * vx0 = (const HVX_Vector *) (x + 0 * stride_x);
-            const HVX_Vector * vx1 = (const HVX_Vector *) (x + 1 * stride_x);
-            const HVX_Vector * vx2 = (const HVX_Vector *) (x + 2 * stride_x);
-            const HVX_Vector * vx3 = (const HVX_Vector *) (x + 3 * stride_x);
-
-            HVX_VectorPair p0 = hvx_vec_mpy_f32_f16(vx0[0], y0);
-            HVX_VectorPair p1 = hvx_vec_mpy_f32_f16(vx1[0], y0);
-            HVX_VectorPair p2 = hvx_vec_mpy_f32_f16(vx2[0], y0);
-            HVX_VectorPair p3 = hvx_vec_mpy_f32_f16(vx3[0], y0);
-
-            p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[1], y1);
-            p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[1], y1);
-            p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[1], y1);
-            p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[1], y1);
-
-            HVX_Vector_x4 rsum0123 = { .v = {
-                HVX_OP_ADD_F32(Q6_V_lo_W(p0), Q6_V_hi_W(p0)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p1), Q6_V_hi_W(p1)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p2), Q6_V_hi_W(p2)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p3), Q6_V_hi_W(p3)),
-            } };
-            sums = Q6_V_vmux_QVV(Q6_Q_vsetq_R(j * SIZEOF_FP32), sums, hvx_vec_reduce_sum_f32x4(rsum0123));
-            x += stride_x_4;
-        }
-        return HVX_OP_MUL_F32(hvx_vec_splat_f32(s), sums);
+        return hvx_dot_f16_f16_aa_rx32_128(y, x, stride_x, s);
     }
-
     if (n == 256) {
-        const HVX_Vector y0 = vy[0];
-        const HVX_Vector y1 = vy[1];
-        const HVX_Vector y2 = vy[2];
-        const HVX_Vector y3 = vy[3];
-        for (uint32_t j = 0; j < VLEN_FP32; j += 4) {
-            const HVX_Vector * vx0 = (const HVX_Vector *) (x + 0 * stride_x);
-            const HVX_Vector * vx1 = (const HVX_Vector *) (x + 1 * stride_x);
-            const HVX_Vector * vx2 = (const HVX_Vector *) (x + 2 * stride_x);
-            const HVX_Vector * vx3 = (const HVX_Vector *) (x + 3 * stride_x);
-
-            HVX_VectorPair p0 = hvx_vec_mpy_f32_f16(vx0[0], y0);
-            HVX_VectorPair p1 = hvx_vec_mpy_f32_f16(vx1[0], y0);
-            HVX_VectorPair p2 = hvx_vec_mpy_f32_f16(vx2[0], y0);
-            HVX_VectorPair p3 = hvx_vec_mpy_f32_f16(vx3[0], y0);
-
-            p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[1], y1);
-            p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[1], y1);
-            p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[1], y1);
-            p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[1], y1);
-
-            p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[2], y2);
-            p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[2], y2);
-            p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[2], y2);
-            p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[2], y2);
-
-            p0 = hvx_vec_mpyacc_f32_f16(p0, vx0[3], y3);
-            p1 = hvx_vec_mpyacc_f32_f16(p1, vx1[3], y3);
-            p2 = hvx_vec_mpyacc_f32_f16(p2, vx2[3], y3);
-            p3 = hvx_vec_mpyacc_f32_f16(p3, vx3[3], y3);
-
-            HVX_Vector_x4 rsum0123 = { .v = {
-                HVX_OP_ADD_F32(Q6_V_lo_W(p0), Q6_V_hi_W(p0)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p1), Q6_V_hi_W(p1)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p2), Q6_V_hi_W(p2)),
-                HVX_OP_ADD_F32(Q6_V_lo_W(p3), Q6_V_hi_W(p3)),
-            } };
-            sums = Q6_V_vmux_QVV(Q6_Q_vsetq_R(j * SIZEOF_FP32), sums, hvx_vec_reduce_sum_f32x4(rsum0123));
-            x += stride_x_4;
-        }
-        return HVX_OP_MUL_F32(hvx_vec_splat_f32(s), sums);
+        return hvx_dot_f16_f16_aa_rx32_256(y, x, stride_x, s);
     }
-
-    const size_t nvec = n / VLEN_FP16; // num full fp16 hvx vectors
-    const size_t nloe = n % VLEN_FP16; // leftover elements
-
-    for (uint32_t j = 0; j < VLEN_FP32; j += 4) {
-        HVX_Vector     sums_x4 = hvx_dot_f16_f16_aa_rx4(y, x, stride_x, nvec, nloe);
-        HVX_VectorPred pred    = Q6_Q_vsetq_R(j * SIZEOF_FP32);
-        sums                   = Q6_V_vmux_QVV(pred, sums, sums_x4);
-        x += stride_x_4;
+    if (n == 512) {
+        return hvx_dot_f16_f16_aa_rx32_512(y, x, stride_x, s);
     }
-
-    return HVX_OP_MUL_F32(hvx_vec_splat_f32(s), sums);
+    return hvx_dot_f16_f16_aa_rx32_generic(y, x, stride_x, n, s);
 }
 
 // MAD: y (F32) += x (F16) * s (F16)
