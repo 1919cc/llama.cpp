@@ -231,6 +231,219 @@ static inline void flat_vec_dot_f32_f32_aa_2x2(const uint32_t n, void * restrict
     store_2x1(s1, Q6_Vsf_equals_Vqf32(r0_c1_sum), Q6_Vsf_equals_Vqf32(r1_c1_sum));
 }
 
+static inline void hvx_flat_store_4x1_inl(void * restrict s,
+                                          HVX_Vector r0, HVX_Vector r1, HVX_Vector r2, HVX_Vector r3,
+                                          bool dst_is_f16) {
+    HVX_Vector_x4 x4 = {{ Q6_Vsf_equals_Vqf32(r0), Q6_Vsf_equals_Vqf32(r1),
+                          Q6_Vsf_equals_Vqf32(r2), Q6_Vsf_equals_Vqf32(r3) }};
+    HVX_Vector v_sum = hvx_vec_reduce_sum_f32x4(x4);
+    if (dst_is_f16) {
+        const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+        const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+        v_sum = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v_sum));
+        hvx_vec_store_u(s, 8, hvx_vec_f32_to_f16(v_sum, Q6_V_vzero()));
+    } else {
+        hvx_vec_store_u(s, 16, v_sum);
+    }
+}
+
+static __attribute__((noinline)) void flat_vec_dot_f32_f32_aa_4x4(
+        const uint32_t n,
+        void * restrict s0, void * restrict s1, void * restrict s2, void * restrict s3,
+        const void * restrict vx0, const void * restrict vx1, const void * restrict vx2, const void * restrict vx3,
+        const void * restrict vy0, const void * restrict vy1, const void * restrict vy2, const void * restrict vy3,
+        bool dst_is_f16) {
+    const HVX_Vector * restrict x0 = (const HVX_Vector *) vx0;
+    const HVX_Vector * restrict x1 = (const HVX_Vector *) vx1;
+    const HVX_Vector * restrict x2 = (const HVX_Vector *) vx2;
+    const HVX_Vector * restrict x3 = (const HVX_Vector *) vx3;
+    const HVX_Vector * restrict y0 = (const HVX_Vector *) vy0;
+    const HVX_Vector * restrict y1 = (const HVX_Vector *) vy1;
+    const HVX_Vector * restrict y2 = (const HVX_Vector *) vy2;
+    const HVX_Vector * restrict y3 = (const HVX_Vector *) vy3;
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    HVX_Vector a00 = Q6_V_vzero(), a01 = Q6_V_vzero(), a02 = Q6_V_vzero(), a03 = Q6_V_vzero();
+    HVX_Vector a10 = Q6_V_vzero(), a11 = Q6_V_vzero(), a12 = Q6_V_vzero(), a13 = Q6_V_vzero();
+    HVX_Vector a20 = Q6_V_vzero(), a21 = Q6_V_vzero(), a22 = Q6_V_vzero(), a23 = Q6_V_vzero();
+    HVX_Vector a30 = Q6_V_vzero(), a31 = Q6_V_vzero(), a32 = Q6_V_vzero(), a33 = Q6_V_vzero();
+
+    uint32_t i = 0;
+    #pragma clang loop unroll(disable)
+    for (; i < nvec; i++) {
+        HVX_Vector c0 = y0[i];
+        HVX_Vector c1 = y1[i];
+        HVX_Vector c2 = y2[i];
+        HVX_Vector c3 = y3[i];
+
+        HVX_Vector r0 = x0[i];
+        a00 = HVX_OP_ADD_QF32(a00, HVX_OP_MUL_QF32(r0, c0));
+        a01 = HVX_OP_ADD_QF32(a01, HVX_OP_MUL_QF32(r0, c1));
+        a02 = HVX_OP_ADD_QF32(a02, HVX_OP_MUL_QF32(r0, c2));
+        a03 = HVX_OP_ADD_QF32(a03, HVX_OP_MUL_QF32(r0, c3));
+
+        HVX_Vector r1 = x1[i];
+        a10 = HVX_OP_ADD_QF32(a10, HVX_OP_MUL_QF32(r1, c0));
+        a11 = HVX_OP_ADD_QF32(a11, HVX_OP_MUL_QF32(r1, c1));
+        a12 = HVX_OP_ADD_QF32(a12, HVX_OP_MUL_QF32(r1, c2));
+        a13 = HVX_OP_ADD_QF32(a13, HVX_OP_MUL_QF32(r1, c3));
+
+        HVX_Vector r2 = x2[i];
+        a20 = HVX_OP_ADD_QF32(a20, HVX_OP_MUL_QF32(r2, c0));
+        a21 = HVX_OP_ADD_QF32(a21, HVX_OP_MUL_QF32(r2, c1));
+        a22 = HVX_OP_ADD_QF32(a22, HVX_OP_MUL_QF32(r2, c2));
+        a23 = HVX_OP_ADD_QF32(a23, HVX_OP_MUL_QF32(r2, c3));
+
+        HVX_Vector r3 = x3[i];
+        a30 = HVX_OP_ADD_QF32(a30, HVX_OP_MUL_QF32(r3, c0));
+        a31 = HVX_OP_ADD_QF32(a31, HVX_OP_MUL_QF32(r3, c1));
+        a32 = HVX_OP_ADD_QF32(a32, HVX_OP_MUL_QF32(r3, c2));
+        a33 = HVX_OP_ADD_QF32(a33, HVX_OP_MUL_QF32(r3, c3));
+    }
+
+    if (nloe) {
+        HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+        HVX_Vector c0 = Q6_V_vand_QV(bmask, y0[i]);
+        HVX_Vector c1 = Q6_V_vand_QV(bmask, y1[i]);
+        HVX_Vector c2 = Q6_V_vand_QV(bmask, y2[i]);
+        HVX_Vector c3 = Q6_V_vand_QV(bmask, y3[i]);
+
+        HVX_Vector r0 = Q6_V_vand_QV(bmask, x0[i]);
+        a00 = HVX_OP_ADD_QF32(a00, HVX_OP_MUL_QF32(r0, c0));
+        a01 = HVX_OP_ADD_QF32(a01, HVX_OP_MUL_QF32(r0, c1));
+        a02 = HVX_OP_ADD_QF32(a02, HVX_OP_MUL_QF32(r0, c2));
+        a03 = HVX_OP_ADD_QF32(a03, HVX_OP_MUL_QF32(r0, c3));
+
+        HVX_Vector r1 = Q6_V_vand_QV(bmask, x1[i]);
+        a10 = HVX_OP_ADD_QF32(a10, HVX_OP_MUL_QF32(r1, c0));
+        a11 = HVX_OP_ADD_QF32(a11, HVX_OP_MUL_QF32(r1, c1));
+        a12 = HVX_OP_ADD_QF32(a12, HVX_OP_MUL_QF32(r1, c2));
+        a13 = HVX_OP_ADD_QF32(a13, HVX_OP_MUL_QF32(r1, c3));
+
+        HVX_Vector r2 = Q6_V_vand_QV(bmask, x2[i]);
+        a20 = HVX_OP_ADD_QF32(a20, HVX_OP_MUL_QF32(r2, c0));
+        a21 = HVX_OP_ADD_QF32(a21, HVX_OP_MUL_QF32(r2, c1));
+        a22 = HVX_OP_ADD_QF32(a22, HVX_OP_MUL_QF32(r2, c2));
+        a23 = HVX_OP_ADD_QF32(a23, HVX_OP_MUL_QF32(r2, c3));
+
+        HVX_Vector r3 = Q6_V_vand_QV(bmask, x3[i]);
+        a30 = HVX_OP_ADD_QF32(a30, HVX_OP_MUL_QF32(r3, c0));
+        a31 = HVX_OP_ADD_QF32(a31, HVX_OP_MUL_QF32(r3, c1));
+        a32 = HVX_OP_ADD_QF32(a32, HVX_OP_MUL_QF32(r3, c2));
+        a33 = HVX_OP_ADD_QF32(a33, HVX_OP_MUL_QF32(r3, c3));
+    }
+
+    hvx_flat_store_4x1_inl(s0, a00, a10, a20, a30, dst_is_f16);
+    hvx_flat_store_4x1_inl(s1, a01, a11, a21, a31, dst_is_f16);
+    hvx_flat_store_4x1_inl(s2, a02, a12, a22, a32, dst_is_f16);
+    hvx_flat_store_4x1_inl(s3, a03, a13, a23, a33, dst_is_f16);
+}
+
+static __attribute__((noinline)) void flat_vec_dot_f32_f32_aa_4x2(
+        const uint32_t n,
+        void * restrict s0, void * restrict s1,
+        const void * restrict vx0, const void * restrict vx1, const void * restrict vx2, const void * restrict vx3,
+        const void * restrict vy0, const void * restrict vy1,
+        bool dst_is_f16) {
+    const HVX_Vector * restrict x0 = (const HVX_Vector *) vx0;
+    const HVX_Vector * restrict x1 = (const HVX_Vector *) vx1;
+    const HVX_Vector * restrict x2 = (const HVX_Vector *) vx2;
+    const HVX_Vector * restrict x3 = (const HVX_Vector *) vx3;
+    const HVX_Vector * restrict y0 = (const HVX_Vector *) vy0;
+    const HVX_Vector * restrict y1 = (const HVX_Vector *) vy1;
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    HVX_Vector a00 = Q6_V_vzero(), a01 = Q6_V_vzero();
+    HVX_Vector a10 = Q6_V_vzero(), a11 = Q6_V_vzero();
+    HVX_Vector a20 = Q6_V_vzero(), a21 = Q6_V_vzero();
+    HVX_Vector a30 = Q6_V_vzero(), a31 = Q6_V_vzero();
+
+    uint32_t i = 0;
+    #pragma unroll(2)
+    for (; i < nvec; i++) {
+        HVX_Vector c0 = y0[i];
+        HVX_Vector c1 = y1[i];
+        HVX_Vector r0 = x0[i];
+        HVX_Vector r1 = x1[i];
+        HVX_Vector r2 = x2[i];
+        HVX_Vector r3 = x3[i];
+
+        a00 = HVX_OP_ADD_QF32(a00, HVX_OP_MUL_QF32(r0, c0));
+        a01 = HVX_OP_ADD_QF32(a01, HVX_OP_MUL_QF32(r0, c1));
+        a10 = HVX_OP_ADD_QF32(a10, HVX_OP_MUL_QF32(r1, c0));
+        a11 = HVX_OP_ADD_QF32(a11, HVX_OP_MUL_QF32(r1, c1));
+        a20 = HVX_OP_ADD_QF32(a20, HVX_OP_MUL_QF32(r2, c0));
+        a21 = HVX_OP_ADD_QF32(a21, HVX_OP_MUL_QF32(r2, c1));
+        a30 = HVX_OP_ADD_QF32(a30, HVX_OP_MUL_QF32(r3, c0));
+        a31 = HVX_OP_ADD_QF32(a31, HVX_OP_MUL_QF32(r3, c1));
+    }
+
+    if (nloe) {
+        HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+        HVX_Vector c0 = Q6_V_vand_QV(bmask, y0[i]);
+        HVX_Vector c1 = Q6_V_vand_QV(bmask, y1[i]);
+        HVX_Vector r0 = Q6_V_vand_QV(bmask, x0[i]);
+        HVX_Vector r1 = Q6_V_vand_QV(bmask, x1[i]);
+        HVX_Vector r2 = Q6_V_vand_QV(bmask, x2[i]);
+        HVX_Vector r3 = Q6_V_vand_QV(bmask, x3[i]);
+
+        a00 = HVX_OP_ADD_QF32(a00, HVX_OP_MUL_QF32(r0, c0));
+        a01 = HVX_OP_ADD_QF32(a01, HVX_OP_MUL_QF32(r0, c1));
+        a10 = HVX_OP_ADD_QF32(a10, HVX_OP_MUL_QF32(r1, c0));
+        a11 = HVX_OP_ADD_QF32(a11, HVX_OP_MUL_QF32(r1, c1));
+        a20 = HVX_OP_ADD_QF32(a20, HVX_OP_MUL_QF32(r2, c0));
+        a21 = HVX_OP_ADD_QF32(a21, HVX_OP_MUL_QF32(r2, c1));
+        a30 = HVX_OP_ADD_QF32(a30, HVX_OP_MUL_QF32(r3, c0));
+        a31 = HVX_OP_ADD_QF32(a31, HVX_OP_MUL_QF32(r3, c1));
+    }
+
+    hvx_flat_store_4x1_inl(s0, a00, a10, a20, a30, dst_is_f16);
+    hvx_flat_store_4x1_inl(s1, a01, a11, a21, a31, dst_is_f16);
+}
+
+static __attribute__((noinline)) void flat_vec_dot_f32_f32_aa_4x1(
+        const uint32_t n,
+        void * restrict s0,
+        const void * restrict vx0, const void * restrict vx1, const void * restrict vx2, const void * restrict vx3,
+        const void * restrict vy0,
+        bool dst_is_f16) {
+    const HVX_Vector * restrict x0 = (const HVX_Vector *) vx0;
+    const HVX_Vector * restrict x1 = (const HVX_Vector *) vx1;
+    const HVX_Vector * restrict x2 = (const HVX_Vector *) vx2;
+    const HVX_Vector * restrict x3 = (const HVX_Vector *) vx3;
+    const HVX_Vector * restrict y0 = (const HVX_Vector *) vy0;
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
+
+    uint32_t i = 0;
+    #pragma unroll(2)
+    for (; i < nvec; i++) {
+        HVX_Vector c0 = y0[i];
+        a0 = HVX_OP_ADD_QF32(a0, HVX_OP_MUL_QF32(x0[i], c0));
+        a1 = HVX_OP_ADD_QF32(a1, HVX_OP_MUL_QF32(x1[i], c0));
+        a2 = HVX_OP_ADD_QF32(a2, HVX_OP_MUL_QF32(x2[i], c0));
+        a3 = HVX_OP_ADD_QF32(a3, HVX_OP_MUL_QF32(x3[i], c0));
+    }
+
+    if (nloe) {
+        HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+        HVX_Vector c0 = Q6_V_vand_QV(bmask, y0[i]);
+        a0 = HVX_OP_ADD_QF32(a0, HVX_OP_MUL_QF32(Q6_V_vand_QV(bmask, x0[i]), c0));
+        a1 = HVX_OP_ADD_QF32(a1, HVX_OP_MUL_QF32(Q6_V_vand_QV(bmask, x1[i]), c0));
+        a2 = HVX_OP_ADD_QF32(a2, HVX_OP_MUL_QF32(Q6_V_vand_QV(bmask, x2[i]), c0));
+        a3 = HVX_OP_ADD_QF32(a3, HVX_OP_MUL_QF32(Q6_V_vand_QV(bmask, x3[i]), c0));
+    }
+
+    hvx_flat_store_4x1_inl(s0, a0, a1, a2, a3, dst_is_f16);
+}
+
 static inline void flat_vec_dot_bf16_f32_aa_1x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, hvx_flat_store_1x1_fn_t store_1x1) {
     const HVX_Vector * restrict x = (const HVX_Vector *) vx;
     const HVX_Vector * restrict y = (const HVX_Vector *) vy;

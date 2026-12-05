@@ -649,7 +649,49 @@ static inline void hvx_fast_l2_norm_f16_rows(const uint8_t * restrict src,
     const int nloe = num_elems % VLEN_FP16;
     const HVX_Vector eps2_v = hvx_vec_splat_f32(epsilon * epsilon);
 
-    if (nloe == 0 && nvec == 2) {
+    if (num_elems == 16) {
+        // Pack 4 rows of 16 f16 (32B) into one HVX vector and normalize without vextract
+        const HVX_Vector     v_one_f16 = Q6_Vh_vsplat_R(0x3c00);
+        const HVX_VectorPred q_32      = Q6_Q_vsetq_R(32);
+        const HVX_VectorPred q_64      = Q6_Q_vsetq_R(64);
+        HVX_Vector           m_lane0   = Q6_V_vand_QV(Q6_Q_vsetq_R(4), Q6_V_vsplat_R(-1));
+        m_lane0 = Q6_V_vor_VV(m_lane0, Q6_V_vror_VR(m_lane0, 96));
+        m_lane0 = Q6_V_vor_VV(m_lane0, Q6_V_vror_VR(m_lane0, 64));
+
+        #pragma clang loop unroll(disable)
+        for (; ir + 4 <= num_rows; ir += 4) {
+            const HVX_Vector s0 = *(const HVX_Vector *) (src + (ir + 0) * src_stride);
+            const HVX_Vector s1 = *(const HVX_Vector *) (src + (ir + 1) * src_stride);
+            const HVX_Vector s2 = *(const HVX_Vector *) (src + (ir + 2) * src_stride);
+            const HVX_Vector s3 = *(const HVX_Vector *) (src + (ir + 3) * src_stride);
+
+            const HVX_Vector x01   = Q6_V_vmux_QVV(q_32, s0, Q6_V_vror_VR(s1, 96));
+            const HVX_Vector x23   = Q6_V_vmux_QVV(q_32, s2, Q6_V_vror_VR(s3, 96));
+            const HVX_Vector x0123 = Q6_V_vmux_QVV(q_64, x01, Q6_V_vror_VR(x23, 64));
+
+            const HVX_VectorPair sq = Q6_Wsf_vmpy_VhfVhf(x0123, x0123);
+            HVX_Vector sum = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(sq), Q6_V_hi_W(sq));
+            sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_V_vror_VR(sum, 16));
+            sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_V_vror_VR(sum, 8));
+            sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_V_vror_VR(sum, 4));
+
+            HVX_Vector sc = hvx_vec_rsqrt_f32(Q6_Vsf_vmax_VsfVsf(sum, eps2_v));
+            sc = Q6_V_vand_VV(sc, m_lane0);
+            sc = Q6_V_vor_VV(sc, Q6_V_vror_VR(sc, 124));
+            sc = Q6_V_vor_VV(sc, Q6_V_vror_VR(sc, 120));
+            sc = Q6_V_vor_VV(sc, Q6_V_vror_VR(sc, 112));
+
+            const HVX_VectorPair xp  = Q6_Wsf_vmpy_VhfVhf(x0123, v_one_f16);
+            const HVX_Vector     q0  = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(xp), sc);
+            const HVX_Vector     q1  = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(xp), sc);
+            const HVX_Vector     res = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+
+            hvx_vec_store_a(dst + (ir + 0) * dst_stride, 32, res);
+            hvx_vec_store_a(dst + (ir + 1) * dst_stride, 32, Q6_V_vror_VR(res, 32));
+            hvx_vec_store_a(dst + (ir + 2) * dst_stride, 32, Q6_V_vror_VR(res, 64));
+            hvx_vec_store_a(dst + (ir + 3) * dst_stride, 32, Q6_V_vror_VR(res, 96));
+        }
+    } else if (nloe == 0 && nvec == 2) {
         #pragma clang loop unroll(disable)
         for (; ir + 4 <= num_rows; ir += 4) {
             const HVX_Vector * restrict s0 = (const HVX_Vector *) (src + (ir + 0) * src_stride);

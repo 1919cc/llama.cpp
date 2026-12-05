@@ -51,6 +51,10 @@ struct htp_mm_context {
     size_t    narrow_dst_stride;
     bool      narrow_is_f16;
 
+    // hvx_mm_2d_flat 4x4 F32-F32 double-buffered 4-row src0 staging (8 * src0_stride per HVX)
+    uint8_t * vtcm_flat4_src0;
+    size_t    vtcm_flat4_src0_per_hvx;
+
     // Precomputed values
     uint32_t src0_nrows_per_hvx;
     uint32_t src0_row_start;
@@ -1025,20 +1029,111 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
     }
 
     // Double-buffer dst staging (2 * 512B <= 4KB per HVX) and src0 when >= 4 rows fit in per-HVX VTCM.
+    uint8_t * dst_buf[2] = { vtcm_dst_ptr, vtcm_dst_ptr + 512u };
+    uint32_t  ir0_start  = src0_start_row;
+
+    if (mmctx->vtcm_flat4_src0) {
+        const uint32_t src0_end_row_x4 = src0_start_row + ((src0_end_row - src0_start_row) & ~3U);
+        if (src0_start_row < src0_end_row_x4) {
+            const bool dst_is_f16 = (dst->type == HTP_TYPE_F16);
+            uint8_t * f4_base = mmctx->vtcm_flat4_src0 + mmctx->vtcm_flat4_src0_per_hvx * ith;
+            uint8_t * f4_buf[2] = { f4_base, f4_base + 4u * src0_stride };
+
+            dma_queue_push(dma_q, dma_make_data(f4_buf[0], src0_row + (dma_addr_t) src0_start_row * src0_row_size),
+                           src0_stride, src0_row_size, src0_row_size, 4);
+
+            uint32_t src0_slot = 0;
+            const uint8_t * ss0_next = NULL;
+            for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x4; ir0 += 4) {
+                const uint8_t * ss0 = (ir0 == src0_start_row) ? (const uint8_t *) dma_queue_pop(dma_q).dst : ss0_next;
+                const size_t ir0_dst_off = (size_t) ir0 * dst_elem_size;
+
+                // Prefetch next 4 weight rows before compute; popped right after m0 == 0 finishes
+                bool next_load_in_q = false;
+                if (ir0 + 4 < src0_end_row_x4) {
+                    src0_slot ^= 1u;
+                    dma_queue_push(dma_q, dma_make_data(f4_buf[src0_slot], src0_row + (dma_addr_t) (ir0 + 4) * src0_row_size),
+                                   src0_stride, src0_row_size, src0_row_size, 4);
+                    next_load_in_q = true;
+                }
+
+                const uint8_t * w0 = ss0;
+                const uint8_t * w1 = ss0 + src0_stride;
+                const uint8_t * w2 = ss0 + 2u * src0_stride;
+                const uint8_t * w3 = ss0 + 3u * src0_stride;
+
+                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+                uint32_t dst_slot    = 0;
+                bool     dst_pending = false;
+                for (uint32_t m0 = 0; m0 < act_nrows; m0 += 32) {
+                    const uint32_t m_cnt = MIN(32u, act_nrows - m0);
+                    uint8_t * cur_dst = dst_buf[dst_slot];
+                    uint32_t r = 0;
+                    for (; r + 3 < m_cnt; r += 4) {
+                        const uint8_t * a0 = act_data + (m0 + r + 0) * act_stride;
+                        const uint8_t * a1 = act_data + (m0 + r + 1) * act_stride;
+                        const uint8_t * a2 = act_data + (m0 + r + 2) * act_stride;
+                        const uint8_t * a3 = act_data + (m0 + r + 3) * act_stride;
+                        flat_vec_dot_f32_f32_aa_4x4(ne00,
+                                                    cur_dst + (size_t) (r + 0) * 16, cur_dst + (size_t) (r + 1) * 16,
+                                                    cur_dst + (size_t) (r + 2) * 16, cur_dst + (size_t) (r + 3) * 16,
+                                                    w0, w1, w2, w3, a0, a1, a2, a3, dst_is_f16);
+                    }
+                    if (r + 1 < m_cnt) {
+                        const uint8_t * a0 = act_data + (m0 + r + 0) * act_stride;
+                        const uint8_t * a1 = act_data + (m0 + r + 1) * act_stride;
+                        flat_vec_dot_f32_f32_aa_4x2(ne00,
+                                                    cur_dst + (size_t) (r + 0) * 16, cur_dst + (size_t) (r + 1) * 16,
+                                                    w0, w1, w2, w3, a0, a1, dst_is_f16);
+                        r += 2;
+                    }
+                    if (r < m_cnt) {
+                        const uint8_t * a0 = act_data + (m0 + r) * act_stride;
+                        flat_vec_dot_f32_f32_aa_4x1(ne00, cur_dst + (size_t) r * 16, w0, w1, w2, w3, a0, dst_is_f16);
+                    }
+                    if (next_load_in_q) {
+                        ss0_next = (const uint8_t *) dma_queue_pop(dma_q).dst;
+                        next_load_in_q = false;
+                    }
+                    if (dst_pending) {
+                        dma_queue_pop(dma_q);
+                    }
+                    const dma_addr_t dst_addr = dst->data + (dma_addr_t) (cur_m_start + m0) * dst_row_size + ir0_dst_off;
+                    dma_queue_push(dma_q, dma_make_data(dst_addr, cur_dst), dst_row_size, 16, 4u * dst_elem_size, m_cnt);
+                    dst_pending = true;
+                    dst_slot ^= 1u;
+                }
+                if (dst_pending) {
+                    dma_queue_pop(dma_q);
+                }
+                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+            }
+            ir0_start = src0_end_row_x4;
+        }
+    }
+
     const bool dbl_src0 = (mmctx->vtcm_src0_size_per_hvx >= 4u * src0_stride);
     uint8_t * src0_buf[2] = { vtcm_src0_ptr, vtcm_src0_ptr + (dbl_src0 ? 2u * src0_stride : 0) };
-    uint8_t * dst_buf[2]  = { vtcm_dst_ptr,  vtcm_dst_ptr + 512u };
 
-    if (src0_start_row < src0_end_row_x2) {
-        dma_queue_push(dma_q, dma_make_data(src0_buf[0], src0_row + (dma_addr_t) src0_start_row * src0_row_size),
+    if (ir0_start < src0_end_row_x2) {
+        dma_queue_push(dma_q, dma_make_data(src0_buf[0], src0_row + (dma_addr_t) ir0_start * src0_row_size),
                        src0_stride, src0_row_size, src0_row_size, 2);
     }
 
     // Process src0 rows
     uint32_t src0_slot = 0;
-    for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
-        const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
+    const uint8_t * ss0_next2 = NULL;
+    for (uint32_t ir0 = ir0_start; ir0 < src0_end_row_x2; ir0 += 2) {
+        const uint8_t * ss0 = (dbl_src0 && ir0 > ir0_start) ? ss0_next2 : (const uint8_t *) dma_queue_pop(dma_q).dst;
         const size_t ir0_dst_off = (size_t) ir0 * dst_elem_size;
+
+        bool next_load_in_q = false;
+        if (dbl_src0 && ir0 + 2 < src0_end_row_x2) {
+            src0_slot ^= 1u;
+            dma_queue_push(dma_q, dma_make_data(src0_buf[src0_slot], src0_row + (dma_addr_t) (ir0 + 2) * src0_row_size),
+                           src0_stride, src0_row_size, src0_row_size, 2);
+            next_load_in_q = true;
+        }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
         uint32_t dst_slot = 0;
@@ -1059,6 +1154,10 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
                 void * dst_ptr = cur_dst + (size_t) r * 16;
                 mmctx->vec_dot_2x1(ne00, dst_ptr, ss0, ss0 + src0_stride, act_col, mmctx->flat_store_2x1);
             }
+            if (next_load_in_q) {
+                ss0_next2 = (const uint8_t *) dma_queue_pop(dma_q).dst;
+                next_load_in_q = false;
+            }
             if (dst_pending) {
                 dma_queue_pop(dma_q);
             }
@@ -1069,9 +1168,8 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
 
-        if (ir0 + 2 < src0_end_row_x2) {
-            src0_slot ^= 1u;
-            dma_queue_push(dma_q, dma_make_data(src0_buf[src0_slot], src0_row + (dma_addr_t) (ir0 + 2) * src0_row_size),
+        if (!dbl_src0 && ir0 + 2 < src0_end_row_x2) {
+            dma_queue_push(dma_q, dma_make_data(src0_buf[0], src0_row + (dma_addr_t) (ir0 + 2) * src0_row_size),
                            src0_stride, src0_row_size, src0_row_size, 2);
         }
         if (dst_pending) {
@@ -2437,6 +2535,20 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
             dma_sync_read(octx->ctx->dma[0], mmctx->vtcm_narrow_raw, src0->data, (size_t) ne01 * nb01);
             work_queue_run(octx->ctx->hvx_queue, hvx_mm_2d_flat_narrow_transpose, mmctx, MIN(nblk, octx->n_hvx));
             matmul_task_func = hvx_mm_2d_flat_narrow;
+        }
+    }
+
+    if (matmul_task_func == hvx_mm_2d_flat && kparams->kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM) {
+        const size_t need_per_hvx = 8u * src0_row_size_padded;
+        if (mmctx->vtcm_src0_size_per_hvx >= need_per_hvx) {
+            mmctx->vtcm_flat4_src0         = mmctx->vtcm_src0;
+            mmctx->vtcm_flat4_src0_per_hvx = mmctx->vtcm_src0_size_per_hvx;
+        } else {
+            const size_t off = hex_round_up(vtcm_size, 128);
+            if (off + need_per_hvx * octx->n_hvx <= octx->ctx->vtcm_size) {
+                mmctx->vtcm_flat4_src0         = base + off;
+                mmctx->vtcm_flat4_src0_per_hvx = need_per_hvx;
+            }
         }
     }
 
