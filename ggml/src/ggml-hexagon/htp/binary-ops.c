@@ -159,6 +159,82 @@ DEFINE_COMPUTE_SAME_SHAPE(mul_f16, hvx_mul_f16_aaa)
 DEFINE_COMPUTE_SAME_SHAPE(div_f32, hvx_div_f32_aaa)
 DEFINE_COMPUTE_SAME_SHAPE(div_f16, hvx_div_f16_aaa)
 
+static inline void hvx_add_nx_f32_aa(uint8_t * restrict dst, const uint8_t * const * srcs, uint32_t n_srcs, uint32_t ne00) {
+    HVX_Vector * restrict vd = (HVX_Vector *) dst;
+    const uint32_t nvec = ne00 / VLEN_FP32;
+    const uint32_t nloe = ne00 % VLEN_FP32;
+    const HVX_Vector * s0 = (const HVX_Vector *) srcs[0];
+    const HVX_Vector * s1 = (const HVX_Vector *) srcs[1];
+
+    if (n_srcs == 8u) {
+        const HVX_Vector * s2 = (const HVX_Vector *) srcs[2];
+        const HVX_Vector * s3 = (const HVX_Vector *) srcs[3];
+        const HVX_Vector * s4 = (const HVX_Vector *) srcs[4];
+        const HVX_Vector * s5 = (const HVX_Vector *) srcs[5];
+        const HVX_Vector * s6 = (const HVX_Vector *) srcs[6];
+        const HVX_Vector * s7 = (const HVX_Vector *) srcs[7];
+        #pragma clang loop unroll(disable)
+        for (uint32_t i = 0; i < nvec; i++) {
+            HVX_Vector a0 = Q6_Vqf32_vadd_VsfVsf(s0[i], s1[i]);
+            HVX_Vector a1 = Q6_Vqf32_vadd_VsfVsf(s2[i], s3[i]);
+            HVX_Vector a2 = Q6_Vqf32_vadd_VsfVsf(s4[i], s5[i]);
+            HVX_Vector a3 = Q6_Vqf32_vadd_VsfVsf(s6[i], s7[i]);
+            HVX_Vector b0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1);
+            HVX_Vector b1 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3);
+            vd[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(b0, b1));
+        }
+        if (nloe) {
+            HVX_Vector a0 = Q6_Vqf32_vadd_VsfVsf(s0[nvec], s1[nvec]);
+            HVX_Vector a1 = Q6_Vqf32_vadd_VsfVsf(s2[nvec], s3[nvec]);
+            HVX_Vector a2 = Q6_Vqf32_vadd_VsfVsf(s4[nvec], s5[nvec]);
+            HVX_Vector a3 = Q6_Vqf32_vadd_VsfVsf(s6[nvec], s7[nvec]);
+            HVX_Vector b0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1);
+            HVX_Vector b1 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3);
+            hvx_vec_store_a(dst + (size_t) nvec * VLEN, nloe * sizeof(float),
+                            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(b0, b1)));
+        }
+        return;
+    }
+
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector acc = Q6_Vqf32_vadd_VsfVsf(s0[i], s1[i]);
+        for (uint32_t s = 2; s < n_srcs; s++) {
+            acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, ((const HVX_Vector *) srcs[s])[i]);
+        }
+        vd[i] = Q6_Vsf_equals_Vqf32(acc);
+    }
+    if (nloe) {
+        HVX_Vector acc = Q6_Vqf32_vadd_VsfVsf(s0[nvec], s1[nvec]);
+        for (uint32_t s = 2; s < n_srcs; s++) {
+            acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, ((const HVX_Vector *) srcs[s])[nvec]);
+        }
+        hvx_vec_store_a(dst + (size_t) nvec * VLEN, nloe * sizeof(float), Q6_Vsf_equals_Vqf32(acc));
+    }
+}
+
+static inline void hvx_add_nx_f16_aa(uint8_t * restrict dst, const uint8_t * const * srcs, uint32_t n_srcs, uint32_t ne00) {
+    HVX_Vector * restrict vd = (HVX_Vector *) dst;
+    const uint32_t nvec = ne00 / VLEN_FP16;
+    const uint32_t nloe = ne00 % VLEN_FP16;
+    const HVX_Vector * s0 = (const HVX_Vector *) srcs[0];
+    const HVX_Vector * s1 = (const HVX_Vector *) srcs[1];
+
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector acc = Q6_Vqf16_vadd_VhfVhf(s0[i], s1[i]);
+        for (uint32_t s = 2; s < n_srcs; s++) {
+            acc = Q6_Vqf16_vadd_Vqf16Vhf(acc, ((const HVX_Vector *) srcs[s])[i]);
+        }
+        vd[i] = Q6_Vhf_equals_Vqf16(acc);
+    }
+    if (nloe) {
+        HVX_Vector acc = Q6_Vqf16_vadd_VhfVhf(s0[nvec], s1[nvec]);
+        for (uint32_t s = 2; s < n_srcs; s++) {
+            acc = Q6_Vqf16_vadd_Vqf16Vhf(acc, ((const HVX_Vector *) srcs[s])[nvec]);
+        }
+        hvx_vec_store_a(dst + (size_t) nvec * VLEN, nloe * sizeof(__fp16), Q6_Vhf_equals_Vqf16(acc));
+    }
+}
+
 typedef void (*compute_row_bcast_t)(
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1,
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00);
@@ -939,12 +1015,35 @@ static void binary_thread_vector_same_shape(const htp_thread_t * th, unsigned in
         uint8_t * s1_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
-        compute(d_spad, s0_spad, s1_spad, current_block_size,
-                bctx->dst_row_size_aligned, bctx->src0_row_size_aligned, bctx->src1_row_size_aligned, ne00);
-        for (uint32_t s = 2; s < n_srcs; s++) {
-            uint8_t * ss_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
-            compute(d_spad, d_spad, ss_spad, current_block_size,
-                    bctx->dst_row_size_aligned, bctx->dst_row_size_aligned, bctx->src1_row_size_aligned, ne00);
+        if (n_srcs > 2 && (compute == compute_same_shape_add_f32 || compute == compute_same_shape_add_f16)) {
+            const uint8_t * s_ptrs[HTP_OP_MAX_INPUTS];
+            s_ptrs[0] = s0_spad;
+            s_ptrs[1] = s1_spad;
+            for (uint32_t s = 2; s < n_srcs; s++) {
+                s_ptrs[s] = (const uint8_t *) dma_queue_pop(dma_q).dst;
+            }
+            const bool is_f32_nx = (compute == compute_same_shape_add_f32);
+            for (uint32_t r = 0; r < current_block_size; r++) {
+                const uint8_t * r_ptrs[HTP_OP_MAX_INPUTS];
+                r_ptrs[0] = s_ptrs[0] + r * bctx->src0_row_size_aligned;
+                for (uint32_t s = 1; s < n_srcs; s++) {
+                    r_ptrs[s] = s_ptrs[s] + r * bctx->src1_row_size_aligned;
+                }
+                uint8_t * r_dst = d_spad + r * bctx->dst_row_size_aligned;
+                if (is_f32_nx) {
+                    hvx_add_nx_f32_aa(r_dst, r_ptrs, n_srcs, ne00);
+                } else {
+                    hvx_add_nx_f16_aa(r_dst, r_ptrs, n_srcs, ne00);
+                }
+            }
+        } else {
+            compute(d_spad, s0_spad, s1_spad, current_block_size,
+                    bctx->dst_row_size_aligned, bctx->src0_row_size_aligned, bctx->src1_row_size_aligned, ne00);
+            for (uint32_t s = 2; s < n_srcs; s++) {
+                uint8_t * ss_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
+                compute(d_spad, d_spad, ss_spad, current_block_size,
+                        bctx->dst_row_size_aligned, bctx->dst_row_size_aligned, bctx->src1_row_size_aligned, ne00);
+            }
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
@@ -1370,6 +1469,18 @@ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, uns
                 ctx->compute_scalar_f32(d_spad, s0_spad, ctx->scalar_f32, cur_elems);
             } else {
                 ctx->compute_scalar_f16(d_spad, s0_spad, ctx->scalar_f16, cur_elems);
+            }
+        } else if (n_srcs > 2 && (ctx->compute == hvx_add_f32 || ctx->compute == hvx_add_f16)) {
+            const uint8_t * s_ptrs[HTP_OP_MAX_INPUTS];
+            s_ptrs[0] = s0_spad;
+            s_ptrs[1] = s1_spad;
+            for (uint32_t s = 2; s < n_srcs; s++) {
+                s_ptrs[s] = (const uint8_t *) dma_queue_pop(dma_q).dst;
+            }
+            if (ctx->compute == hvx_add_f32) {
+                hvx_add_nx_f32_aa(d_spad, s_ptrs, n_srcs, cur_elems);
+            } else {
+                hvx_add_nx_f16_aa(d_spad, s_ptrs, n_srcs, cur_elems);
             }
         } else {
             ctx->compute(d_spad, s0_spad, s1_spad, cur_elems);
