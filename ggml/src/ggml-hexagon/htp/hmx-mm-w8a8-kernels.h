@@ -1132,6 +1132,33 @@ static __attribute__((always_inline)) inline void hmx_w8a8_store_or_fwht32_q6_pa
     hmx_w8a8_fwht32_s12_from_i16(lo1, hi1, &fwht_lo[2 * pair_idx + 1], &fwht_hi[2 * pair_idx + 1]);
 }
 
+#if __HVX_ARCH__ >= 79
+static inline HVX_Vector hmx_w8a8_asym_update_wmax_sf(
+        HVX_Vector v_wmax_sf,
+        HVX_Vector vd_sf,
+        HVX_Vector vm_sf,
+        HVX_Vector v_qmax_sf) {
+
+    const HVX_Vector v_abs_mask_sf = Q6_V_vsplat_R(0x7fffffff);
+    HVX_Vector v_end               = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vd_sf, v_qmax_sf), vm_sf));
+    HVX_Vector v_ext0              = Q6_V_vand_VV(vm_sf, v_abs_mask_sf);
+    HVX_Vector v_ext1              = Q6_V_vand_VV(v_end, v_abs_mask_sf);
+    return Q6_Vsf_vmax_VsfVsf(v_wmax_sf, Q6_Vsf_vmax_VsfVsf(v_ext0, v_ext1));
+}
+
+static inline void hmx_w8a8_asym_alpha_beta_sf(
+        HVX_Vector vd_sf,
+        HVX_Vector vm_sf,
+        HVX_Vector v_scale_q6_sf,
+        HVX_Vector * restrict v_alpha_h_out,
+        HVX_Vector * restrict v_beta_h_out) {
+
+    HVX_Vector v_a_bias = hvx_vec_i32_from_qf32_rnd(Q6_Vqf32_vmpy_VsfVsf(vd_sf, v_scale_q6_sf));
+    HVX_Vector v_b_bias = hvx_vec_i32_from_qf32_rnd(Q6_Vqf32_vmpy_VsfVsf(vm_sf, v_scale_q6_sf));
+    *v_alpha_h_out      = Q6_Vh_vshuffe_VhVh(v_a_bias, v_a_bias);
+    *v_beta_h_out       = Q6_Vh_vshuffe_VhVh(v_b_bias, v_b_bias);
+}
+#else
 static inline HVX_Vector hmx_w8a8_asym_update_wmax_qf(
         HVX_Vector v_wmax_sf,
         HVX_Vector vd_qf,
@@ -1158,6 +1185,7 @@ static inline void hmx_w8a8_asym_alpha_beta_wb(
     *v_alpha_h_out           = Q6_Vh_vshuffe_VhVh(v_a_bias, v_a_bias);
     *v_beta_h_out            = Q6_Vh_vshuffe_VhVh(v_b_bias, v_b_bias);
 }
+#endif
 
 static __attribute__((always_inline)) inline void hmx_w8a8_rescale_asym_pair_wb_ex(
         HVX_Vector v_q0,
@@ -1239,12 +1267,21 @@ static __attribute__((always_inline)) inline void rescale_iq2_xxs_weight_superbl
     const HVX_Vector v_one_w       = Q6_V_vsplat_R(1);
     const HVX_Vector v_one_s8      = Q6_Vb_vsplat_R(1);
     const HVX_Vector v_nib_lut     = hvx_vmem(iq2xxs_vtcm_lut);
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector v_one_f16     = hvx_vec_splat_f16(1.0f);
+#endif
 
     HVX_Vector v_max_sf = Q6_V_vzero();
     #pragma clang loop pipeline(disable) unroll(disable)
     for (uint32_t sb_kt = 0; sb_kt < tiles_per_group; sb_kt += IQ2XXS_TILES_PER_SB) {
         const uint8_t * sb      = src_base + (size_t) sb_kt * tile_stride;
+#if __HVX_ARCH__ >= 79
+        HVX_Vector v_d_sf       = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(hmx_w8a8_iq2xxs_gather_d(sb)), v_one_f16));
+        // Stash gathered superblock scale in the last vector of tile sb_kt; read before tile sb_kt is overwritten in Pass 2.
+        ((HVX_Vector *) (dst_wt + (size_t) sb_kt * dst_tile_stride))[7] = v_d_sf;
+#else
         HVX_Vector v_d_sf       = Q6_V_lo_W(hvx_vec_f16_to_f32(hmx_w8a8_iq2xxs_gather_d(sb)));
+#endif
         HVX_Vector v_d_abs_sf   = Q6_V_vand_VV(v_d_sf, v_abs_mask_sf);
         HVX_Vector v_max_sc_u32 = Q6_V_vzero();
 
@@ -1259,7 +1296,11 @@ static __attribute__((always_inline)) inline void rescale_iq2_xxs_weight_superbl
         v_max_sf            = Q6_Vsf_vmax_VsfVsf(v_max_sf, hvx_vec_mul_f32_f32(v_d_abs_sf, Q6_Vsf_equals_Vw(v_max_ls)));
     }
 
+#if __HVX_ARCH__ >= 79
+    HVX_Vector v_scale_q6_sf = hmx_w8a8_scale_sf_from_max_f32(v_max_sf, 8128.0f / 43.0f);
+#else
     HVX_Vector v_scale_q6_qf = hmx_w8a8_scale_qf_from_max_f32(v_max_sf, 8128.0f / 43.0f);
+#endif
     HVX_Vector v_sum_w       = Q6_V_vzero();
     HVX_Vector v_l1_w        = Q6_V_vzero();
     HVX_Vector v_sgn         = iq2xxs_gather_issue(src_base);
@@ -1267,8 +1308,13 @@ static __attribute__((always_inline)) inline void rescale_iq2_xxs_weight_superbl
     #pragma clang loop pipeline(disable) unroll(disable)
     for (uint32_t sb_kt = 0; sb_kt < tiles_per_group; sb_kt += IQ2XXS_TILES_PER_SB) {
         const uint8_t * sb    = src_base + (size_t) sb_kt * tile_stride;
+#if __HVX_ARCH__ >= 79
+        HVX_Vector v_d_sf     = ((const HVX_Vector *) (dst_wt + (size_t) sb_kt * dst_tile_stride))[7];
+        HVX_Vector v_d_sc_sf  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_d_sf, v_scale_q6_sf));
+#else
         HVX_Vector v_d_qf     = hvx_vec_f32_to_qf32(Q6_V_lo_W(hvx_vec_f16_to_f32(hmx_w8a8_iq2xxs_gather_d(sb))));
         HVX_Vector v_d_sc_qf  = Q6_Vqf32_vmpy_Vqf32Vqf32(v_d_qf, v_scale_q6_qf);
+#endif
 
         #pragma clang loop pipeline(disable) unroll(disable)
         for (uint32_t j = 0; j < IQ2XXS_TILES_PER_SB; ++j) {
@@ -1284,8 +1330,12 @@ static __attribute__((always_inline)) inline void rescale_iq2_xxs_weight_superbl
             }
 
             HVX_Vector v_ls      = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(v_sgn_cur, IQ2XXS_SCALE_SHIFT), 1), v_one_w);
+#if __HVX_ARCH__ >= 79
+            HVX_Vector v_m_bias  = hvx_vec_i32_from_qf32_rnd(Q6_Vqf32_vmpy_VsfVsf(v_d_sc_sf, Q6_Vsf_equals_Vw(v_ls)));
+#else
             HVX_Vector v_ls_qf   = hvx_vec_f32_to_qf32(Q6_Vsf_equals_Vw(v_ls));
             HVX_Vector v_m_bias  = hvx_vec_i32_from_qf32_rnd(Q6_Vqf32_vmpy_Vqf32Vqf32(v_d_sc_qf, v_ls_qf));
+#endif
             HVX_Vector v_alpha_h = Q6_Vh_vshuffe_VhVh(v_m_bias, v_m_bias);
 
             HVX_Vector fwht_lo[8], fwht_hi[8];
@@ -1323,6 +1373,23 @@ static __attribute__((always_inline)) inline void rescale_q4_1_weight_superblock
     const size_t     tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_Q4_1);
     const HVX_Vector mask_0f     = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0f);
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector v_qmax_sf   = hvx_vec_splat_f32(15.0f);
+
+    HVX_Vector v_wmax_sf = Q6_V_vzero();
+    for (uint32_t kt = 0; kt < tiles_per_group; ++kt) {
+        const uint8_t * tile_src = src_base + (size_t) kt * tile_stride;
+        HVX_Vector    * tile_dst = (HVX_Vector *) (dst_wt + (size_t) kt * dst_tile_stride);
+        HVX_VectorPair  vp_dm_sf = Q6_Wsf_vmpy_VhfVhf(hvx_vmem(tile_src + 512), v_one_f16);
+        HVX_Vector      vd_sf    = Q6_V_lo_W(vp_dm_sf);
+        HVX_Vector      vm_sf    = Q6_V_hi_W(vp_dm_sf);
+        tile_dst[6]              = vd_sf;
+        tile_dst[7]              = vm_sf;
+        v_wmax_sf                = hmx_w8a8_asym_update_wmax_sf(v_wmax_sf, vd_sf, vm_sf, v_qmax_sf);
+    }
+
+    HVX_Vector v_scale_q6_sf = hmx_w8a8_scale_sf_from_max_f32(v_wmax_sf, 8128.0f);
+#else
     const HVX_Vector v_qmax_qf   = hvx_vec_f32_to_qf32(hvx_vec_splat_f32(15.0f));
 
     HVX_Vector v_wmax_sf = Q6_V_vzero();
@@ -1333,6 +1400,7 @@ static __attribute__((always_inline)) inline void rescale_q4_1_weight_superblock
     }
 
     HVX_Vector v_scale_q6_qf = hmx_w8a8_scale_qf_from_max_f32(v_wmax_sf, 8128.0f);
+#endif
     HVX_Vector v_sum_w       = Q6_V_vzero();
     HVX_Vector v_l1_w        = Q6_V_vzero();
 
@@ -1340,9 +1408,13 @@ static __attribute__((always_inline)) inline void rescale_q4_1_weight_superblock
     for (uint32_t kt = 0; kt < tiles_per_group; ++kt) {
         const uint8_t * tile_src = src_base + (size_t) kt * tile_stride;
         HVX_Vector    * tile_dst = (HVX_Vector *) (dst_wt + (size_t) kt * dst_tile_stride);
-        HVX_VectorPair vp_dm_qf  = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(tile_src + 512), v_one_f16);
         HVX_Vector v_alpha_h, v_beta_h;
+#if __HVX_ARCH__ >= 79
+        hmx_w8a8_asym_alpha_beta_sf(tile_dst[6], tile_dst[7], v_scale_q6_sf, &v_alpha_h, &v_beta_h);
+#else
+        HVX_VectorPair vp_dm_qf  = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(tile_src + 512), v_one_f16);
         hmx_w8a8_asym_alpha_beta_wb(Q6_V_lo_W(vp_dm_qf), Q6_V_hi_W(vp_dm_qf), v_scale_q6_qf, &v_alpha_h, &v_beta_h);
+#endif
 
         HVX_Vector fwht_lo[8], fwht_hi[8];
         #pragma unroll
@@ -1373,6 +1445,23 @@ static __attribute__((always_inline)) inline void rescale_q5_k_weight_superblock
     const size_t     tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_Q5_K);
     const HVX_Vector mask_0f     = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0f);
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector v_qmax_sf   = hvx_vec_splat_f32(31.0f);
+
+    HVX_Vector v_wmax_sf = Q6_V_vzero();
+    for (uint32_t kt = 0; kt < tiles_per_group; ++kt) {
+        const uint8_t * tile_src = src_base + (size_t) kt * tile_stride;
+        HVX_Vector    * tile_dst = (HVX_Vector *) (dst_wt + (size_t) kt * dst_tile_stride);
+        HVX_VectorPair  vp_dm_sf = Q6_Wsf_vmpy_VhfVhf(hvx_vmem(tile_src + 512), v_one_f16);
+        HVX_Vector      vd_sf    = Q6_V_lo_W(vp_dm_sf);
+        HVX_Vector      vm_sf    = Q6_V_hi_W(vp_dm_sf);
+        tile_dst[6]              = vd_sf;
+        tile_dst[7]              = vm_sf;
+        v_wmax_sf                = hmx_w8a8_asym_update_wmax_sf(v_wmax_sf, vd_sf, vm_sf, v_qmax_sf);
+    }
+
+    HVX_Vector v_scale_q6_sf = hmx_w8a8_scale_sf_from_max_f32(v_wmax_sf, 8128.0f);
+#else
     const HVX_Vector v_qmax_qf   = hvx_vec_f32_to_qf32(hvx_vec_splat_f32(31.0f));
 
     HVX_Vector v_wmax_sf = Q6_V_vzero();
@@ -1383,6 +1472,7 @@ static __attribute__((always_inline)) inline void rescale_q5_k_weight_superblock
     }
 
     HVX_Vector v_scale_q6_qf = hmx_w8a8_scale_qf_from_max_f32(v_wmax_sf, 8128.0f);
+#endif
     HVX_Vector v_sum_w       = Q6_V_vzero();
     HVX_Vector v_l1_w        = Q6_V_vzero();
 
@@ -1391,9 +1481,13 @@ static __attribute__((always_inline)) inline void rescale_q5_k_weight_superblock
         const uint8_t * tile_src = src_base + (size_t) kt * tile_stride;
         HVX_Vector    * tile_dst = (HVX_Vector *) (dst_wt + (size_t) kt * dst_tile_stride);
         HVX_Vector      v_plane  = hvx_vmem(tile_src + 640);
-        HVX_VectorPair  vp_dm_qf = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(tile_src + 512), v_one_f16);
         HVX_Vector v_alpha_h, v_beta_h;
+#if __HVX_ARCH__ >= 79
+        hmx_w8a8_asym_alpha_beta_sf(tile_dst[6], tile_dst[7], v_scale_q6_sf, &v_alpha_h, &v_beta_h);
+#else
+        HVX_VectorPair  vp_dm_qf = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(tile_src + 512), v_one_f16);
         hmx_w8a8_asym_alpha_beta_wb(Q6_V_lo_W(vp_dm_qf), Q6_V_hi_W(vp_dm_qf), v_scale_q6_qf, &v_alpha_h, &v_beta_h);
+#endif
 
         HVX_Vector fwht_lo[8], fwht_hi[8];
         #pragma unroll
@@ -1441,9 +1535,69 @@ static __attribute__((always_inline)) inline void rescale_q2_k_weight_superblock
 
     const size_t     tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_Q2_K);
     const HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0f);
-    const HVX_Vector v_qmax_qf   = hvx_vec_f32_to_qf32(hvx_vec_splat_f32(3.0f));
+    HVX_Vector v_wmax_sf         = Q6_V_vzero();
+    HVX_Vector v_sum_w           = Q6_V_vzero();
+    HVX_Vector v_l1_w            = Q6_V_vzero();
 
-    HVX_Vector v_wmax_sf = Q6_V_vzero();
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector v_qmax_sf = hvx_vec_splat_f32(3.0f);
+
+    #pragma clang loop pipeline(disable) unroll(disable)
+    for (uint32_t sb_kt = 0; sb_kt < tiles_per_group; sb_kt += 8) {
+        const uint8_t * sb = src_base + (size_t) sb_kt * tile_stride;
+        HVX_Vector v_d, v_dm;
+        hmx_w8a8_q2_k_load_dmin(sb, &v_d, &v_dm);
+
+        #pragma clang loop pipeline(disable) unroll(disable)
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint8_t * tile_src = sb + (size_t) j * tile_stride;
+            HVX_Vector    * tile_dst = (HVX_Vector *) (dst_wt + (size_t) (sb_kt + j) * dst_tile_stride);
+            HVX_Vector v_D, v_M;
+            q2_k_unpack_scales(tile_src, v_d, v_dm, &v_D, &v_M);
+            HVX_VectorPair vp_d_sf = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v_D), v_one_f16);
+            HVX_VectorPair vp_m_sf = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v_M), v_one_f16);
+            HVX_Vector d0 = Q6_V_lo_W(vp_d_sf);
+            HVX_Vector d1 = Q6_V_hi_W(vp_d_sf);
+            HVX_Vector m0 = Q6_V_lo_W(vp_m_sf);
+            HVX_Vector m1 = Q6_V_hi_W(vp_m_sf);
+            // Stash unpacked FP32 scales in dst tile upper half; read before tile_dst is written in Pass 2.
+            tile_dst[4] = d0;
+            tile_dst[5] = d1;
+            tile_dst[6] = m0;
+            tile_dst[7] = m1;
+            v_wmax_sf = hmx_w8a8_asym_update_wmax_sf(v_wmax_sf, d0, m0, v_qmax_sf);
+            v_wmax_sf = hmx_w8a8_asym_update_wmax_sf(v_wmax_sf, d1, m1, v_qmax_sf);
+        }
+    }
+
+    HVX_Vector v_scale_q6_sf = hmx_w8a8_scale_sf_from_max_f32(v_wmax_sf, 8128.0f);
+    const HVX_Vector mask_03 = Q6_Vb_vsplat_R(0x03);
+
+    #pragma clang loop pipeline(disable) unroll(disable)
+    for (uint32_t kt = 0; kt < tiles_per_group; ++kt) {
+        const HVX_Vector * vptr     = (const HVX_Vector *) (src_base + (size_t) kt * tile_stride);
+        HVX_Vector       * tile_dst = (HVX_Vector *) (dst_wt + (size_t) kt * dst_tile_stride);
+
+        HVX_Vector v_alpha_h[2], v_beta_h[2];
+        hmx_w8a8_asym_alpha_beta_sf(tile_dst[4], tile_dst[6], v_scale_q6_sf, &v_alpha_h[0], &v_beta_h[0]);
+        hmx_w8a8_asym_alpha_beta_sf(tile_dst[5], tile_dst[7], v_scale_q6_sf, &v_alpha_h[1], &v_beta_h[1]);
+
+        HVX_Vector fwht_lo[8], fwht_hi[8];
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            for (int p = 0; p < 2; ++p) {
+                const int  i    = 2 * sub + p;
+                HVX_Vector v_q0 = unpack_q3_k_low2(vptr, 2 * i + 0, mask_03);
+                HVX_Vector v_q1 = unpack_q3_k_low2(vptr, 2 * i + 1, mask_03);
+                hmx_w8a8_rescale_asym_pair_wb_ex(v_q0, v_q1, v_alpha_h[sub], v_beta_h[sub], tile_dst, i, &v_sum_w, &v_l1_w, fwht_lo, fwht_hi, use_fwht);
+            }
+        }
+        if (use_fwht) {
+            hmx_w8a8_fwht32_s345_store(fwht_lo, fwht_hi, tile_dst, &v_sum_w, &v_l1_w, 6);
+        }
+    }
+#else
+    const HVX_Vector v_qmax_qf = hvx_vec_f32_to_qf32(hvx_vec_splat_f32(3.0f));
 
     #pragma clang loop pipeline(disable) unroll(disable)
     for (uint32_t sb_kt = 0; sb_kt < tiles_per_group; sb_kt += 8) {
@@ -1464,8 +1618,6 @@ static __attribute__((always_inline)) inline void rescale_q2_k_weight_superblock
     }
 
     HVX_Vector v_scale_q6_qf = hmx_w8a8_scale_qf_from_max_f32(v_wmax_sf, 8128.0f);
-    HVX_Vector v_sum_w       = Q6_V_vzero();
-    HVX_Vector v_l1_w        = Q6_V_vzero();
 
     #pragma clang loop pipeline(disable) unroll(disable)
     for (uint32_t sb_kt = 0; sb_kt < tiles_per_group; sb_kt += 8) {
@@ -1506,6 +1658,7 @@ static __attribute__((always_inline)) inline void rescale_q2_k_weight_superblock
             }
         }
     }
+#endif
 
     hmx_w8a8_emit_scales_and_bias(v_wmax_sf, use_fwht ? (0.25f / 127.0f) : (1.0f / 127.0f), v_sum_w, v_l1_w, dst_scales, bias_out);
 }
@@ -1626,23 +1779,24 @@ static inline void quantize_f16_quad_step_to_u8_sm(
     (void) v_min_u8;
     (void) v_max_u8;
 
-    HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(vh0, v_one_f16);
-    HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(vh1, v_one_f16);
-    HVX_VectorPair vp2 = Q6_Wqf32_vmpy_VhfVhf(vh2, v_one_f16);
-    HVX_VectorPair vp3 = Q6_Wqf32_vmpy_VhfVhf(vh3, v_one_f16);
+    // On >= v81, v_inv*_qf carries IEEE SF32 scales from hmx_w8a8_f16_inv_scales_quad.
+    HVX_VectorPair vp0 = Q6_Wsf_vmpy_VhfVhf(vh0, v_one_f16);
+    HVX_VectorPair vp1 = Q6_Wsf_vmpy_VhfVhf(vh1, v_one_f16);
+    HVX_VectorPair vp2 = Q6_Wsf_vmpy_VhfVhf(vh2, v_one_f16);
+    HVX_VectorPair vp3 = Q6_Wsf_vmpy_VhfVhf(vh3, v_one_f16);
 
     HVX_Vector hf0 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp0), v_inv0_qf),
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(vp0), v_inv0_qf)));
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp0), v_inv0_qf),
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp0), v_inv0_qf)));
     HVX_Vector hf1 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp1), v_inv1_qf),
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(vp1), v_inv1_qf)));
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp1), v_inv1_qf),
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp1), v_inv1_qf)));
     HVX_Vector hf2 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp2), v_inv2_qf),
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(vp2), v_inv2_qf)));
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp2), v_inv2_qf),
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp2), v_inv2_qf)));
     HVX_Vector hf3 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp3), v_inv3_qf),
-        Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(vp3), v_inv3_qf)));
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp3), v_inv3_qf),
+        Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp3), v_inv3_qf)));
 
     hmx_pack_hf_quad_to_u8_cm_pair(tile_row_base, kt, rg, hf0, hf1, hf2, hf3);
 #else
@@ -1898,57 +2052,6 @@ static __attribute__((noinline)) void quantize_act_superblock_quad_f32_to_u8_sm(
         ((HVX_Vector *) (tile_row_base + (size_t) kt * HTP_MM_HMX_TILE_SIZE))[rg] = v_u8;
     }
 }
-
-#if __HVX_ARCH__ >= 81
-static inline bool hmx_w8a8_f16_inv_scales_quad(
-        HVX_Vector vmax0,
-        HVX_Vector vmax1,
-        HVX_Vector vmax2,
-        HVX_Vector vmax3,
-        float scale_out,
-        float * restrict d_a_out,
-        HVX_Vector * restrict v_inv0_hf,
-        HVX_Vector * restrict v_inv1_hf,
-        HVX_Vector * restrict v_inv2_hf,
-        HVX_Vector * restrict v_inv3_hf,
-        HVX_Vector * restrict v_inv0_qf,
-        HVX_Vector * restrict v_inv1_qf,
-        HVX_Vector * restrict v_inv2_qf,
-        HVX_Vector * restrict v_inv3_qf) {
-    const HVX_Vector v_scale_out = hvx_vec_splat_f32(scale_out);
-    const HVX_Vector v_127       = hvx_vec_splat_f32(127.0f);
-    const HVX_Vector v_eps       = hvx_vec_splat_f32(1e-30f);
-
-    HVX_Vector v_m02 = Q6_V_lo_W(Q6_W_vshuff_VVR(vmax2, vmax0, -4));
-    HVX_Vector v_m13 = Q6_V_lo_W(Q6_W_vshuff_VVR(vmax3, vmax1, -4));
-    HVX_Vector v_m4  = Q6_V_lo_W(Q6_W_vshuff_VVR(v_m13, v_m02, -4));
-    hvx_vec_store_u(d_a_out, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_m4, v_scale_out));
-
-    HVX_Vector v_inv4 = Q6_V_vmux_QVV(
-        Q6_Q_vcmp_gt_VsfVsf(v_m4, v_eps),
-        hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(v_m4), v_127),
-        Q6_V_vzero());
-
-    uint32_t u0 = (uint32_t) Q6_R_vextract_VR(v_inv4, 0);
-    uint32_t u1 = (uint32_t) Q6_R_vextract_VR(v_inv4, 4);
-    uint32_t u2 = (uint32_t) Q6_R_vextract_VR(v_inv4, 8);
-    uint32_t u3 = (uint32_t) Q6_R_vextract_VR(v_inv4, 12);
-    // Use native Vhf multiply when all 4 scales fit comfortably in FP16 normal range (<= 32768.0f).
-    if ((u0 <= 0x47000000u) & (u1 <= 0x47000000u) & (u2 <= 0x47000000u) & (u3 <= 0x47000000u)) {
-        HVX_Vector inv_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_vzero(), hvx_vec_f32_to_qf32(v_inv4)));
-        *v_inv0_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 0)  & 0xffffu);
-        *v_inv1_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 4)  & 0xffffu);
-        *v_inv2_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 8)  & 0xffffu);
-        *v_inv3_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 12) & 0xffffu);
-        return true;
-    }
-    *v_inv0_qf = hvx_vec_f32_to_qf32(Q6_V_vsplat_R(u0));
-    *v_inv1_qf = hvx_vec_f32_to_qf32(Q6_V_vsplat_R(u1));
-    *v_inv2_qf = hvx_vec_f32_to_qf32(Q6_V_vsplat_R(u2));
-    *v_inv3_qf = hvx_vec_f32_to_qf32(Q6_V_vsplat_R(u3));
-    return false;
-}
-#endif
 
 static __attribute__((noinline)) void quantize_act_superblock_quad_f16_to_u8_sm_2k(
         uint8_t * restrict tile_row_base,

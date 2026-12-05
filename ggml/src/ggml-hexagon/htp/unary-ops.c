@@ -972,6 +972,42 @@ static inline void rms_norm_apply_4rows_inl_f16_f16(const uint8_t * restrict src
     const HVX_Vector one_hf = hvx_vec_splat_f16(1.0f);
     const HVX_Vector hf_max = Q6_Vh_vsplat_R(0x7bff);
     const HVX_Vector hf_min = Q6_Vh_vsplat_R(0xfbff);
+#if __HVX_ARCH__ >= 85
+    uint32_t u0 = (uint32_t) Q6_R_vextract_VR(scale_v0, 0);
+    uint32_t u1 = (uint32_t) Q6_R_vextract_VR(scale_v1, 0);
+    uint32_t u2 = (uint32_t) Q6_R_vextract_VR(scale_v2, 0);
+    uint32_t u3 = (uint32_t) Q6_R_vextract_VR(scale_v3, 0);
+    // Native Vhf multiply is 1.20x faster on v85 (regresses on v81) when all 4 scales are FP16 normal [2^-14, 2^15].
+    if (((u0 - 0x38800000u) <= 0x0e800000u) & ((u1 - 0x38800000u) <= 0x0e800000u) &
+        ((u2 - 0x38800000u) <= 0x0e800000u) & ((u3 - 0x38800000u) <= 0x0e800000u)) {
+        HVX_Vector s02 = Q6_V_lo_W(Q6_W_vshuff_VVR(scale_v2, scale_v0, -4));
+        HVX_Vector s13 = Q6_V_lo_W(Q6_W_vshuff_VVR(scale_v3, scale_v1, -4));
+        HVX_Vector s4  = Q6_V_lo_W(Q6_W_vshuff_VVR(s13, s02, -4));
+        HVX_Vector shf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_vzero(), hvx_vec_f32_to_qf32(s4)));
+        HVX_Vector sc0 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 0)  & 0xffffu);
+        HVX_Vector sc1 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 4)  & 0xffffu);
+        HVX_Vector sc2 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 8)  & 0xffffu);
+        HVX_Vector sc3 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 12) & 0xffffu);
+        const uint8_t * restrict s0 = src;
+        uint8_t * restrict       d0 = dst;
+        #pragma clang loop unroll(disable) pipeline(disable)
+        for (uint32_t k = 0; k < nvec; k++) {
+            const uint8_t * restrict s1 = s0 + src_stride;
+            const uint8_t * restrict s2 = s1 + src_stride;
+            const uint8_t * restrict s3 = s2 + src_stride;
+            uint8_t * restrict       d1 = d0 + dst_stride;
+            uint8_t * restrict       d2 = d1 + dst_stride;
+            uint8_t * restrict       d3 = d2 + dst_stride;
+            *(HVX_Vector *) d0 = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmpy_VhfVhf(*(const HVX_Vector *) s0, sc0), hf_min), hf_max);
+            *(HVX_Vector *) d1 = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmpy_VhfVhf(*(const HVX_Vector *) s1, sc1), hf_min), hf_max);
+            *(HVX_Vector *) d2 = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmpy_VhfVhf(*(const HVX_Vector *) s2, sc2), hf_min), hf_max);
+            *(HVX_Vector *) d3 = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmpy_VhfVhf(*(const HVX_Vector *) s3, sc3), hf_min), hf_max);
+            s0 += VLEN;
+            d0 += VLEN;
+        }
+        return;
+    }
+#endif
 #if __HVX_ARCH__ < 79
     const HVX_Vector scale_qf0 = Q6_Vqf32_vadd_VsfVsf(scale_v0, Q6_V_vzero());
     const HVX_Vector scale_qf1 = Q6_Vqf32_vadd_VsfVsf(scale_v1, Q6_V_vzero());
