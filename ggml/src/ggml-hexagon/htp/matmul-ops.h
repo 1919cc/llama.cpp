@@ -32,7 +32,7 @@ extern "C" {
 #define HTP_MM_ACT_BLOCK_K             128
 #define HTP_MM_ACT_TILE_SIZE_Q8_0      1152
 #define HTP_MM_ACT_TILE_SIZE_Q8_1      1280
-#define HTP_MM_ACT_TILE_SIZE_F16       2048
+#define HTP_MM_ACT_TILE_SIZE_F16       64
 
 #define HTP_MM_MAX_PREFETCH 16
 
