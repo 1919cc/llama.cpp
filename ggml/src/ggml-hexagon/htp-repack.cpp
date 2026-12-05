@@ -239,10 +239,15 @@ static void repack_neon_f16_tile(uint16_t * tile_dst, const SrcT * src_slice, in
 
 // --- Generic 32x32 tile grid walkers for block-32 and float types ---
 
+// A matrix over 32 MB (the token embedding of a tied output, 330 MB in q6_K for Gemma 4 E2B) is tiled on all the
+// cores: with 4 threads it alone took 150 ms of the load on SM8845.
 template <typename Fn>
 static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
     int n_threads = 1;
-    if (slice_bytes > 128 * 1024) {
+    if (slice_bytes > (32u << 20)) {
+        const int n_cores = (int) std::thread::hardware_concurrency();
+        n_threads = (std::max)(1, (std::min)({ n_cores, 8, n_col_tiles }));
+    } else if (slice_bytes > 128 * 1024) {
         for (int nt : { 4, 3, 2 }) {
             if (n_col_tiles % nt == 0) {
                 n_threads = nt;
@@ -257,15 +262,16 @@ static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn
     }
 
     const int chunk = n_col_tiles / n_threads;
-    std::thread workers[3];
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads - 1);
     for (int i = 0; i < n_threads - 1; ++i) {
-        workers[i] = std::thread([&fn, i, chunk]() {
+        workers.emplace_back([&fn, i, chunk]() {
             fn(i * chunk, (i + 1) * chunk);
         });
     }
     fn((n_threads - 1) * chunk, n_col_tiles);
-    for (int i = 0; i < n_threads - 1; ++i) {
-        workers[i].join();
+    for (auto & w : workers) {
+        w.join();
     }
 }
 
