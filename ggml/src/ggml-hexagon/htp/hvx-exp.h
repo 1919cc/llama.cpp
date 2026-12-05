@@ -22,6 +22,37 @@
 #define EXP_RANGE_L (0xC2B00000)  // -88.0 (approx log(FLT_MIN))
 
 static inline HVX_Vector hvx_vec_exp_f32(HVX_Vector in_vec) {
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector log2e   = Q6_V_vsplat_R(EXP_LOG2E);
+    const HVX_Vector logn2   = Q6_V_vsplat_R(EXP_LOGN2);
+    const HVX_Vector zero_v  = Q6_V_vzero();
+    const HVX_Vector range_r = Q6_V_vsplat_R(EXP_RANGE_R);
+    const HVX_Vector range_l = Q6_V_vsplat_R(EXP_RANGE_L);
+
+    in_vec = Q6_Vsf_vmin_VsfVsf(range_r, Q6_Vsf_vmax_VsfVsf(range_l, in_vec));
+
+    HVX_Vector f_v = hvx_vec_floor_f32(Q6_Vsf_vmpy_VsfVsf(log2e, in_vec));
+    HVX_Vector k_v = hvx_vec_truncate_f32(f_v);
+
+    HVX_Vector x_v = Q6_Vsf_vsub_VsfVsf(in_vec, Q6_Vsf_vmpy_VsfVsf(f_v, logn2));
+    HVX_Vector z_v = Q6_Vsf_vmpy_VsfVsf(x_v, x_v);
+
+    HVX_Vector y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_vsplat_R(EXP_COEFF_5), x_v), Q6_V_vsplat_R(EXP_COEFF_4));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_3));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_2));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_1));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_0));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, z_v), x_v);
+    y_v = Q6_Vsf_vadd_VsfVsf(y_v, Q6_V_vsplat_R(EXP_ONE));
+
+    HVX_Vector y_v_exponent = Q6_Vw_vasl_VwR(y_v, 1);
+    y_v_exponent = Q6_Vuw_vlsr_VuwR(y_v_exponent, IEEE_VSF_MANTLEN + 1);
+    y_v_exponent = Q6_Vw_vadd_VwVw(k_v, y_v_exponent);
+
+    HVX_VectorPred qy_v_negative_exponent = Q6_Q_vcmp_gt_VwVw(zero_v, y_v_exponent);
+    y_v = Q6_Vw_vaslacc_VwVwR(y_v, k_v, IEEE_VSF_MANTLEN);
+    return Q6_V_vmux_QVV(qy_v_negative_exponent, zero_v, y_v);
+#else
     HVX_Vector z_qf32_v;
     HVX_Vector x_v;
     HVX_Vector x_qf32_v;
@@ -137,6 +168,7 @@ static inline HVX_Vector hvx_vec_exp_f32(HVX_Vector in_vec) {
     y_v = Q6_V_vmux_QVV(qy_v_negative_exponent, zero_v, y_v);
 
     return y_v;
+#endif
 }
 
 static inline HVX_Vector hvx_vec_exp_f32_guard(HVX_Vector in_vec, HVX_Vector max_exp, HVX_Vector inf) {
