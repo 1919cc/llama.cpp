@@ -145,8 +145,13 @@ static void rel_mask_compute(const struct htp_rel_mask_context * rctx, const str
             }
         }
     } else {
-        // F32 M: word gathers into a two-vector scratch, subtract the sink in F32, round to F16
+        // F32 M: pre-clamp/shift idx once in-place, then gather, subtract sink in QFloat32, and pack directly to F16.
         const size_t region_size = (size_t) tk->nh * ne_e * sizeof(float) - 1;
+        HVX_Vector * restrict idx_rw = (HVX_Vector *) buf->idx;
+        const HVX_Vector vzero = Q6_V_vzero();
+        for (uint32_t k = 0; k < 2 * nvec; ++k) {
+            idx_rw[k] = Q6_Vw_vasl_VwR(Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(idx_rw[k], vmax_e), vzero), 2);
+        }
         HVX_Vector * restrict tmp = (HVX_Vector *) buf->tmp;
         for (uint32_t h = 0; h < tk->nh; ++h) {
             float sink;
@@ -160,12 +165,11 @@ static void rel_mask_compute(const struct htp_rel_mask_context * rctx, const str
 
             HVX_Vector * restrict vo = (HVX_Vector *) (buf->out + (size_t) h * out_row);
             for (uint32_t v = 0; v < nvec; ++v) {
-                const HVX_Vector i0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(idx[2 * v + 0], vmax_e), Q6_V_vzero());
-                const HVX_Vector i1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(idx[2 * v + 1], vmax_e), Q6_V_vzero());
-                Q6_vgather_ARMVw(&tmp[0], (size_t) buf->m, region_size, Q6_Vw_vadd_VwVw(vbase, Q6_Vw_vasl_VwR(i0, 2)));
-                Q6_vgather_ARMVw(&tmp[1], (size_t) buf->m, region_size, Q6_Vw_vadd_VwVw(vbase, Q6_Vw_vasl_VwR(i1, 2)));
+                Q6_vgather_ARMVw(&tmp[0], (size_t) buf->m, region_size, Q6_Vw_vadd_VwVw(vbase, idx_rw[2 * v + 0]));
+                Q6_vgather_ARMVw(&tmp[1], (size_t) buf->m, region_size, Q6_Vw_vadd_VwVw(vbase, idx_rw[2 * v + 1]));
                 hvx_gather_sync(&tmp[1]);
-                const HVX_Vector g = hvx_vec_f32_to_f16(hvx_vec_sub_f32_f32(tmp[0], vsink), hvx_vec_sub_f32_f32(tmp[1], vsink));
+                const HVX_Vector g = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+                    Q6_Vqf32_vsub_VsfVsf(tmp[1], vsink), Q6_Vqf32_vsub_VsfVsf(tmp[0], vsink))));
                 vo[v] = hvx_vec_add_f16_f16(g, mask[v]);
             }
         }

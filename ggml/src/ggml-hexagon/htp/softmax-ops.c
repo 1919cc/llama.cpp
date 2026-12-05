@@ -406,7 +406,7 @@ static __attribute__((noinline)) void hvx_fast_softmax_##SFX(                   
         HVX_Vector v2 = Q6_Vqf32_vsub_VsfVsf(v1, max_vec);                                                    \
         HVX_Vector v3 = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));                                             \
                                                                                                               \
-        sum_vec   = Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_equals_Vqf32(sum_vec), v3);                                   \
+        sum_vec   = Q6_Vqf32_vadd_Vqf32Vsf(sum_vec, v3);                                                      \
         v_work[i] = v3;                                                                                       \
     }                                                                                                         \
                                                                                                               \
@@ -417,7 +417,7 @@ static __attribute__((noinline)) void hvx_fast_softmax_##SFX(                   
         HVX_Vector     v3     = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));                                     \
         HVX_Vector     v3_pad = Q6_V_vmux_QVV(q_mask, v3, Q6_V_vzero());                                      \
                                                                                                               \
-        sum_vec      = Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_equals_Vqf32(sum_vec), v3_pad);                            \
+        sum_vec      = Q6_Vqf32_vadd_Vqf32Vsf(sum_vec, v3_pad);                                               \
         v_work[nvec] = v3_pad;                                                                                \
     }                                                                                                         \
                                                                                                               \
@@ -438,17 +438,17 @@ static __attribute__((noinline)) void hvx_fast_softmax_##SFX(                   
                                                                                                               \
         _Pragma("unroll(2)")                                                                                  \
         for (int i = 0; i < nvec_64; i++) {                                                                   \
-            HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_work[2 * i],     scale_vec));          \
-            HVX_Vector s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_work[2 * i + 1], scale_vec));          \
-            v_dst[i]      = hvx_vec_f32_to_f16(s0, s1);                                                       \
+            HVX_Vector q0 = Q6_Vqf32_vmpy_VsfVsf(v_work[2 * i],     scale_vec);                               \
+            HVX_Vector q1 = Q6_Vqf32_vmpy_VsfVsf(v_work[2 * i + 1], scale_vec);                               \
+            v_dst[i]      = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0)));                    \
         }                                                                                                     \
                                                                                                               \
         if (nloe_64 > 0) {                                                                                    \
-            HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_work[2 * nvec_64], scale_vec));        \
-            HVX_Vector s1 = (nloe_64 > VLEN_FP32)                                                             \
-                ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_work[2 * nvec_64 + 1], scale_vec))               \
+            HVX_Vector q0 = Q6_Vqf32_vmpy_VsfVsf(v_work[2 * nvec_64], scale_vec);                             \
+            HVX_Vector q1 = (nloe_64 > VLEN_FP32)                                                             \
+                ? Q6_Vqf32_vmpy_VsfVsf(v_work[2 * nvec_64 + 1], scale_vec)                                    \
                 : Q6_V_vzero();                                                                               \
-            HVX_Vector d  = hvx_vec_f32_to_f16(s0, s1);                                                       \
+            HVX_Vector d  = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0)));                    \
             hvx_vec_store_a(&v_dst[nvec_64], nloe_64 * sizeof(__fp16), d);                                    \
         }                                                                                                     \
     } else {                                                                                                  \
