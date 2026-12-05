@@ -1087,9 +1087,35 @@ static bool htp_has_intervening_write(
     return false;
 }
 
+// The split graph shares the use counts of the full graph: a consumer in another split (of this
+// or another backend) is counted there but is not a node of the split, and needs t to be written.
+// Views of t count as uses of t, so their own consumers must be in the split as well.
+static bool htp_all_uses_in_split(const struct ggml_cgraph * graph, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&graph->visited_hash_set, t);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(graph->visited_hash_set.used, pos)) {
+        return false;
+    }
+    int32_t n = 0;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * node = graph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j] != t) {
+                continue;
+            }
+            if (node->view_src == t && !htp_all_uses_in_split(graph, node)) {
+                return false;
+            }
+            n++;
+        }
+    }
+    return graph->use_counts[pos] == n;
+}
+
 // Check that fusing producer p into consumer c has no external consumers of targets
-// (checked by view lineage to avoid buffer-reuse false positives) and no intervening writes.
+// (checked by view lineage to avoid buffer-reuse false positives, and against the graph
+// use counts for consumers outside this split) and no intervening writes.
 static bool htp_post_fuse_is_safe(
+    const struct ggml_cgraph * graph,
     const std::vector<struct htp_opnode> & nodes,
     size_t p,
     size_t c,
@@ -1100,7 +1126,7 @@ static bool htp_post_fuse_is_safe(
     uint32_t c_skip_input_mask
 ) {
     for (size_t i = 0; i < n_targets; ++i) {
-        if (!targets[i] || ggml_is_view(targets[i])) {
+        if (!targets[i] || ggml_is_view(targets[i]) || !htp_all_uses_in_split(graph, targets[i])) {
             return false;
         }
     }
@@ -1129,7 +1155,7 @@ static bool htp_post_fuse_is_safe(
     return !htp_has_intervening_write(nodes, p + 1, c, nodes.size(), protected_tensors, n_protected);
 }
 
-static void htp_fuse_gdn_state(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+static void htp_fuse_gdn_state(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         if (nodes[c].opcode != HTP_OP_GATED_DELTA_NET || nodes[c].inputs.size() != 6 ||
             nodes[c].fused.size() >= HTP_OP_MAX_FUSED) {
@@ -1180,7 +1206,7 @@ static void htp_fuse_gdn_state(const struct ggml_hexagon_session * sess, std::ve
 
         const ggml_tensor * targets[]   = { base_s };
         const ggml_tensor * protected_t[] = { gr_src0, gr_src1, base_s };
-        if (!htp_post_fuse_is_safe(nodes, p, c, targets, 1, protected_t, 3, 1u << 5)) {
+        if (!htp_post_fuse_is_safe(graph, nodes, p, c, targets, 1, protected_t, 3, 1u << 5)) {
             continue;
         }
 
@@ -1376,7 +1402,7 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
     }
 }
 
-static void htp_fuse_mul_mat_nx_glu(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+static void htp_fuse_mul_mat_nx_glu(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         if (!htp_is_fuseable_mmnx_glu_op(nodes[c].opcode) || nodes[c].inputs.size() != 2 ||
             nodes[c].outputs.size() != 1 || !nodes[c].src1()) {
@@ -1414,7 +1440,7 @@ static void htp_fuse_mul_mat_nx_glu(const struct ggml_hexagon_session * sess, st
 
         const ggml_tensor * targets[]     = { o0, o1 };
         const ggml_tensor * protected_t[] = { w0, w1, act, sc0, sc1, o0, o1 };
-        if (!htp_post_fuse_is_safe(nodes, p, c, targets, 2, protected_t, 7, (1u << 0) | (1u << 1))) {
+        if (!htp_post_fuse_is_safe(graph, nodes, p, c, targets, 2, protected_t, 7, (1u << 0) | (1u << 1))) {
             continue;
         }
 
@@ -1429,7 +1455,7 @@ static void htp_fuse_mul_mat_nx_glu(const struct ggml_hexagon_session * sess, st
     }
 }
 
-static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         const htp_op_code op = nodes[c].opcode;
         if (op != HTP_OP_MUL_MAT && op != HTP_OP_MUL_MAT_ADD &&
@@ -1499,7 +1525,7 @@ static void htp_fuse_rms_norm_mul_mm(const struct ggml_hexagon_session * sess, s
 
         const ggml_tensor * targets[]     = { norm_out };
         const ggml_tensor * protected_t[] = { norm_x, norm_w, norm_out };
-        if (!htp_post_fuse_is_safe(nodes, p, c, targets, 1, protected_t, 3, 1u << act_idx)) {
+        if (!htp_post_fuse_is_safe(graph, nodes, p, c, targets, 1, protected_t, 3, 1u << act_idx)) {
             continue;
         }
 
@@ -1783,16 +1809,14 @@ static void htp_fuse_rel_mask(const struct ggml_hexagon_session * sess, std::vec
 }
 
 void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
-    GGML_UNUSED(graph);
-
     if (htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX_GLU)) {
-        htp_fuse_mul_mat_nx_glu(sess, nodes);
+        htp_fuse_mul_mat_nx_glu(sess, graph, nodes);
     }
     if (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_MM)) {
-        htp_fuse_rms_norm_mul_mm(sess, nodes);
+        htp_fuse_rms_norm_mul_mm(sess, graph, nodes);
     }
     if (htp_fusion_enabled(HTP_FUSE_GDN_STATE)) {
-        htp_fuse_gdn_state(sess, nodes);
+        htp_fuse_gdn_state(sess, graph, nodes);
     }
     if (htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
         htp_fuse_concat_ssm_conv(sess, nodes);
