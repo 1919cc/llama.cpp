@@ -128,20 +128,44 @@ static void rel_mask_compute(const struct htp_rel_mask_context * rctx, const str
         }
         hvx_gather_sync(buf->out + (size_t) (tk->nh - 1) * out_row + (size_t) (nvec - 1) * 128);
 
-        for (uint32_t h = 0; h < tk->nh; ++h) {
-            __fp16 sink_h;
-            if (rctx->s_es == sizeof(float)) {
-                sink_h = (__fp16) ((const float *) sinks)[h];
-            } else {
-                sink_h = ((const __fp16 *) sinks)[h];
-            }
-            uint16_t sink_bits;
-            memcpy(&sink_bits, &sink_h, sizeof(sink_bits));
-            const HVX_Vector vsink = Q6_Vh_vsplat_R(sink_bits);
+        if (nvec == 4) {
+            const HVX_Vector m0 = mask[0];
+            const HVX_Vector m1 = mask[1];
+            const HVX_Vector m2 = mask[2];
+            const HVX_Vector m3 = mask[3];
+            for (uint32_t h = 0; h < tk->nh; ++h) {
+                __fp16 sink_h;
+                if (rctx->s_es == sizeof(float)) {
+                    sink_h = (__fp16) ((const float *) sinks)[h];
+                } else {
+                    sink_h = ((const __fp16 *) sinks)[h];
+                }
+                uint16_t sink_bits;
+                memcpy(&sink_bits, &sink_h, sizeof(sink_bits));
+                const HVX_Vector vsink = Q6_Vh_vsplat_R(sink_bits);
 
-            HVX_Vector * restrict vo = (HVX_Vector *) (buf->out + (size_t) h * out_row);
-            for (uint32_t v = 0; v < nvec; ++v) {
-                vo[v] = hvx_vec_add_f16_f16(hvx_vec_sub_f16_f16(vo[v], vsink), mask[v]);
+                HVX_Vector * restrict vo = (HVX_Vector *) (buf->out + (size_t) h * out_row);
+                vo[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(m0, vsink), vo[0]));
+                vo[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(m1, vsink), vo[1]));
+                vo[2] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(m2, vsink), vo[2]));
+                vo[3] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(m3, vsink), vo[3]));
+            }
+        } else {
+            for (uint32_t h = 0; h < tk->nh; ++h) {
+                __fp16 sink_h;
+                if (rctx->s_es == sizeof(float)) {
+                    sink_h = (__fp16) ((const float *) sinks)[h];
+                } else {
+                    sink_h = ((const __fp16 *) sinks)[h];
+                }
+                uint16_t sink_bits;
+                memcpy(&sink_bits, &sink_h, sizeof(sink_bits));
+                const HVX_Vector vsink = Q6_Vh_vsplat_R(sink_bits);
+
+                HVX_Vector * restrict vo = (HVX_Vector *) (buf->out + (size_t) h * out_row);
+                for (uint32_t v = 0; v < nvec; ++v) {
+                    vo[v] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(mask[v], vsink), vo[v]));
+                }
             }
         }
     } else {
@@ -194,14 +218,23 @@ static void rel_mask_thread(const htp_thread_t * th, unsigned int nth, unsigned 
     struct rel_mask_buf  buf = rel_mask_get_buf(rctx, ith, 0);
     rel_mask_load(q, rctx, &tk, &buf);
 
+    // Overlap store(task - 1) with load(task + 1) and compute(task):
+    // store reads only buf[b ^ 1].out while load writes only buf[b ^ 1].{m, idx, mask}.
     for (uint32_t task = tsk0; task < tsk1; ++task) {
-        const uint32_t b = (task - tsk0) & 1;
+        const uint32_t step = task - tsk0;
+        const uint32_t b    = step & 1;
 
-        dma_queue_flush(q);
+        if (step >= 2) {
+            dma_queue_pop(q); // store(task - 2) using buf[b].out
+        }
+        dma_queue_pop(q); // load(task): m
+        dma_queue_pop(q); // load(task): idx
+        dma_queue_pop(q); // load(task): mask
 
+        struct rel_mask_task nt;
         if (task + 1 < tsk1) {
-            const struct rel_mask_task nt   = rel_mask_decode(rctx, task + 1);
-            const struct rel_mask_buf  nbuf = rel_mask_get_buf(rctx, ith, b ^ 1);
+            nt = rel_mask_decode(rctx, task + 1);
+            const struct rel_mask_buf nbuf = rel_mask_get_buf(rctx, ith, b ^ 1);
             rel_mask_load(q, rctx, &nt, &nbuf);
         }
 
@@ -210,7 +243,7 @@ static void rel_mask_thread(const htp_thread_t * th, unsigned int nth, unsigned 
         rel_mask_store(q, rctx, &tk, &buf);
 
         if (task + 1 < tsk1) {
-            tk = rel_mask_decode(rctx, task + 1);
+            tk = nt;
         }
     }
 
