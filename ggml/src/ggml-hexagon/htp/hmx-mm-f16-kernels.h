@@ -1,6 +1,19 @@
 #include "hmx-utils.h"
 #include "hmx-queue.h"
 
+static inline HVX_Vector hmx_f16_mul(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vhf_vmpy_VhfVhf(a, b);
+#else
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, b));
+#endif
+}
+
+// Keep qf16 for chained mul+add: single conversion at the end beats back-to-back Vhf on v81/v85.
+static inline HVX_Vector hmx_f16_madd(HVX_Vector a, HVX_Vector b, HVX_Vector c) {
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(a, b), c));
+}
+
 // MXFP4 dequantization LUT: maps 4-bit index to fp16 mantissa value
 // kvalues: 0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6
 static const __fp16 mxfp4_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
@@ -74,9 +87,9 @@ static void dequantize_tiled_weight_to_fp16_task_q1_0(
                 const HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
 
                 hvx_vmem(quarter_dst + (2 * g + 0) * 64) =
-                    Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
+                    hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale);
                 hvx_vmem(quarter_dst + (2 * g + 1) * 64) =
-                    Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+                    hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale);
             }
         }
         tile_src += tile_stride;
@@ -101,10 +114,10 @@ static inline void dequantize_q4_0_fp16_tile_step(
         HVX_VectorPair vp_hi  = Q6_Wh_vunpack_Vb(v_hi);
         HVX_VectorPair vp_k1  = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_hi), Q6_V_lo_W(vp_hi), -4);
 
-        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale));
+        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale);
     }
 }
 
@@ -155,10 +168,10 @@ static inline void dequantize_q4_1_fp16_tile_step(
         HVX_VectorPair vp_hi = Q6_Wh_vunpack_Vb(v_hi);
         HVX_VectorPair vp_k1 = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_hi), Q6_V_lo_W(vp_hi), -4);
 
-        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale), v_offset));
-        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale), v_offset));
-        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale), v_offset));
-        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale), v_offset));
+        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale, v_offset);
+        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale, v_offset);
+        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale, v_offset);
+        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale, v_offset);
     }
 }
 
@@ -212,10 +225,10 @@ static inline void dequantize_4bit_lut_fp16_tile_step(
         HVX_VectorPair vp_lo = Q6_Wh_vlut16_VbVhR(Q6_V_lo_W(vp_s), vlut_cvt, 0);
         HVX_VectorPair vp_hi = Q6_Wh_vlut16_VbVhR(Q6_V_hi_W(vp_s), vlut_cvt, 0);
 
-        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_lo), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_lo), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_hi), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_hi), v_scale));
+        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = hmx_f16_mul(Q6_V_lo_W(vp_lo), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = hmx_f16_mul(Q6_V_hi_W(vp_lo), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = hmx_f16_mul(Q6_V_lo_W(vp_hi), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = hmx_f16_mul(Q6_V_hi_W(vp_hi), v_scale);
     }
 }
 
@@ -312,8 +325,8 @@ static inline void dequantize_q8_0_fp16_tile_step(
     for (int i = 0; i < 8; ++i) {
         HVX_VectorPair vp16 = Q6_Wh_vunpack_Vb(hvx_vmem(tile_src + i * 128));
         HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
-        hvx_vmem(dst_ptr + (2 * i + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
-        hvx_vmem(dst_ptr + (2 * i + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+        hvx_vmem(dst_ptr + (2 * i + 0) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale);
+        hvx_vmem(dst_ptr + (2 * i + 1) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale);
     }
 }
 
@@ -362,10 +375,10 @@ static inline void dequantize_q5_k_fp16_tile_step(
         HVX_VectorPair vp_hi = Q6_Wh_vunpack_Vb(v_hi);
         HVX_VectorPair vp_k1 = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_hi), Q6_V_lo_W(vp_hi), -4);
 
-        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale), v_offset));
-        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale), v_offset));
-        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale), v_offset));
-        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale), v_offset));
+        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale, v_offset);
+        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale, v_offset);
+        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale, v_offset);
+        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale, v_offset);
     }
 }
 
@@ -419,10 +432,10 @@ static inline void dequantize_q5_0_fp16_tile_step(
         HVX_VectorPair vp_hi = Q6_Wh_vunpack_Vb(v_hi);
         HVX_VectorPair vp_k1 = Q6_W_vdeal_VVR(Q6_V_hi_W(vp_hi), Q6_V_lo_W(vp_hi), -4);
 
-        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale));
-        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale));
+        hvx_vmem(dst_ptr + (4 * i + 0) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k0)), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 1) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k0)), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 2) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k1)), v_scale);
+        hvx_vmem(dst_ptr + (4 * i + 3) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k1)), v_scale);
     }
 }
 
@@ -482,8 +495,8 @@ static void dequantize_tiled_weight_to_fp16_task_q6_k(
             HVX_VectorPair   vp16    = Q6_Wh_vunpack_Vb(v_q);
             HVX_VectorPair   vp_k    = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
 
-            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
-            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale);
+            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale);
         }
         tile_src += tile_stride;
         dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
@@ -521,10 +534,10 @@ static void dequantize_tiled_weight_to_fp16_task_nvfp4(
             HVX_VectorPair vp_lo = Q6_Wh_vlut16_VbVhR(Q6_V_lo_W(vp_s), vlut_cvt, 0);
             HVX_VectorPair vp_hi = Q6_Wh_vlut16_VbVhR(Q6_V_hi_W(vp_s), vlut_cvt, 0);
 
-            hvx_vmem(dst_ptr + (4 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_lo), v_scale));
-            hvx_vmem(dst_ptr + (4 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_lo), v_scale));
-            hvx_vmem(dst_ptr + (4 * g + 2) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_hi), v_scale));
-            hvx_vmem(dst_ptr + (4 * g + 3) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_hi), v_scale));
+            hvx_vmem(dst_ptr + (4 * g + 0) * 64) = hmx_f16_mul(Q6_V_lo_W(vp_lo), v_scale);
+            hvx_vmem(dst_ptr + (4 * g + 1) * 64) = hmx_f16_mul(Q6_V_hi_W(vp_lo), v_scale);
+            hvx_vmem(dst_ptr + (4 * g + 2) * 64) = hmx_f16_mul(Q6_V_lo_W(vp_hi), v_scale);
+            hvx_vmem(dst_ptr + (4 * g + 3) * 64) = hmx_f16_mul(Q6_V_hi_W(vp_hi), v_scale);
         }
         tile_src += tile_stride;
         dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
@@ -571,10 +584,10 @@ static void dequantize_tiled_weight_to_fp16_task_nvfp4_scaled(
             HVX_VectorPair vp_lo = Q6_Wh_vlut16_VbVhR(Q6_V_lo_W(vp_s), vlut_cvt, 0);
             HVX_VectorPair vp_hi = Q6_Wh_vlut16_VbVhR(Q6_V_hi_W(vp_s), vlut_cvt, 0);
 
-            hvx_vmem(dst_ptr + (4 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_lo), v_scale));
-            hvx_vmem(dst_ptr + (4 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_lo), v_scale));
-            hvx_vmem(dst_ptr + (4 * g + 2) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_hi), v_scale));
-            hvx_vmem(dst_ptr + (4 * g + 3) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_hi), v_scale));
+            hvx_vmem(dst_ptr + (4 * g + 0) * 64) = hmx_f16_mul(Q6_V_lo_W(vp_lo), v_scale);
+            hvx_vmem(dst_ptr + (4 * g + 1) * 64) = hmx_f16_mul(Q6_V_hi_W(vp_lo), v_scale);
+            hvx_vmem(dst_ptr + (4 * g + 2) * 64) = hmx_f16_mul(Q6_V_lo_W(vp_hi), v_scale);
+            hvx_vmem(dst_ptr + (4 * g + 3) * 64) = hmx_f16_mul(Q6_V_hi_W(vp_hi), v_scale);
         }
         tile_src += tile_stride;
         dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
@@ -682,7 +695,7 @@ static void dequantize_tiled_weight_to_fp16_task_iq2_xxs(
         iq2xxs_decode_expand(v_c, v_sgn_cur, v_w, &v_ls);
 
         HVX_Vector v_ls_h  = Q6_Vhf_equals_Vh(Q6_Vh_vpacke_VwVw(v_ls, v_ls));
-        HVX_Vector v_sc    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_d, v_ls_h));
+        HVX_Vector v_sc    = hmx_f16_mul(v_d, v_ls_h);
         HVX_Vector v_scale = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc, v_sc, -2));
 
         #pragma unroll
@@ -691,10 +704,10 @@ static void dequantize_tiled_weight_to_fp16_task_iq2_xxs(
             HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
 
             // d / 8 is subnormal in fp16 for real weights, so apply the 1/8 after the multiply by d * ls
-            HVX_Vector v_lo = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
-            HVX_Vector v_hi = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
-            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_lo, v_eighth));
-            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_hi, v_eighth));
+            HVX_Vector v_lo = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale);
+            HVX_Vector v_hi = hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale);
+            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = hmx_f16_mul(v_lo, v_eighth);
+            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = hmx_f16_mul(v_hi, v_eighth);
         }
         tile    += tile_stride;
         dst_ptr += HTP_MM_HMX_TILE_N_ELMS;
@@ -728,9 +741,9 @@ static void dequantize_tiled_weight_to_fp16_task_q3_k(
             HVX_VectorPair vp_k  = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
 
             hvx_vmem(dst_ptr + (2 * g + 0) * 64) =
-                Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
+                hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale);
             hvx_vmem(dst_ptr + (2 * g + 1) * 64) =
-                Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+                hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale);
         }
         tile_src += tile_stride;
         dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
@@ -765,9 +778,9 @@ static inline void dequantize_tiled_weight_to_fp16_lut3(
             HVX_VectorPair vp_k  = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
 
             hvx_vmem(dst_ptr + (2 * g + 0) * 64) =
-                Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
+                hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale);
             hvx_vmem(dst_ptr + (2 * g + 1) * 64) =
-                Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+                hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale);
         }
         tile_src += tile_stride;
         dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
@@ -824,10 +837,8 @@ static void dequantize_tiled_weight_to_fp16_task_q2_k(
             HVX_VectorPair vp16  = Q6_Wh_vunpack_Vb(v_q);
             HVX_VectorPair vp_k  = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
 
-            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(
-                Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale), v_offset));
-            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(
-                Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale), v_offset));
+            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale, v_offset);
+            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = hmx_f16_madd(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale, v_offset);
         }
         tile    += tile_stride;
         dst_ptr += HTP_MM_HMX_TILE_N_ELMS;
@@ -862,9 +873,9 @@ static void dequantize_tiled_weight_to_fp16_task_q2_0(
                 HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
 
                 hvx_vmem(dst_ptr + (2 * g + 0) * 64) =
-                    Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
+                    hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale);
                 hvx_vmem(dst_ptr + (2 * g + 1) * 64) =
-                    Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+                    hmx_f16_mul(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale);
             }
         }
         tile_src += tile_stride;
