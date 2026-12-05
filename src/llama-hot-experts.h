@@ -37,5 +37,8 @@ void llama_hot_experts_maintain();
 // the bank of the hot experts of the host expert tensor w, nullptr if none
 ggml_tensor * llama_hot_experts_bank(const ggml_tensor * w);
 
+// the weight (or input) scale of the bank of w, in bank slot order when it is per expert; nullptr if none
+ggml_tensor * llama_hot_experts_bank_scale(const ggml_tensor * w, bool input);
+
 // true if expert of host expert tensor w is currently resident in an accelerator hot-expert bank
 bool llama_hot_experts_has(const ggml_tensor * w, int32_t expert);

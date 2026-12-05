@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -413,6 +414,10 @@ struct hot_group {
     std::vector<float>         prefill_recent;   // [n_expert] weighted empirical prefill routing counts
     std::vector<int32_t>       hot;              // the hot experts, in bank slot order
     std::vector<ggml_tensor *> banks;            // [ws.size()] on dev
+    // per-expert weight (0) and input (1) scales of ws[k], gathered into bank slot order next to the banks
+    std::vector<std::array<const ggml_tensor *, 2>> scales;      // [ws.size()] the model's scale tensors or nullptr
+    std::vector<std::array<std::vector<float>, 2>>  scale_host;  // [ws.size()] host copies of the per-expert scales
+    std::vector<std::array<ggml_tensor *, 2>>       scale_banks; // [ws.size()] [rows, n_hot] on dev, nullptr if none
     // F32 [1, n_expert] tables on the device (its GET_ROWS reads F32), so that the lookup runs in the split of the router
     ggml_tensor *              hot_map  = nullptr; // slot or -1
     ggml_tensor *              cold_map = nullptr; // -1 or the expert
@@ -558,6 +563,21 @@ public:
             return nullptr;
         }
         return &layer_ctxs[il];
+    }
+
+    // the scale of the bank of w: kind 0 weight, 1 input; the model's scale if it is scalar
+    ggml_tensor * bank_scale(const ggml_tensor * w, int kind) const {
+        auto it = group_by_tensor.find(w);
+        if (it == group_by_tensor.end()) {
+            return nullptr;
+        }
+        const hot_group & g = *it->second;
+        for (size_t k = 0; k < g.ws.size(); ++k) {
+            if (g.ws[k] == w) {
+                return g.scale_banks[k][kind] ? g.scale_banks[k][kind] : const_cast<ggml_tensor *>(g.scales[k][kind]);
+            }
+        }
+        return nullptr;
     }
 
     ggml_tensor * bank(const ggml_tensor * w) const {
@@ -987,6 +1007,7 @@ private:
             g->dev = dev;
             for (const ggml_tensor * w : ws) {
                 g->expert_bytes += w->nb[2];
+                g->scales.push_back({ model.w_scales.get(w), model.w_scales.get_input(w) });
             }
             const size_t n_e = (size_t) ws[0]->ne[2];
             g->count.assign(n_e, 0);
@@ -1157,7 +1178,7 @@ private:
         for (auto & g : groups) {
             if (!g->hot.empty()) {
                 by_dev[g->dev].push_back(g.get());
-                n_tensors += g->ws.size() + 2;
+                n_tensors += 3*g->ws.size() + 2;
             }
         }
         for (auto & [dev, gs] : by_dev) {
@@ -1171,6 +1192,25 @@ private:
                     ggml_tensor * b = ggml_new_tensor_3d(ctx_dev, w->type, w->ne[0], w->ne[1], (int64_t) g->hot.size());
                     ggml_format_name(b, "%s.hot", w->name);
                     g->banks.push_back(b);
+                }
+                // scalar scales apply to the bank unchanged; per-expert ones are gathered into slot order
+                g->scale_banks.assign(g->ws.size(), { nullptr, nullptr });
+                g->scale_host.assign(g->ws.size(), {});
+                for (size_t k = 0; k < g->ws.size(); ++k) {
+                    for (int j = 0; j < 2; ++j) {
+                        const ggml_tensor * sc = g->scales[k][j];
+                        if (sc == nullptr || ggml_nelements(sc) == 1) {
+                            continue;
+                        }
+                        GGML_ASSERT(sc->type == GGML_TYPE_F32 && ggml_is_contiguous(sc));
+                        const int64_t rows = ggml_nelements(sc)/g->ws[k]->ne[2];
+                        ggml_tensor * sb = rows == 1 ? ggml_new_tensor_1d(ctx_dev, GGML_TYPE_F32, (int64_t) g->hot.size()) :
+                            ggml_new_tensor_2d(ctx_dev, GGML_TYPE_F32, rows, (int64_t) g->hot.size());
+                        ggml_format_name(sb, "%s.hot", sc->name);
+                        g->scale_banks[k][j] = sb;
+                        g->scale_host[k][j].resize(ggml_nelements(sc));
+                        ggml_backend_tensor_get(sc, g->scale_host[k][j].data(), 0, ggml_nbytes(sc));
+                    }
                 }
                 g->hot_map  = ggml_new_tensor_2d(ctx_host, GGML_TYPE_F32, 1, (int64_t) g->count.size());
                 g->cold_map = ggml_new_tensor_2d(ctx_host, GGML_TYPE_F32, 1, (int64_t) g->count.size());
@@ -1205,6 +1245,9 @@ private:
                     for (size_t s = 0; s < g->hot.size(); ++s) {
                         ggml_backend_tensor_set(g->banks[k], (const char *) w->data + (size_t) g->hot[s]*w->nb[2],
                                 s*g->banks[k]->nb[2], w->nb[2]);
+                    }
+                    for (size_t s = 0; s < g->hot.size(); ++s) {
+                        upload_scales(*g, k, (int32_t) s, g->hot[s]);
                     }
                     by_tensor[w] = g->banks[k];
                     group_by_tensor[w] = g;
@@ -1355,10 +1398,26 @@ private:
         for (size_t k = 0; k < g.ws.size(); ++k) {
             const ggml_tensor * w = g.ws[k];
             ggml_backend_tensor_set(g.banks[k], (const char *) w->data + (size_t) e_in*w->nb[2], (size_t) s*g.banks[k]->nb[2], w->nb[2]);
+            upload_scales(g, k, s, e_in);
         }
         g.hot[s]         = e_in;
         g.slot_of[e_in]  = s;
         g.slot_of[e_out] = -1;
+    }
+
+    // copy the per-expert scales of expert e of ws[k] into bank slot s
+    static void upload_scales(hot_group & g, size_t k, int32_t s, int32_t e) {
+        if (g.scale_banks.empty()) {
+            return;
+        }
+        for (int j = 0; j < 2; ++j) {
+            ggml_tensor * sb = g.scale_banks[k][j];
+            if (sb == nullptr) {
+                continue;
+            }
+            const size_t rows = (size_t) (ggml_nelements(sb)/sb->ne[ggml_n_dims(sb) - 1]);
+            ggml_backend_tensor_set(sb, g.scale_host[k][j].data() + (size_t) e*rows, (size_t) s*rows*sizeof(float), rows*sizeof(float));
+        }
     }
 
     // batch-upload full hot_map and cold_map for one layer (2 FastRPC writes total)
@@ -1469,6 +1528,10 @@ void llama_hot_experts_maintain() {
 
 ggml_tensor * llama_hot_experts_bank(const ggml_tensor * w) {
     return hot_experts::get().bank(w);
+}
+
+ggml_tensor * llama_hot_experts_bank_scale(const ggml_tensor * w, bool input) {
+    return hot_experts::get().bank_scale(w, input ? 1 : 0);
 }
 
 bool llama_hot_experts_has(const ggml_tensor * w, int32_t expert) {
