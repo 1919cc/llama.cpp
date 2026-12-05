@@ -112,7 +112,45 @@ struct htp_glu_context {
     const size_t dst_row_size_aligned  = gctx->dst_row_size_aligned;   \
     const int    nc                    = gctx->nc;
 
-// swiglu(x) = x1 * sigmoid(x0)
+static inline void hvx_swiglu_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
+    assert((unsigned long) dst  % 128 == 0);
+    assert((unsigned long) src0 % 128 == 0);
+    assert((unsigned long) src1 % 128 == 0);
+
+    HVX_Vector * restrict vdst        = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;
+    const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;
+
+    const uint32_t epv  = 128 / sizeof(float);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+
+    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+
+    uint32_t i = 0;
+
+    _Pragma("unroll(4)")
+    for (; i < nvec; i++) {
+        HVX_Vector x   = vsrc0[i];
+        HVX_Vector g   = vsrc1[i];
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(x, v_one, v_max_exp, v_min_exp);
+        HVX_Vector xg  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, g));
+        vdst[i]        = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xg, sig));
+    }
+
+    if (nloe) {
+        HVX_Vector x   = vsrc0[i];
+        HVX_Vector g   = vsrc1[i];
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(x, v_one, v_max_exp, v_min_exp);
+        HVX_Vector xg  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, g));
+        HVX_Vector res = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xg, sig));
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), res);
+    }
+}
+
+// swiglu(x) = x0 * sigmoid(x0) * x1
 static void swiglu_f32(const float * restrict src0,
                                                  const float * restrict src1,
                                                  float * restrict dst,
@@ -120,13 +158,17 @@ static void swiglu_f32(const float * restrict src0,
                                                  const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
 
+    if ((size_t) nc * sizeof(float) == src0_row_size_aligned) {
+        hvx_swiglu_f32_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, num_rows * (uint32_t) nc);
+        return;
+    }
+
     for (uint32_t ib = 0; ib < num_rows; ib++) {
         const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
         const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
         uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        hvx_sigmoid_f32_aa(dst_ptr, src0_ptr, nc);
-        hvx_mul_mul_f32_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        hvx_swiglu_f32_aa(dst_ptr, src0_ptr, src1_ptr, nc);
     }
 }
 
@@ -175,13 +217,49 @@ static void swiglu_clamp_f32(const float * restrict src0,
 
         hvx_min_scalar_f32((uint8_t *) src0_ptr, src0_ptr, limit, nc);
         hvx_clamp_scalar_f32((uint8_t *) src1_ptr, src1_ptr, -limit, limit, nc);
-        hvx_sigmoid_f32_aa(dst_ptr, src0_ptr, nc);
-        hvx_mul_mul_f32_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        hvx_swiglu_f32_aa(dst_ptr, src0_ptr, src1_ptr, nc);
     }
 }
 
 static const float GELU_COEF_A     = 0.044715f;
 static const float SQRT_2_OVER_PI  = 0.79788456080286535587989211986876f;
+
+// Compute sigmoid(2 * u) directly so (*2) cancels (*0.5) in 0.5 * log2(e)
+static inline HVX_Vector hvx_glu_sigmoid2x_f32_guard_2it(HVX_Vector u,
+                                                         HVX_Vector one,
+                                                         HVX_Vector max_half_exp,
+                                                         HVX_Vector min_half_exp) {
+    const HVX_Vector zero      = Q6_V_vzero();
+    const HVX_Vector c_log2f   = Q6_V_vsplat_R(FAST_SIGMOID_LOG2F);
+    const HVX_Vector c1_qf     = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(FAST_SIGMOID_C1), zero);
+    const HVX_Vector c2_qf     = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(FAST_SIGMOID_C2), zero);
+    const HVX_Vector inv_aprox = Q6_V_vsplat_R(0x7EEEEBB3);
+
+    HVX_Vector v      = Q6_Vqf32_vmpy_VsfVsf(u, c_log2f);
+    HVX_Vector in_int = hvx_vec_truncate_f32(Q6_Vsf_equals_Vqf32(v));
+    HVX_Vector f      = Q6_Vqf32_vsub_Vqf32Vsf(v, Q6_Vsf_equals_Vw(in_int));
+    HVX_Vector ff     = Q6_Vqf32_vmpy_Vqf32Vqf32(f, f);
+
+    HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(ff, c2_qf), c_log2f);
+    HVX_Vector v2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f, c1_qf), ff), f);
+
+    HVX_Vector v3 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(v2, v1)), in_int, 24);
+    HVX_Vector v4 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(v2, v1));
+    HVX_Vector v5 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v3, v4));
+
+    // Parallel 2-step Goldschmidt: 1/v5 ~= r0 * (1 + e) * (1 + e^2)
+    HVX_Vector r0   = Q6_Vw_vsub_VwVw(inv_aprox, v5);
+    HVX_Vector e_qf = Q6_Vqf32_vsub_VsfVsf(one, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r0, v5)));
+    HVX_Vector e2   = Q6_Vqf32_vmpy_Vqf32Vqf32(e_qf, e_qf);
+    HVX_Vector q1   = Q6_Vqf32_vmpy_VsfVsf(r0, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(e_qf, one)));
+    HVX_Vector q2   = Q6_Vqf32_vmpy_Vqf32Vqf32(q1, Q6_Vqf32_vadd_Vqf32Vsf(e2, one));
+    HVX_Vector out  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, Q6_Vsf_equals_Vqf32(q2)));
+
+    const HVX_VectorPred pred_max = Q6_Q_vcmp_gt_VsfVsf(max_half_exp, u);
+    const HVX_VectorPred pred_min = Q6_Q_vcmp_gt_VsfVsf(u, min_half_exp);
+    out                           = Q6_V_vmux_QVV(pred_max, out, one);
+    return Q6_V_vmux_QVV(pred_min, out, zero);
+}
 
 static inline void hvx_geglu_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
     assert((unsigned long) dst  % 128 == 0);
@@ -198,49 +276,34 @@ static inline void hvx_geglu_f32_aa(uint8_t * restrict dst, const uint8_t * rest
 
     const float GELU_COEF_A_TIMES_SQRT = GELU_COEF_A * SQRT_2_OVER_PI;
 
-    const HVX_Vector v_coef_a_times_sqrt = hvx_vec_splat_f32(GELU_COEF_A_TIMES_SQRT);
+    const HVX_Vector zero                = Q6_V_vzero();
+    const HVX_Vector v_coef_a_times_sqrt = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(GELU_COEF_A_TIMES_SQRT), zero);
     const HVX_Vector v_sqrt_2_pi         = hvx_vec_splat_f32(SQRT_2_OVER_PI);
     const HVX_Vector v_one               = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector v_max_exp           = hvx_vec_splat_f32(87.0f);
-    const HVX_Vector v_min_exp           = hvx_vec_splat_f32(-87.0f);
+    const HVX_Vector v_max_half_exp      = hvx_vec_splat_f32(43.5f);
+    const HVX_Vector v_min_half_exp      = hvx_vec_splat_f32(-43.5f);
 
     uint32_t i = 0;
 
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-
-        HVX_Vector x2 = hvx_vec_mul_f32_f32(x, x);
-        HVX_Vector coef = hvx_vec_mul_f32_f32(x2, v_coef_a_times_sqrt);
-        coef = hvx_vec_add_f32_f32(coef, v_sqrt_2_pi);
-        HVX_Vector inner = hvx_vec_mul_f32_f32(x, coef);
-
-        // y2 = 2 * inner = inner + inner
-        HVX_Vector y2 = hvx_vec_add_f32_f32(inner, inner);
-
-        // Fast sigmoid approximation (2 iterations)
-        HVX_Vector sig2y = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
-
-        HVX_Vector gelu_x = hvx_vec_mul_f32_f32(x, sig2y);
-        vdst[i] = hvx_vec_mul_f32_f32(gelu_x, g);
+        HVX_Vector x     = vsrc0[i];
+        HVX_Vector g     = vsrc1[i];
+        HVX_Vector coef  = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x), v_coef_a_times_sqrt), v_sqrt_2_pi);
+        HVX_Vector inner = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, Q6_Vsf_equals_Vqf32(coef)));
+        HVX_Vector sig2y = hvx_glu_sigmoid2x_f32_guard_2it(inner, v_one, v_max_half_exp, v_min_half_exp);
+        HVX_Vector xg    = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, g));
+        vdst[i]          = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xg, sig2y));
     }
 
     if (nloe) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-
-        HVX_Vector x2 = hvx_vec_mul_f32_f32(x, x);
-        HVX_Vector coef = hvx_vec_mul_f32_f32(x2, v_coef_a_times_sqrt);
-        coef = hvx_vec_add_f32_f32(coef, v_sqrt_2_pi);
-        HVX_Vector inner = hvx_vec_mul_f32_f32(x, coef);
-
-        HVX_Vector y2 = hvx_vec_add_f32_f32(inner, inner);
-
-        HVX_Vector sig2y = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
-
-        HVX_Vector gelu_x = hvx_vec_mul_f32_f32(x, sig2y);
-        HVX_Vector res = hvx_vec_mul_f32_f32(gelu_x, g);
+        HVX_Vector x     = vsrc0[i];
+        HVX_Vector g     = vsrc1[i];
+        HVX_Vector coef  = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x), v_coef_a_times_sqrt), v_sqrt_2_pi);
+        HVX_Vector inner = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, Q6_Vsf_equals_Vqf32(coef)));
+        HVX_Vector sig2y = hvx_glu_sigmoid2x_f32_guard_2it(inner, v_one, v_max_half_exp, v_min_half_exp);
+        HVX_Vector xg    = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, g));
+        HVX_Vector res   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xg, sig2y));
         hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), res);
     }
 }
@@ -327,41 +390,30 @@ static inline void hvx_geglu_f16_aa(uint8_t * restrict dst, const uint8_t * rest
     const uint32_t nvec = n / epv;
     const uint32_t nloe = n % epv;
 
-    const HVX_Vector v_coef_a    = hvx_vec_splat_f16((_Float16) GELU_COEF_A);
-    const HVX_Vector v_sqrt_2_pi = hvx_vec_splat_f16((_Float16) SQRT_2_OVER_PI);
-    const HVX_Vector v_one       = hvx_vec_splat_f16((_Float16) 1.0f);
-    const HVX_Vector v_half      = hvx_vec_splat_f16((_Float16) 0.5f);
+    const HVX_Vector v_2c = hvx_vec_splat_f16((_Float16) (2.0f * GELU_COEF_A * SQRT_2_OVER_PI));
+    const HVX_Vector v_2s = hvx_vec_splat_f16((_Float16) (2.0f * SQRT_2_OVER_PI));
 
     uint32_t i = 0;
 
+    // 0.5 * (1 + tanh(u)) = sigmoid(2 * u)
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
         HVX_Vector x = vsrc0[i];
         HVX_Vector g = vsrc1[i];
 
-        // gelu(x) = 0.5*x*(1 + tanh(SQRT_2_OVER_PI*x*(1 + GELU_COEF_A*x*x)))
-        HVX_Vector x2    = hvx_vec_mul_f16_f16(x, x);
-        HVX_Vector coef  = hvx_vec_add_f16_f16(hvx_vec_mul_f16_f16(x2, v_coef_a), v_one);
-        HVX_Vector inner = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x, coef), v_sqrt_2_pi);
-
-        HVX_Vector t = hvx_vec_add_f16_f16(hvx_vec_tanh_f16(inner), v_one);
-
-        HVX_Vector gelu_x = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x, t), v_half);
-        vdst[i] = hvx_vec_mul_f16_f16(gelu_x, g);
+        HVX_Vector c = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, x), v_2c), v_2s);
+        HVX_Vector y = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(c, x));
+        HVX_Vector s = hvx_vec_fast_sigmoid_f16(y);
+        vdst[i]      = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, s), g));
     }
 
     if (nloe) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-
-        HVX_Vector x2    = hvx_vec_mul_f16_f16(x, x);
-        HVX_Vector coef  = hvx_vec_add_f16_f16(hvx_vec_mul_f16_f16(x2, v_coef_a), v_one);
-        HVX_Vector inner = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x, coef), v_sqrt_2_pi);
-
-        HVX_Vector t = hvx_vec_add_f16_f16(hvx_vec_tanh_f16(inner), v_one);
-
-        HVX_Vector gelu_x = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x, t), v_half);
-        HVX_Vector res    = hvx_vec_mul_f16_f16(gelu_x, g);
+        HVX_Vector x   = vsrc0[i];
+        HVX_Vector g   = vsrc1[i];
+        HVX_Vector c   = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, x), v_2c), v_2s);
+        HVX_Vector y   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(c, x));
+        HVX_Vector s   = hvx_vec_fast_sigmoid_f16(y);
+        HVX_Vector res = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, s), g));
         hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(_Float16), res);
     }
 }
@@ -373,6 +425,11 @@ static void geglu_f32(const float * restrict src0,
                                                 const uint32_t num_rows,
                                                 const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
+
+    if ((size_t) nc * sizeof(float) == src0_row_size_aligned) {
+        hvx_geglu_f32_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, num_rows * (uint32_t) nc);
+        return;
+    }
 
     for (uint32_t ib = 0; ib < num_rows; ib++) {
         const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
@@ -669,6 +726,11 @@ static void geglu_f16(const _Float16 * restrict src0,
                       const uint32_t num_rows,
                       const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
+
+    if ((size_t) nc * sizeof(_Float16) == src0_row_size_aligned) {
+        hvx_geglu_f16_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, num_rows * (uint32_t) nc);
+        return;
+    }
 
     for (uint32_t ib = 0; ib < num_rows; ib++) {
         const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
