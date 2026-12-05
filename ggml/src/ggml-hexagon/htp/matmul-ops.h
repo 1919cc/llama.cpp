@@ -80,20 +80,26 @@ static inline bool htp_mm_kernel_is_hmx_batched(int32_t kt) {
 }
 
 static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
-    return wtype == HTP_TYPE_Q4_0    || wtype == HTP_TYPE_Q8_0  ||
-           wtype == HTP_TYPE_IQ4_NL  || wtype == HTP_TYPE_MXFP4 ||
-           wtype == HTP_TYPE_Q5_0    || wtype == HTP_TYPE_Q1_0  ||
-           wtype == HTP_TYPE_Q2_0    || wtype == HTP_TYPE_NVFP4 ||
-           wtype == HTP_TYPE_Q3_K    || wtype == HTP_TYPE_Q6_K  ||
-           wtype == HTP_TYPE_IQ2_XXS || wtype == HTP_TYPE_Q4_1  ||
-           wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1  ||
-           wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K  ||
+    return wtype == HTP_TYPE_Q4_0    || wtype == HTP_TYPE_Q8_0    ||
+           wtype == HTP_TYPE_IQ4_NL  || wtype == HTP_TYPE_MXFP4   ||
+           wtype == HTP_TYPE_Q5_0    || wtype == HTP_TYPE_Q1_0    ||
+           wtype == HTP_TYPE_Q2_0    || wtype == HTP_TYPE_NVFP4   ||
+           wtype == HTP_TYPE_Q3_K    || wtype == HTP_TYPE_Q6_K    ||
+           wtype == HTP_TYPE_IQ2_XXS || wtype == HTP_TYPE_IQ2_XS  ||
+           wtype == HTP_TYPE_IQ1_S   || wtype == HTP_TYPE_IQ3_XXS ||
+           wtype == HTP_TYPE_IQ3_S   || wtype == HTP_TYPE_Q4_1    ||
+           wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1    ||
+           wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K    ||
            wtype == HTP_TYPE_F8_E4M3;
 }
 
 static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
     switch (wtype) {
         case HTP_TYPE_IQ2_XXS:
+        case HTP_TYPE_IQ2_XS:
+        case HTP_TYPE_IQ1_S:
+        case HTP_TYPE_IQ3_XXS:
+        case HTP_TYPE_IQ3_S:
         case HTP_TYPE_Q2_K:
         case HTP_TYPE_Q3_K:
         case HTP_TYPE_Q4_K:
