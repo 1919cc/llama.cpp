@@ -1109,34 +1109,38 @@ static void core_dot_chunk_fp16(__fp16 *restrict output, const __fp16 *restrict 
 // output : f16 -> f32 / f16
 
 static inline HVX_Vector hmx_add_bias_to_f16_vec64_f16(HVX_Vector v_f16, const void * bias_row_base, size_t c) {
-    HVX_VectorPair vp_dst  = hvx_vec_f16_to_f32(v_f16);
-    HVX_VectorPair vp_bias = hmx_load_bias_f32_64_f16(bias_row_base, c);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
-    HVX_Vector v1 = hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias));
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    const HVX_Vector one_f16 = hvx_vec_splat_f16(1.0f);
+    const HVX_Vector hf_max  = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector hf_min  = Q6_Vh_vsplat_R(0xfbff);
+    HVX_VectorPair vp_dst  = Q6_Wqf32_vmpy_VhfVhf(v_f16, one_f16);
+    HVX_VectorPair vp_bias = Q6_Wqf32_vmpy_VhfVhf(hvx_vmemu((const __fp16 *) bias_row_base + c), one_f16);
+    HVX_Vector q0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
+    HVX_Vector q1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias));
+    HVX_Vector vh = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+    return Q6_Vhf_vmax_VhfVhf(hf_min, Q6_Vhf_vmin_VhfVhf(hf_max, vh));
 }
 
 static inline HVX_Vector hmx_add_bias_to_f16_vec64_f32(HVX_Vector v_f16, const void * bias_row_base, size_t c) {
     HVX_VectorPair vp_dst  = hvx_vec_f16_to_f32(v_f16);
     HVX_VectorPair vp_bias = hmx_load_bias_f32_64_f32(bias_row_base, c);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
-    HVX_Vector v1 = hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias));
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
+    HVX_Vector q1 = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias));
+    return hvx_vec_qf32_to_f16_clamped(q0, q1);
 }
 
 static inline HVX_Vector hmx_add_bias_to_f16_tail_f16(HVX_Vector v_f16, const void * bias_row_base, size_t c, size_t valid_c) {
     HVX_VectorPair vp_dst  = hvx_vec_f16_to_f32(v_f16);
     HVX_VectorPair vp_bias = hmx_load_bias_f32_64_f16(bias_row_base, c);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
-    HVX_Vector v1 = (valid_c > 32) ? hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias)) : Q6_V_vzero();
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_dst), Q6_V_lo_W(vp_bias));
+    HVX_Vector q1 = (valid_c > 32) ? Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(vp_dst), Q6_V_hi_W(vp_bias)) : Q6_V_vzero();
+    return hvx_vec_qf32_to_f16_clamped(q0, q1);
 }
 
 static inline HVX_Vector hmx_add_bias_to_f16_tail_f32(HVX_Vector v_f16, const void * bias_row_base, size_t c, size_t valid_c) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(Q6_V_lo_W(vp_dst), hmx_load_bias_f32_32_f32(bias_row_base, c));
-    HVX_Vector v1 = (valid_c > 32) ? hvx_vec_add_f32_f32(Q6_V_hi_W(vp_dst), hmx_load_bias_f32_32_f32(bias_row_base, c + 32)) : Q6_V_vzero();
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp_dst), hmx_load_bias_f32_32_f32(bias_row_base, c));
+    HVX_Vector q1 = (valid_c > 32) ? Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(vp_dst), hmx_load_bias_f32_32_f32(bias_row_base, c + 32)) : Q6_V_vzero();
+    return hvx_vec_qf32_to_f16_clamped(q0, q1);
 }
 
 static inline HVX_Vector hmx_scale_f16_vec64_f32(HVX_Vector v_f16, const float * restrict w_scale, size_t c, uint32_t c_mask) {
@@ -1157,37 +1161,37 @@ static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f16(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask) {
     HVX_VectorPair vp_dst  = hvx_vec_f16_to_f32(v_f16);
     HVX_VectorPair vp_bias = hvx_vec_f16_to_f32(hvx_vmemu((const __fp16 *) bias_row_base + c));
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), Q6_V_lo_W(vp_bias));
-    HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), Q6_V_hi_W(vp_bias));
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), Q6_V_lo_W(vp_bias));
+    HVX_Vector q1 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), Q6_V_hi_W(vp_bias));
+    return hvx_vec_qf32_to_f16_clamped(q0, q1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_vec64_f32(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
-    HVX_Vector v1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32));
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
+    HVX_Vector q1 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32));
+    return hvx_vec_qf32_to_f16_clamped(q0, q1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f16(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask, size_t valid_c) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c));
-    HVX_Vector v1 = (valid_c > 32)
-        ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c + 32))
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c));
+    HVX_Vector q1 = (valid_c > 32)
+        ? Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f16(bias_row_base, c + 32))
         : Q6_V_vzero();
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_qf32_to_f16_clamped(q0, q1);
 }
 
 static inline HVX_Vector hmx_scale_add_bias_to_f16_tail_f32(
         HVX_Vector v_f16, const void * restrict bias_row_base, size_t c, const float * restrict w_scale, uint32_t c_mask, size_t valid_c) {
     HVX_VectorPair vp_dst = hvx_vec_f16_to_f32(v_f16);
-    HVX_Vector v0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
-    HVX_Vector v1 = (valid_c > 32)
-        ? hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32))
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_lo_W(vp_dst), hvx_vmem(w_scale + (c & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c));
+    HVX_Vector q1 = (valid_c > 32)
+        ? Q6_Vqf32_vadd_VsfVsf(hvx_vec_mul_f32_f32_ieee(Q6_V_hi_W(vp_dst), hvx_vmem(w_scale + ((c + 32) & c_mask))), hmx_load_bias_f32_32_f32(bias_row_base, c + 32))
         : Q6_V_vzero();
-    return hvx_vec_f32_to_f16_clamped(v0, v1);
+    return hvx_vec_qf32_to_f16_clamped(q0, q1);
 }
 
 #define HMX_FP16_ADD_BIAS_F32_NONE(v_out, row_ptr, c)        (v_out)

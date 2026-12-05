@@ -125,7 +125,7 @@ __attribute__((noinline)) void hvx_rms_norm_mul_rows_f32(
     const HVX_Vector * restrict v_w = (const HVX_Vector *) vtcm_norm;
     const int nvec = (int) (k_valid / VLEN_FP32);
     const int nloe = (int) (k_valid % VLEN_FP32);
-    const HVX_Vector denom_v   = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) (int32_t) k_valid));
+    const HVX_Vector denom_v   = hvx_vec_splat_f32(1.0f / (float) (int32_t) k_valid);
     const HVX_Vector epsilon_v = hvx_vec_splat_f32(norm_eps);
 
     for (uint32_t rr = 0; rr < valid_rows; ++rr) {
@@ -171,7 +171,7 @@ __attribute__((noinline)) void hvx_rms_norm_mul_rows_f16(
     const HVX_Vector * restrict v_w = (const HVX_Vector *) vtcm_norm;
     const int nvec = (int) (k_valid / VLEN_FP16);
     const int nloe = (int) (k_valid % VLEN_FP16);
-    const HVX_Vector denom_v   = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) (int32_t) k_valid));
+    const HVX_Vector denom_v   = hvx_vec_splat_f32(1.0f / (float) (int32_t) k_valid);
     const HVX_Vector epsilon_v = hvx_vec_splat_f32(norm_eps);
 
     for (uint32_t rr = 0; rr < valid_rows; ++rr) {
