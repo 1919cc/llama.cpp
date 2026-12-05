@@ -1862,12 +1862,8 @@ static void l2_norm_f16(const void * restrict src,
     float epsilon = 0.f;
     memcpy(&epsilon, op_params, sizeof(float));
 
-    for (uint32_t ir = 0; ir < num_rows; ir++) {
-        const uint8_t * restrict src_f = (const uint8_t *)src + (ir * src0_row_size_aligned);
-        uint8_t * restrict dst_f       = (uint8_t *)dst + (ir * dst_row_size_aligned);
-
-        hvx_fast_l2_norm_f16((const uint8_t *)src_f, (uint8_t *)dst_f, ne0, epsilon);
-    }
+    hvx_fast_l2_norm_f16_rows((const uint8_t *) src, (uint8_t *) dst, num_rows, ne0,
+                              src0_row_size_aligned, dst_row_size_aligned, epsilon);
 }
 
 static void neg_f32(const void * restrict src,
@@ -2522,12 +2518,8 @@ static void l2_norm_f32(const void * restrict src,
     float epsilon = 0.f;
     memcpy(&epsilon, op_params, sizeof(float));
 
-    for (uint32_t ir = 0; ir < num_rows; ir++) {
-        const uint8_t * restrict src_f = (const uint8_t *)src + (ir * src0_row_size_aligned);
-        uint8_t * restrict dst_f       = (uint8_t *)dst + (ir * dst_row_size_aligned);
-
-        hvx_fast_l2_norm_f32((const uint8_t *)src_f, (uint8_t *)dst_f, ne0, epsilon);
-    }
+    hvx_fast_l2_norm_f32_rows((const uint8_t *) src, (uint8_t *) dst, num_rows, ne0,
+                              src0_row_size_aligned, dst_row_size_aligned, epsilon);
 }
 
 static inline HVX_VectorPair hvx_fwht_stage_pair(HVX_Vector v0, HVX_Vector v1, int32_t b) {
