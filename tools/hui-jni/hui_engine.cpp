@@ -560,7 +560,7 @@ llama_tokens render_messages(engine & e, const std::string & messages, bool thin
     const common_chat_params chat   = common_chat_templates_apply(e.tmpls.get(), in);
     llama_tokens             out;
     for (const auto & part : chat.prompt.parts) {
-        const llama_tokens t = common_tokenize(e.ctx, part.text, out.empty(), !part.is_input);
+        const llama_tokens t = common_tokenize(e.ctx, part.text, out.empty(), !part.is_input());
         out.insert(out.end(), t.begin(), t.end());
     }
     return out;
