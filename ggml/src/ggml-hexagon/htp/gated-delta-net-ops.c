@@ -1254,6 +1254,197 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_128(
     }
 }
 
+// Specialized aligned S_v == 128 Pass 1 (read-only dot to seed mem_buf for multi-token tile)
+static __attribute__((noinline)) void gdn_dot_f32_128(
+    const float * restrict s_work,
+    float * restrict mem_buf,
+    const HVX_Vector * restrict vk
+) {
+    const HVX_Vector k0 = vk[0], k1 = vk[1], k2 = vk[2], k3 = vk[3];
+
+    for (uint32_t jb = 0; jb < 128; jb += 32) {
+        HVX_Vector vmem_chunk = Q6_V_vzero();
+        for (uint32_t off = 0; off < 32; off += 4) {
+            const uint32_t j = jb + off;
+            const HVX_Vector * restrict r0 = (const HVX_Vector *) (s_work + (j + 0) * 128);
+            const HVX_Vector * restrict r1 = (const HVX_Vector *) (s_work + (j + 1) * 128);
+            const HVX_Vector * restrict r2 = (const HVX_Vector *) (s_work + (j + 2) * 128);
+            const HVX_Vector * restrict r3 = (const HVX_Vector *) (s_work + (j + 3) * 128);
+
+            HVX_Vector m0 = hvx_vec_add_f32_f32(
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[0], k0), hvx_vec_mul_f32_f32(r0[1], k1)),
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[2], k2), hvx_vec_mul_f32_f32(r0[3], k3)));
+            HVX_Vector m1 = hvx_vec_add_f32_f32(
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[0], k0), hvx_vec_mul_f32_f32(r1[1], k1)),
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[2], k2), hvx_vec_mul_f32_f32(r1[3], k3)));
+            HVX_Vector m2 = hvx_vec_add_f32_f32(
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[0], k0), hvx_vec_mul_f32_f32(r2[1], k1)),
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[2], k2), hvx_vec_mul_f32_f32(r2[3], k3)));
+            HVX_Vector m3 = hvx_vec_add_f32_f32(
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[0], k0), hvx_vec_mul_f32_f32(r3[1], k1)),
+                hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[2], k2), hvx_vec_mul_f32_f32(r3[3], k3)));
+
+            HVX_Vector_x4 m0123 = { .v = { m0, m1, m2, m3 } };
+            vmem_chunk = Q6_V_vmux_QVV(Q6_Q_vsetq_R(off * sizeof(float)), vmem_chunk, hvx_vec_reduce_sum_f32x4(m0123));
+        }
+        hvx_vmem(mem_buf + jb) = vmem_chunk;
+    }
+}
+
+// Specialized aligned S_v == 128 multi-token dual-dot step (column-major unrolled to avoid HVX spills)
+static __attribute__((noinline)) void gdn_step_scalar_dual_f32_128(
+    float * restrict s_work,
+    float * restrict out_buf,
+    float * restrict mem_buf,
+    const HVX_Vector * restrict vk,
+    const HVX_Vector * restrict vq,
+    const HVX_Vector * restrict vk_next,
+    const float * restrict v_buf,
+    HVX_Vector vgate,
+    HVX_Vector vbeta,
+    HVX_Vector vscale
+) {
+    for (uint32_t jb = 0; jb < 128; jb += 32) {
+        HVX_Vector vout_chunk = Q6_V_vzero();
+        HVX_Vector vmem_out   = Q6_V_vzero();
+        const HVX_Vector vdelta_chunk = hvx_vec_mul_f32_f32(
+            hvx_vec_sub_f32_f32(hvx_vmem(v_buf + jb), hvx_vec_mul_f32_f32(hvx_vmem(mem_buf + jb), vgate)), vbeta);
+
+        for (uint32_t off = 0; off < 32; off += 4) {
+            const uint32_t j = jb + off;
+            HVX_Vector * restrict r0 = (HVX_Vector *) (s_work + (j + 0) * 128);
+            HVX_Vector * restrict r1 = (HVX_Vector *) (s_work + (j + 1) * 128);
+            HVX_Vector * restrict r2 = (HVX_Vector *) (s_work + (j + 2) * 128);
+            HVX_Vector * restrict r3 = (HVX_Vector *) (s_work + (j + 3) * 128);
+
+            HVX_Vector vd = Q6_V_vror_VR(vdelta_chunk, off * sizeof(float));
+            HVX_Vector d0 = hvx_vec_repl_f32(vd);
+            HVX_Vector d1 = hvx_vec_repl_f32(Q6_V_vror_VR(vd, 1 * sizeof(float)));
+            HVX_Vector d2 = hvx_vec_repl_f32(Q6_V_vror_VR(vd, 2 * sizeof(float)));
+            HVX_Vector d3 = hvx_vec_repl_f32(Q6_V_vror_VR(vd, 3 * sizeof(float)));
+
+            HVX_Vector aq0, aq1, aq2, aq3, ak0, ak1, ak2, ak3;
+            {
+                HVX_Vector vs = vk[0], qv = vq[0], kn = vk_next[0];
+                HVX_Vector o0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[0], vgate), hvx_vec_mul_f32_f32(vs, d0)); r0[0] = o0;
+                HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[0], vgate), hvx_vec_mul_f32_f32(vs, d1)); r1[0] = o1;
+                HVX_Vector o2 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[0], vgate), hvx_vec_mul_f32_f32(vs, d2)); r2[0] = o2;
+                HVX_Vector o3 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[0], vgate), hvx_vec_mul_f32_f32(vs, d3)); r3[0] = o3;
+                aq0 = hvx_vec_mul_f32_f32(o0, qv); aq1 = hvx_vec_mul_f32_f32(o1, qv);
+                aq2 = hvx_vec_mul_f32_f32(o2, qv); aq3 = hvx_vec_mul_f32_f32(o3, qv);
+                ak0 = hvx_vec_mul_f32_f32(o0, kn); ak1 = hvx_vec_mul_f32_f32(o1, kn);
+                ak2 = hvx_vec_mul_f32_f32(o2, kn); ak3 = hvx_vec_mul_f32_f32(o3, kn);
+            }
+            #pragma clang loop unroll(full)
+            for (uint32_t c = 1; c < 4; ++c) {
+                HVX_Vector vs = vk[c], qv = vq[c], kn = vk_next[c];
+                HVX_Vector o0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[c], vgate), hvx_vec_mul_f32_f32(vs, d0)); r0[c] = o0;
+                HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[c], vgate), hvx_vec_mul_f32_f32(vs, d1)); r1[c] = o1;
+                HVX_Vector o2 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[c], vgate), hvx_vec_mul_f32_f32(vs, d2)); r2[c] = o2;
+                HVX_Vector o3 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[c], vgate), hvx_vec_mul_f32_f32(vs, d3)); r3[c] = o3;
+                aq0 = hvx_vec_add_f32_f32(aq0, hvx_vec_mul_f32_f32(o0, qv));
+                aq1 = hvx_vec_add_f32_f32(aq1, hvx_vec_mul_f32_f32(o1, qv));
+                aq2 = hvx_vec_add_f32_f32(aq2, hvx_vec_mul_f32_f32(o2, qv));
+                aq3 = hvx_vec_add_f32_f32(aq3, hvx_vec_mul_f32_f32(o3, qv));
+                ak0 = hvx_vec_add_f32_f32(ak0, hvx_vec_mul_f32_f32(o0, kn));
+                ak1 = hvx_vec_add_f32_f32(ak1, hvx_vec_mul_f32_f32(o1, kn));
+                ak2 = hvx_vec_add_f32_f32(ak2, hvx_vec_mul_f32_f32(o2, kn));
+                ak3 = hvx_vec_add_f32_f32(ak3, hvx_vec_mul_f32_f32(o3, kn));
+            }
+
+            HVX_VectorPred q_off = Q6_Q_vsetq_R(off * sizeof(float));
+            HVX_Vector_x4 aq0123 = { .v = { aq0, aq1, aq2, aq3 } };
+            HVX_Vector_x4 ak0123 = { .v = { ak0, ak1, ak2, ak3 } };
+            vout_chunk = Q6_V_vmux_QVV(q_off, vout_chunk, hvx_vec_reduce_sum_f32x4(aq0123));
+            vmem_out   = Q6_V_vmux_QVV(q_off, vmem_out,   hvx_vec_reduce_sum_f32x4(ak0123));
+        }
+
+        hvx_vmem(out_buf + jb) = hvx_vec_mul_f32_f32(vout_chunk, vscale);
+        hvx_vmem(mem_buf + jb) = vmem_out;
+    }
+}
+
+// Specialized aligned S_v == 128 final token step (has_memory && !k_next)
+static __attribute__((noinline)) void gdn_step_scalar_final_f32_128(
+    float * restrict s_work,
+    float * restrict out_buf,
+    const float * restrict mem_buf,
+    const HVX_Vector * restrict vk,
+    const HVX_Vector * restrict vq,
+    const float * restrict v_buf,
+    HVX_Vector vgate,
+    HVX_Vector vbeta,
+    HVX_Vector vscale
+) {
+    const HVX_Vector k0 = vk[0], k1 = vk[1], k2 = vk[2], k3 = vk[3];
+    const HVX_Vector q0 = vq[0], q1 = vq[1], q2 = vq[2], q3 = vq[3];
+
+    for (uint32_t jb = 0; jb < 128; jb += 32) {
+        HVX_Vector vout_chunk = Q6_V_vzero();
+        const HVX_Vector vmem_in  = hvx_vmem(mem_buf + jb);
+        const HVX_Vector vv_chunk = hvx_vmem(v_buf + jb);
+        const HVX_Vector vdelta_chunk = hvx_vec_mul_f32_f32(
+            hvx_vec_sub_f32_f32(vv_chunk, hvx_vec_mul_f32_f32(vmem_in, vgate)), vbeta);
+
+        for (uint32_t off = 0; off < 32; off += 4) {
+            const uint32_t j = jb + off;
+            HVX_Vector * restrict r0 = (HVX_Vector *) (s_work + (j + 0) * 128);
+            HVX_Vector * restrict r1 = (HVX_Vector *) (s_work + (j + 1) * 128);
+            HVX_Vector * restrict r2 = (HVX_Vector *) (s_work + (j + 2) * 128);
+            HVX_Vector * restrict r3 = (HVX_Vector *) (s_work + (j + 3) * 128);
+
+            HVX_Vector vd = Q6_V_vror_VR(vdelta_chunk, off * sizeof(float));
+            HVX_Vector d0 = hvx_vec_repl_f32(vd);
+            HVX_Vector d1 = hvx_vec_repl_f32(Q6_V_vror_VR(vd, 1 * sizeof(float)));
+            HVX_Vector d2 = hvx_vec_repl_f32(Q6_V_vror_VR(vd, 2 * sizeof(float)));
+            HVX_Vector d3 = hvx_vec_repl_f32(Q6_V_vror_VR(vd, 3 * sizeof(float)));
+
+            HVX_Vector a0, a1, a2, a3;
+            {
+                HVX_Vector o0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[0], vgate), hvx_vec_mul_f32_f32(k0, d0)); r0[0] = o0;
+                HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[1], vgate), hvx_vec_mul_f32_f32(k1, d0)); r0[1] = o1;
+                HVX_Vector o2 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[2], vgate), hvx_vec_mul_f32_f32(k2, d0)); r0[2] = o2;
+                HVX_Vector o3 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r0[3], vgate), hvx_vec_mul_f32_f32(k3, d0)); r0[3] = o3;
+                a0 = hvx_vec_add_f32_f32(
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o0, q0), hvx_vec_mul_f32_f32(o1, q1)),
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o2, q2), hvx_vec_mul_f32_f32(o3, q3)));
+            }
+            {
+                HVX_Vector o0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[0], vgate), hvx_vec_mul_f32_f32(k0, d1)); r1[0] = o0;
+                HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[1], vgate), hvx_vec_mul_f32_f32(k1, d1)); r1[1] = o1;
+                HVX_Vector o2 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[2], vgate), hvx_vec_mul_f32_f32(k2, d1)); r1[2] = o2;
+                HVX_Vector o3 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r1[3], vgate), hvx_vec_mul_f32_f32(k3, d1)); r1[3] = o3;
+                a1 = hvx_vec_add_f32_f32(
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o0, q0), hvx_vec_mul_f32_f32(o1, q1)),
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o2, q2), hvx_vec_mul_f32_f32(o3, q3)));
+            }
+            {
+                HVX_Vector o0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[0], vgate), hvx_vec_mul_f32_f32(k0, d2)); r2[0] = o0;
+                HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[1], vgate), hvx_vec_mul_f32_f32(k1, d2)); r2[1] = o1;
+                HVX_Vector o2 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[2], vgate), hvx_vec_mul_f32_f32(k2, d2)); r2[2] = o2;
+                HVX_Vector o3 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r2[3], vgate), hvx_vec_mul_f32_f32(k3, d2)); r2[3] = o3;
+                a2 = hvx_vec_add_f32_f32(
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o0, q0), hvx_vec_mul_f32_f32(o1, q1)),
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o2, q2), hvx_vec_mul_f32_f32(o3, q3)));
+            }
+            {
+                HVX_Vector o0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[0], vgate), hvx_vec_mul_f32_f32(k0, d3)); r3[0] = o0;
+                HVX_Vector o1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[1], vgate), hvx_vec_mul_f32_f32(k1, d3)); r3[1] = o1;
+                HVX_Vector o2 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[2], vgate), hvx_vec_mul_f32_f32(k2, d3)); r3[2] = o2;
+                HVX_Vector o3 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(r3[3], vgate), hvx_vec_mul_f32_f32(k3, d3)); r3[3] = o3;
+                a3 = hvx_vec_add_f32_f32(
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o0, q0), hvx_vec_mul_f32_f32(o1, q1)),
+                    hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(o2, q2), hvx_vec_mul_f32_f32(o3, q3)));
+            }
+
+            HVX_Vector_x4 a0123 = { .v = { a0, a1, a2, a3 } };
+            vout_chunk = Q6_V_vmux_QVV(Q6_Q_vsetq_R(off * sizeof(float)), vout_chunk, hvx_vec_reduce_sum_f32x4(a0123));
+        }
+
+        hvx_vmem(out_buf + jb) = hvx_vec_mul_f32_f32(vout_chunk, vscale);
+    }
+}
+
 static __attribute__((noinline)) void gdn_step_scalar_f32(
     const struct htp_gdn_context * gctx,
     float * restrict s_work,
@@ -1338,37 +1529,47 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
         }
 
         // Token 0 of multi-token tile: read-only Pass 1 to seed mem_buf
-        uint32_t j = 0;
-        for (; j + 8 <= S_v; j += 8) {
-            float * row0 = s_work + (j + 0) * S_v;
-            float * row1 = s_work + (j + 1) * S_v;
-            float * row2 = s_work + (j + 2) * S_v;
-            float * row3 = s_work + (j + 3) * S_v;
-            float * row4 = s_work + (j + 4) * S_v;
-            float * row5 = s_work + (j + 5) * S_v;
-            float * row6 = s_work + (j + 6) * S_v;
-            float * row7 = s_work + (j + 7) * S_v;
+        if (S_v == 128 && hex_is_aligned(s_work, 128)) {
+            gdn_dot_f32_128(s_work, mem_buf, vk);
+        } else {
+            uint32_t j = 0;
+            for (; j + 8 <= S_v; j += 8) {
+                float * row0 = s_work + (j + 0) * S_v;
+                float * row1 = s_work + (j + 1) * S_v;
+                float * row2 = s_work + (j + 2) * S_v;
+                float * row3 = s_work + (j + 3) * S_v;
+                float * row4 = s_work + (j + 4) * S_v;
+                float * row5 = s_work + (j + 5) * S_v;
+                float * row6 = s_work + (j + 6) * S_v;
+                float * row7 = s_work + (j + 7) * S_v;
 
-            HVX_Vector vmem = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
-            hvx_vec_store_u(mem_buf + j, 8 * sizeof(float), vmem);
-        }
-        for (; j + 4 <= S_v; j += 4) {
-            float * row0 = s_work + (j + 0) * S_v;
-            float * row1 = s_work + (j + 1) * S_v;
-            float * row2 = s_work + (j + 2) * S_v;
-            float * row3 = s_work + (j + 3) * S_v;
+                HVX_Vector vmem = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
+                hvx_vec_store_u(mem_buf + j, 8 * sizeof(float), vmem);
+            }
+            for (; j + 4 <= S_v; j += 4) {
+                float * row0 = s_work + (j + 0) * S_v;
+                float * row1 = s_work + (j + 1) * S_v;
+                float * row2 = s_work + (j + 2) * S_v;
+                float * row3 = s_work + (j + 3) * S_v;
 
-            HVX_Vector vmem = gdn_dot4_f32(row0, row1, row2, row3, vk, S_v);
-            hvx_vec_store_u(mem_buf + j, 4 * sizeof(float), vmem);
-        }
-        for (; j < S_v; ++j) {
-            HVX_Vector vmem = gdn_dot_f32(s_work + j * S_v, vk, S_v);
-            hvx_vec_store_u(mem_buf + j, sizeof(float), vmem);
+                HVX_Vector vmem = gdn_dot4_f32(row0, row1, row2, row3, vk, S_v);
+                hvx_vec_store_u(mem_buf + j, 4 * sizeof(float), vmem);
+            }
+            for (; j < S_v; ++j) {
+                HVX_Vector vmem = gdn_dot_f32(s_work + j * S_v, vk, S_v);
+                hvx_vec_store_u(mem_buf + j, sizeof(float), vmem);
+            }
         }
     }
 
     if (k_next) {
         gctx->load_k(vk_next, k_next, S_v);
+
+        if (S_v == 128 && hex_is_aligned(s_work, 128)) {
+            gdn_step_scalar_dual_f32_128(s_work, out_buf, mem_buf, vk, vq, vk_next, v_buf, vgate, vbeta, vscale);
+            gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
+            return;
+        }
 
         uint32_t j = 0;
         for (; j + 4 <= S_v; j += 4) {
@@ -1396,6 +1597,11 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
             hvx_vec_store_u(mem_buf + j, sizeof(float), Q6_V_hi_W(vp));
         }
     } else {
+        if (S_v == 128 && hex_is_aligned(s_work, 128)) {
+            gdn_step_scalar_final_f32_128(s_work, out_buf, mem_buf, vk, vq, v_buf, vgate, vbeta, vscale);
+            gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
+            return;
+        }
         uint32_t j = 0;
         for (; j + 4 <= S_v; j += 4) {
             float * row0 = s_work + (j + 0) * S_v;
