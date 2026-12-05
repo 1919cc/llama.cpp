@@ -114,6 +114,14 @@ void ggml_q8_0_i8mm_pack_cols(const void * GGML_RESTRICT y0, const void * GGML_R
 // w: n_rp packed row pairs (stride nb*80), a: n_tp packed token pairs (stride nb*80)
 // out[r * ld + t] for r < 2*n_rp, t < 2*n_tp; n_rp <= 4
 void ggml_gemm_q4_0_q8_0_i8mm_packed(int nb, const void * GGML_RESTRICT w, int n_rp, const void * GGML_RESTRICT a, int n_tp, float * GGML_RESTRICT out, int ld);
+// IQ codebook rows (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ1_S) x Q8_K on i8mm; nb counts 32-wide blocks.
+// A packed row pair holds, per block, the four SMMLA operands (64 bytes) and the lane scales of both
+// 16-wide halves (32 bytes). Token pairs use the 80-byte layout above.
+#define GGML_IQ_I8MM_PACK_BLOCK 96
+bool ggml_iq_i8mm_type_supported(enum ggml_type type);
+void ggml_iq_i8mm_pack_rows(enum ggml_type type, const void * GGML_RESTRICT x0, const void * GGML_RESTRICT x1, int nb, void * GGML_RESTRICT dst);
+void ggml_q8_K_i8mm_pack_cols(const void * GGML_RESTRICT y0, const void * GGML_RESTRICT y1, int nb, void * GGML_RESTRICT dst);
+void ggml_gemm_iq_q8_K_i8mm_packed(int nb, const void * GGML_RESTRICT w, int n_rp, const void * GGML_RESTRICT a, int n_tp, float * GGML_RESTRICT out, int ld);
 #endif
 
 #ifdef __cplusplus

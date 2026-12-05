@@ -1665,18 +1665,31 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 // Unpack row pairs once per tile instead and reuse them for all tokens of the expert. The result is
 // bit-exact with the stock loop: the same (row, token) entries go through the 2x2 kernel arithmetic,
 // and the leftovers of each 16-wide block still go through vec_dot with nrc == 1.
+// IQ codebook experts (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ1_S) use the same tiles with Q8_K activations;
+// their sums run in another order than vec_dot, so they are not bit-exact with it.
 #define MMID_I8MM_ROW_PAIRS 4   // row pairs per weight tile
 #define MMID_I8MM_TOK_PAIRS 32  // token pairs per activation group
 
+static size_t ggml_mmid_i8mm_w_block(enum ggml_type type) {
+    return type == GGML_TYPE_Q4_0 ? GGML_Q4_0_I8MM_PACK_BLOCK : GGML_IQ_I8MM_PACK_BLOCK;
+}
+
 static size_t ggml_mmid_i8mm_ws_size(const struct ggml_tensor * src0) {
-    const size_t nb = (size_t) (src0->ne[0] / QK4_0);
-    return GGML_PAD((MMID_I8MM_ROW_PAIRS + MMID_I8MM_TOK_PAIRS) * nb * GGML_Q4_0_I8MM_PACK_BLOCK +
+    const size_t nb = (size_t) (src0->ne[0] / 32);
+    return GGML_PAD(MMID_I8MM_ROW_PAIRS * nb * ggml_mmid_i8mm_w_block(src0->type) +
+                    MMID_I8MM_TOK_PAIRS * nb * GGML_Q4_0_I8MM_PACK_BLOCK +
                     2*MMID_I8MM_ROW_PAIRS * 2*MMID_I8MM_TOK_PAIRS * sizeof(float), 64);
 }
 
 static bool ggml_mmid_i8mm_supported(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
-    return src0->type == GGML_TYPE_Q4_0 && type_traits_cpu[GGML_TYPE_Q4_0].nrows == 2 &&
-           src1->type == GGML_TYPE_F32 && src0->ne[0] % (2*QK4_0) == 0;
+    if (src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_Q4_0) {
+        return type_traits_cpu[GGML_TYPE_Q4_0].nrows == 2 && src0->ne[0] % (2*QK4_0) == 0;
+    }
+    return ggml_iq_i8mm_type_supported(src0->type) && type_traits_cpu[src0->type].vec_dot_type == GGML_TYPE_Q8_K &&
+           src0->ne[0] % QK_K == 0;
 }
 
 static size_t ggml_mmid_i8mm_wdata_size(int n_tasks, const struct ggml_tensor * dst) {
@@ -1705,13 +1718,16 @@ static void ggml_compute_forward_mul_mat_id_i8mm_chunk(
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    ggml_vec_dot_t const vec_dot = type_traits_cpu[GGML_TYPE_Q4_0].vec_dot;
+    const enum ggml_type type    = src0->type;
+    const bool           is_q4_0 = type == GGML_TYPE_Q4_0;
+    ggml_vec_dot_t const vec_dot = type_traits_cpu[type].vec_dot;
 
-    const int    nb = (int) (ne00 / QK4_0);
-    const size_t ps = (size_t) nb * GGML_Q4_0_I8MM_PACK_BLOCK;
+    const int    nb  = (int) (ne00 / 32);
+    const size_t ps  = (size_t) nb * GGML_Q4_0_I8MM_PACK_BLOCK;
+    const size_t psw = (size_t) nb * ggml_mmid_i8mm_w_block(type);
 
     char  * w_pack = ws;
-    char  * a_pack = ws + MMID_I8MM_ROW_PAIRS * ps;
+    char  * a_pack = ws + MMID_I8MM_ROW_PAIRS * psw;
     float * out    = (float *) (a_pack + MMID_I8MM_TOK_PAIRS * ps);
     const int ld   = 2*MMID_I8MM_TOK_PAIRS;
 
@@ -1743,7 +1759,11 @@ static void ggml_compute_forward_mul_mat_id_i8mm_chunk(
 
         const int n_tp = n_tok / 2;
         for (int p = 0; p < n_tp; ++p) {
-            ggml_q8_0_i8mm_pack_cols(MMID_SRC1(tok[2*p]), MMID_SRC1(tok[2*p + 1]), nb, a_pack + p*ps);
+            if (is_q4_0) {
+                ggml_q8_0_i8mm_pack_cols(MMID_SRC1(tok[2*p]), MMID_SRC1(tok[2*p + 1]), nb, a_pack + p*ps);
+            } else {
+                ggml_q8_K_i8mm_pack_cols(MMID_SRC1(tok[2*p]), MMID_SRC1(tok[2*p + 1]), nb, a_pack + p*ps);
+            }
         }
 
         for (int64_t b0 = ir0_start; b0 < ir0_end; b0 += 16) {
@@ -1753,10 +1773,20 @@ static void ggml_compute_forward_mul_mat_id_i8mm_chunk(
             for (int64_t r0 = b0; r0 < paired; r0 += 2*MMID_I8MM_ROW_PAIRS) {
                 const int n_rp = (int) MIN(MMID_I8MM_ROW_PAIRS, (paired - r0) / 2);
                 for (int rp = 0; rp < n_rp; ++rp) {
-                    ggml_q4_0_i8mm_pack_rows(src0_cur + (r0 + 2*rp)*nb01, src0_cur + (r0 + 2*rp + 1)*nb01, nb, w_pack + rp*ps);
+                    const char * x0 = src0_cur + (r0 + 2*rp)*nb01;
+                    const char * x1 = src0_cur + (r0 + 2*rp + 1)*nb01;
+                    if (is_q4_0) {
+                        ggml_q4_0_i8mm_pack_rows(x0, x1, nb, w_pack + rp*psw);
+                    } else {
+                        ggml_iq_i8mm_pack_rows(type, x0, x1, nb, w_pack + rp*psw);
+                    }
                 }
                 if (n_tp > 0) {
-                    ggml_gemm_q4_0_q8_0_i8mm_packed(nb, w_pack, n_rp, a_pack, n_tp, out, ld);
+                    if (is_q4_0) {
+                        ggml_gemm_q4_0_q8_0_i8mm_packed(nb, w_pack, n_rp, a_pack, n_tp, out, ld);
+                    } else {
+                        ggml_gemm_iq_q8_K_i8mm_packed(nb, w_pack, n_rp, a_pack, n_tp, out, ld);
+                    }
                     for (int t = 0; t < 2*n_tp; ++t) {
                         float * d = MMID_DST(tok[t]);
                         for (int r = 0; r < 2*n_rp; ++r) {
