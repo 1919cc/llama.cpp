@@ -119,13 +119,8 @@ static inline hvx_flat_store_2x1_fn_t resolve_hvx_flat_store_2x1_fn(uint32_t dst
     return (dst_elem_size == sizeof(__fp16)) ? hvx_flat_store_2x1_f16 : hvx_flat_store_2x1_f32;
 }
 
-#if __HVX_ARCH__ < 79
-#define HVX_OP_ADD_F32(a, b) Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b))
-#define HVX_OP_MUL_F32(a, b) Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b))
-#else
-#define HVX_OP_ADD_F32(a, b) Q6_Vsf_vadd_VsfVsf(a, b)
-#define HVX_OP_MUL_F32(a, b) Q6_Vsf_vmpy_VsfVsf(a, b)
-#endif
+#define HVX_OP_ADD_QF32(a, b) Q6_Vqf32_vadd_Vqf32Vqf32(a, b)
+#define HVX_OP_MUL_QF32(a, b) Q6_Vqf32_vmpy_VsfVsf(a, b)
 
 static inline void flat_vec_dot_f32_f32_aa_1x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, hvx_flat_store_1x1_fn_t store_1x1) {
     const HVX_Vector * restrict x = (const HVX_Vector *) vx;
@@ -140,19 +135,17 @@ static inline void flat_vec_dot_f32_f32_aa_1x1(const uint32_t n, void * restrict
 
     #pragma unroll(4)
     for (i = 0; i < nvec; i++) {
-        HVX_Vector prod = HVX_OP_MUL_F32(x[i], y[i]);
-        rsum = HVX_OP_ADD_F32(rsum, prod);
+        rsum = HVX_OP_ADD_QF32(rsum, HVX_OP_MUL_QF32(x[i], y[i]));
     }
 
     if (nloe) {
         HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
         HVX_Vector x_sf = Q6_V_vand_QV(bmask, x[i]);
         HVX_Vector y_sf = Q6_V_vand_QV(bmask, y[i]);
-        HVX_Vector prod = HVX_OP_MUL_F32(x_sf, y_sf);
-        rsum = HVX_OP_ADD_F32(rsum, prod);
+        rsum = HVX_OP_ADD_QF32(rsum, HVX_OP_MUL_QF32(x_sf, y_sf));
     }
 
-    store_1x1(s, rsum);
+    store_1x1(s, Q6_Vsf_equals_Vqf32(rsum));
 }
 
 static inline void flat_vec_dot_f32_f32_aa_2x1(const uint32_t n, void * restrict s0,
@@ -173,10 +166,8 @@ static inline void flat_vec_dot_f32_f32_aa_2x1(const uint32_t n, void * restrict
     #pragma unroll(2)
     for (i = 0; i < nvec; i++) {
         HVX_Vector y_sf = y[i];
-        HVX_Vector prod0 = HVX_OP_MUL_F32(x0[i], y_sf);
-        HVX_Vector prod1 = HVX_OP_MUL_F32(x1[i], y_sf);
-        rsum0 = HVX_OP_ADD_F32(rsum0, prod0);
-        rsum1 = HVX_OP_ADD_F32(rsum1, prod1);
+        rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(x0[i], y_sf));
+        rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(x1[i], y_sf));
     }
 
     if (nloe) {
@@ -184,13 +175,11 @@ static inline void flat_vec_dot_f32_f32_aa_2x1(const uint32_t n, void * restrict
         HVX_Vector y_sf  = Q6_V_vand_QV(bmask, y[i]);
         HVX_Vector x0_sf = Q6_V_vand_QV(bmask, x0[i]);
         HVX_Vector x1_sf = Q6_V_vand_QV(bmask, x1[i]);
-        HVX_Vector prod0 = HVX_OP_MUL_F32(x0_sf, y_sf);
-        HVX_Vector prod1 = HVX_OP_MUL_F32(x1_sf, y_sf);
-        rsum0 = HVX_OP_ADD_F32(rsum0, prod0);
-        rsum1 = HVX_OP_ADD_F32(rsum1, prod1);
+        rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(x0_sf, y_sf));
+        rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(x1_sf, y_sf));
     }
 
-    store_2x1(s0, rsum0, rsum1);
+    store_2x1(s0, Q6_Vsf_equals_Vqf32(rsum0), Q6_Vsf_equals_Vqf32(rsum1));
 }
 
 static inline void flat_vec_dot_f32_f32_aa_2x2(const uint32_t n, void * restrict s0, void * restrict s1,
@@ -218,10 +207,10 @@ static inline void flat_vec_dot_f32_f32_aa_2x2(const uint32_t n, void * restrict
         HVX_Vector c0_sf = y0[i];
         HVX_Vector c1_sf = y1[i];
 
-        r0_c0_sum = HVX_OP_ADD_F32(r0_c0_sum, HVX_OP_MUL_F32(r0_sf, c0_sf));
-        r0_c1_sum = HVX_OP_ADD_F32(r0_c1_sum, HVX_OP_MUL_F32(r0_sf, c1_sf));
-        r1_c0_sum = HVX_OP_ADD_F32(r1_c0_sum, HVX_OP_MUL_F32(r1_sf, c0_sf));
-        r1_c1_sum = HVX_OP_ADD_F32(r1_c1_sum, HVX_OP_MUL_F32(r1_sf, c1_sf));
+        r0_c0_sum = HVX_OP_ADD_QF32(r0_c0_sum, HVX_OP_MUL_QF32(r0_sf, c0_sf));
+        r0_c1_sum = HVX_OP_ADD_QF32(r0_c1_sum, HVX_OP_MUL_QF32(r0_sf, c1_sf));
+        r1_c0_sum = HVX_OP_ADD_QF32(r1_c0_sum, HVX_OP_MUL_QF32(r1_sf, c0_sf));
+        r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(r1_sf, c1_sf));
     }
 
     if (nloe) {
@@ -232,14 +221,14 @@ static inline void flat_vec_dot_f32_f32_aa_2x2(const uint32_t n, void * restrict
         HVX_Vector c0_sf = Q6_V_vand_QV(bmask, y0[i]);
         HVX_Vector c1_sf = Q6_V_vand_QV(bmask, y1[i]);
 
-        r0_c0_sum = HVX_OP_ADD_F32(r0_c0_sum, HVX_OP_MUL_F32(r0_sf, c0_sf));
-        r0_c1_sum = HVX_OP_ADD_F32(r0_c1_sum, HVX_OP_MUL_F32(r0_sf, c1_sf));
-        r1_c0_sum = HVX_OP_ADD_F32(r1_c0_sum, HVX_OP_MUL_F32(r1_sf, c0_sf));
-        r1_c1_sum = HVX_OP_ADD_F32(r1_c1_sum, HVX_OP_MUL_F32(r1_sf, c1_sf));
+        r0_c0_sum = HVX_OP_ADD_QF32(r0_c0_sum, HVX_OP_MUL_QF32(r0_sf, c0_sf));
+        r0_c1_sum = HVX_OP_ADD_QF32(r0_c1_sum, HVX_OP_MUL_QF32(r0_sf, c1_sf));
+        r1_c0_sum = HVX_OP_ADD_QF32(r1_c0_sum, HVX_OP_MUL_QF32(r1_sf, c0_sf));
+        r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(r1_sf, c1_sf));
     }
 
-    store_2x1(s0, r0_c0_sum, r1_c0_sum);
-    store_2x1(s1, r0_c1_sum, r1_c1_sum);
+    store_2x1(s0, Q6_Vsf_equals_Vqf32(r0_c0_sum), Q6_Vsf_equals_Vqf32(r1_c0_sum));
+    store_2x1(s1, Q6_Vsf_equals_Vqf32(r0_c1_sum), Q6_Vsf_equals_Vqf32(r1_c1_sum));
 }
 
 static inline void flat_vec_dot_bf16_f32_aa_1x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, hvx_flat_store_1x1_fn_t store_1x1) {
@@ -260,8 +249,8 @@ static inline void flat_vec_dot_bf16_f32_aa_1x1(const uint32_t n, void * restric
         HVX_Vector w0_f32 = Q6_Vw_vasl_VwR(Q6_V_lo_W(p), 16);
         HVX_Vector w1_f32 = Q6_Vw_vasl_VwR(Q6_V_hi_W(p), 16);
 
-        rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w0_f32, y[2 * i + 0]));
-        rsum1 = HVX_OP_ADD_F32(rsum1, HVX_OP_MUL_F32(w1_f32, y[2 * i + 1]));
+        rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w0_f32, y[2 * i + 0]));
+        rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(w1_f32, y[2 * i + 1]));
     }
 
     if (rem) {
@@ -274,19 +263,18 @@ static inline void flat_vec_dot_bf16_f32_aa_1x1(const uint32_t n, void * restric
         if (rem <= 32) {
             HVX_VectorPred a_mask = Q6_Q_vsetq2_R(rem * 4);
             HVX_Vector y0 = Q6_V_vand_QV(a_mask, y[2 * i + 0]);
-            rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w0_f32, y0));
+            rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w0_f32, y0));
         } else {
             HVX_Vector y0 = y[2 * i + 0];
-            rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w0_f32, y0));
+            rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w0_f32, y0));
 
             HVX_VectorPred a_mask = Q6_Q_vsetq2_R((rem - 32) * 4);
             HVX_Vector y1 = Q6_V_vand_QV(a_mask, y[2 * i + 1]);
-            rsum1 = HVX_OP_ADD_F32(rsum1, HVX_OP_MUL_F32(w1_f32, y1));
+            rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(w1_f32, y1));
         }
     }
 
-    HVX_Vector rsum = HVX_OP_ADD_F32(rsum0, rsum1);
-    store_1x1(s, rsum);
+    store_1x1(s, Q6_Vsf_equals_Vqf32(HVX_OP_ADD_QF32(rsum0, rsum1)));
 }
 
 static inline void flat_vec_dot_bf16_f32_aa_2x1(const uint32_t n, void * restrict s0,
@@ -315,10 +303,10 @@ static inline void flat_vec_dot_bf16_f32_aa_2x1(const uint32_t n, void * restric
         HVX_Vector y0 = y[2 * i + 0];
         HVX_Vector y1 = y[2 * i + 1];
 
-        rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w00_f32, y0));
-        rsum1 = HVX_OP_ADD_F32(rsum1, HVX_OP_MUL_F32(w10_f32, y0));
-        rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w01_f32, y1));
-        rsum1 = HVX_OP_ADD_F32(rsum1, HVX_OP_MUL_F32(w11_f32, y1));
+        rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w00_f32, y0));
+        rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(w10_f32, y0));
+        rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w01_f32, y1));
+        rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(w11_f32, y1));
     }
 
     if (rem) {
@@ -333,21 +321,21 @@ static inline void flat_vec_dot_bf16_f32_aa_2x1(const uint32_t n, void * restric
         if (rem <= 32) {
             HVX_VectorPred a_mask = Q6_Q_vsetq2_R(rem * 4);
             HVX_Vector y0 = Q6_V_vand_QV(a_mask, y[2 * i + 0]);
-            rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w00_f32, y0));
-            rsum1 = HVX_OP_ADD_F32(rsum1, HVX_OP_MUL_F32(w10_f32, y0));
+            rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w00_f32, y0));
+            rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(w10_f32, y0));
         } else {
             HVX_Vector y0 = y[2 * i + 0];
-            rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w00_f32, y0));
-            rsum1 = HVX_OP_ADD_F32(rsum1, HVX_OP_MUL_F32(w10_f32, y0));
+            rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w00_f32, y0));
+            rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(w10_f32, y0));
 
             HVX_VectorPred a_mask = Q6_Q_vsetq2_R((rem - 32) * 4);
             HVX_Vector y1 = Q6_V_vand_QV(a_mask, y[2 * i + 1]);
-            rsum0 = HVX_OP_ADD_F32(rsum0, HVX_OP_MUL_F32(w01_f32, y1));
-            rsum1 = HVX_OP_ADD_F32(rsum1, HVX_OP_MUL_F32(w11_f32, y1));
+            rsum0 = HVX_OP_ADD_QF32(rsum0, HVX_OP_MUL_QF32(w01_f32, y1));
+            rsum1 = HVX_OP_ADD_QF32(rsum1, HVX_OP_MUL_QF32(w11_f32, y1));
         }
     }
 
-    store_2x1(s0, rsum0, rsum1);
+    store_2x1(s0, Q6_Vsf_equals_Vqf32(rsum0), Q6_Vsf_equals_Vqf32(rsum1));
 }
 
 static inline void flat_vec_dot_bf16_f32_aa_2x2(const uint32_t n, void * restrict s0, void * restrict s1,
@@ -381,15 +369,15 @@ static inline void flat_vec_dot_bf16_f32_aa_2x2(const uint32_t n, void * restric
         HVX_Vector c1_0 = y1[2 * i + 0];
         HVX_Vector c1_1 = y1[2 * i + 1];
 
-        r0_c0_sum = HVX_OP_ADD_F32(r0_c0_sum, HVX_OP_MUL_F32(w00_f32, c0_0));
-        r0_c1_sum = HVX_OP_ADD_F32(r0_c1_sum, HVX_OP_MUL_F32(w00_f32, c1_0));
-        r1_c0_sum = HVX_OP_ADD_F32(r1_c0_sum, HVX_OP_MUL_F32(w10_f32, c0_0));
-        r1_c1_sum = HVX_OP_ADD_F32(r1_c1_sum, HVX_OP_MUL_F32(w10_f32, c1_0));
+        r0_c0_sum = HVX_OP_ADD_QF32(r0_c0_sum, HVX_OP_MUL_QF32(w00_f32, c0_0));
+        r0_c1_sum = HVX_OP_ADD_QF32(r0_c1_sum, HVX_OP_MUL_QF32(w00_f32, c1_0));
+        r1_c0_sum = HVX_OP_ADD_QF32(r1_c0_sum, HVX_OP_MUL_QF32(w10_f32, c0_0));
+        r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(w10_f32, c1_0));
 
-        r0_c0_sum = HVX_OP_ADD_F32(r0_c0_sum, HVX_OP_MUL_F32(w01_f32, c0_1));
-        r0_c1_sum = HVX_OP_ADD_F32(r0_c1_sum, HVX_OP_MUL_F32(w01_f32, c1_1));
-        r1_c0_sum = HVX_OP_ADD_F32(r1_c0_sum, HVX_OP_MUL_F32(w11_f32, c0_1));
-        r1_c1_sum = HVX_OP_ADD_F32(r1_c1_sum, HVX_OP_MUL_F32(w11_f32, c1_1));
+        r0_c0_sum = HVX_OP_ADD_QF32(r0_c0_sum, HVX_OP_MUL_QF32(w01_f32, c0_1));
+        r0_c1_sum = HVX_OP_ADD_QF32(r0_c1_sum, HVX_OP_MUL_QF32(w01_f32, c1_1));
+        r1_c0_sum = HVX_OP_ADD_QF32(r1_c0_sum, HVX_OP_MUL_QF32(w11_f32, c0_1));
+        r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(w11_f32, c1_1));
     }
 
     if (rem) {
@@ -405,34 +393,34 @@ static inline void flat_vec_dot_bf16_f32_aa_2x2(const uint32_t n, void * restric
             HVX_VectorPred a_mask = Q6_Q_vsetq2_R(rem * 4);
             HVX_Vector c0_0 = Q6_V_vand_QV(a_mask, y0[2 * i + 0]);
             HVX_Vector c1_0 = Q6_V_vand_QV(a_mask, y1[2 * i + 0]);
-            r0_c0_sum = HVX_OP_ADD_F32(r0_c0_sum, HVX_OP_MUL_F32(w00_f32, c0_0));
-            r0_c1_sum = HVX_OP_ADD_F32(r0_c1_sum, HVX_OP_MUL_F32(w00_f32, c1_0));
-            r1_c0_sum = HVX_OP_ADD_F32(r1_c0_sum, HVX_OP_MUL_F32(w10_f32, c0_0));
-            r1_c1_sum = HVX_OP_ADD_F32(r1_c1_sum, HVX_OP_MUL_F32(w10_f32, c1_0));
+            r0_c0_sum = HVX_OP_ADD_QF32(r0_c0_sum, HVX_OP_MUL_QF32(w00_f32, c0_0));
+            r0_c1_sum = HVX_OP_ADD_QF32(r0_c1_sum, HVX_OP_MUL_QF32(w00_f32, c1_0));
+            r1_c0_sum = HVX_OP_ADD_QF32(r1_c0_sum, HVX_OP_MUL_QF32(w10_f32, c0_0));
+            r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(w10_f32, c1_0));
         } else {
             HVX_Vector c0_0 = y0[2 * i + 0];
             HVX_Vector c1_0 = y1[2 * i + 0];
-            r0_c0_sum = HVX_OP_ADD_F32(r0_c0_sum, HVX_OP_MUL_F32(w00_f32, c0_0));
-            r0_c1_sum = HVX_OP_ADD_F32(r0_c1_sum, HVX_OP_MUL_F32(w00_f32, c1_0));
-            r1_c0_sum = HVX_OP_ADD_F32(r1_c0_sum, HVX_OP_MUL_F32(w10_f32, c0_0));
-            r1_c1_sum = HVX_OP_ADD_F32(r1_c1_sum, HVX_OP_MUL_F32(w10_f32, c1_0));
+            r0_c0_sum = HVX_OP_ADD_QF32(r0_c0_sum, HVX_OP_MUL_QF32(w00_f32, c0_0));
+            r0_c1_sum = HVX_OP_ADD_QF32(r0_c1_sum, HVX_OP_MUL_QF32(w00_f32, c1_0));
+            r1_c0_sum = HVX_OP_ADD_QF32(r1_c0_sum, HVX_OP_MUL_QF32(w10_f32, c0_0));
+            r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(w10_f32, c1_0));
 
             HVX_VectorPred a_mask = Q6_Q_vsetq2_R((rem - 32) * 4);
             HVX_Vector c0_1 = Q6_V_vand_QV(a_mask, y0[2 * i + 1]);
             HVX_Vector c1_1 = Q6_V_vand_QV(a_mask, y1[2 * i + 1]);
-            r0_c0_sum = HVX_OP_ADD_F32(r0_c0_sum, HVX_OP_MUL_F32(w01_f32, c0_1));
-            r0_c1_sum = HVX_OP_ADD_F32(r0_c1_sum, HVX_OP_MUL_F32(w01_f32, c1_1));
-            r1_c0_sum = HVX_OP_ADD_F32(r1_c0_sum, HVX_OP_MUL_F32(w11_f32, c0_1));
-            r1_c1_sum = HVX_OP_ADD_F32(r1_c1_sum, HVX_OP_MUL_F32(w11_f32, c1_1));
+            r0_c0_sum = HVX_OP_ADD_QF32(r0_c0_sum, HVX_OP_MUL_QF32(w01_f32, c0_1));
+            r0_c1_sum = HVX_OP_ADD_QF32(r0_c1_sum, HVX_OP_MUL_QF32(w01_f32, c1_1));
+            r1_c0_sum = HVX_OP_ADD_QF32(r1_c0_sum, HVX_OP_MUL_QF32(w11_f32, c0_1));
+            r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(w11_f32, c1_1));
         }
     }
 
-    store_2x1(s0, r0_c0_sum, r1_c0_sum);
-    store_2x1(s1, r0_c1_sum, r1_c1_sum);
+    store_2x1(s0, Q6_Vsf_equals_Vqf32(r0_c0_sum), Q6_Vsf_equals_Vqf32(r1_c0_sum));
+    store_2x1(s1, Q6_Vsf_equals_Vqf32(r0_c1_sum), Q6_Vsf_equals_Vqf32(r1_c1_sum));
 }
 
-#undef HVX_OP_ADD_F32
-#undef HVX_OP_MUL_F32
+#undef HVX_OP_ADD_QF32
+#undef HVX_OP_MUL_QF32
 
 static inline void flat_vec_dot_f16_f16_aa_1x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, hvx_flat_store_1x1_fn_t store_1x1) {
     const HVX_Vector * restrict x = (const HVX_Vector *) vx;
