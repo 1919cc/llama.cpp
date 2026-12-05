@@ -6,6 +6,7 @@
 #include "llama.h"
 #include "chat.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cstdio>
 #include <cstring>
@@ -139,6 +140,12 @@ int llama_completion(int argc, char ** argv) {
 
     // load the model and apply lora adapter, if any
     LOG_INF("%s: load the model and apply lora adapter, if any\n", __func__);
+
+    // only the last token of each batch is sampled: reserve one output per sequence, not n_batch (the logits of a
+    // 262k vocabulary take 1 MB per output, 512 MB of compute buffer for a full batch)
+    if (params.n_outputs_max == 0) {
+        params.n_outputs_max = std::max(1, params.n_parallel);
+    }
 
     auto llama_init = common_init_from_params(params);
 
