@@ -2409,15 +2409,28 @@ static inline void hvx_gelu_f32_aa(uint8_t * restrict dst, const uint8_t * restr
     assert((unsigned long) dst % 128 == 0);
     assert((unsigned long) src % 128 == 0);
 
-    HVX_Vector * restrict vdst = (HVX_Vector *) dst;
-    HVX_Vector * restrict vsrc = (HVX_Vector *) src;
+    HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
 
     const uint32_t nvec = n / VLEN_FP32;
     const uint32_t nloe = n % VLEN_FP32;
 
+    const HVX_Vector zero      = Q6_V_vzero();
+    const HVX_Vector v_2c      = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(2.0f * 0.044715f * 0.7978845608028654f), zero);
+    const HVX_Vector v_2s      = hvx_vec_splat_f32(2.0f * 0.7978845608028654f);
+    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+
     uint32_t i = 0;
+    _Pragma("clang loop unroll(disable)")
     for (; i < nvec; i++) {
-        vdst[i] = hvx_vec_gelu_f32(vsrc[i]);
+        HVX_Vector x  = vsrc[i];
+        HVX_Vector u2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(
+            Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x), v_2c), v_2s),
+            Q6_Vqf32_vadd_VsfVsf(x, zero)));
+        HVX_Vector s  = hvx_vec_fast_sigmoid_f32_guard(u2, v_one, v_max_exp, v_min_exp);
+        vdst[i]       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, s));
     }
     if (nloe) {
         hvx_vec_store_a(&vdst[i], nloe * sizeof(float), hvx_vec_gelu_f32(vsrc[i]));
@@ -2952,13 +2965,8 @@ static inline void unary_tanh_f32_aa(uint8_t * restrict dst, const uint8_t * res
 
     uint32_t i = 0;
     _Pragma("clang loop unroll(disable)")
-    for (; i + 1 < nvec; i += 2) {
-        HVX_VectorPair p = hvx_vec_tanh_f32_pair(vsrc[i], vsrc[i + 1]);
-        vdst[i]     = Q6_V_lo_W(p);
-        vdst[i + 1] = Q6_V_hi_W(p);
-    }
-    if (i < nvec) {
-        vdst[i] = unary_vec_tanh_f32(vsrc[i]);
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_tanh_f32(vsrc[i]);
     }
     if (nloe) {
         hvx_vec_store_a(&vdst[nvec], nloe * sizeof(float), unary_vec_tanh_f32(vsrc[nvec]));
@@ -3062,7 +3070,7 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
     *y_hi = hvx_vec_mul_f32_f32(u_hi, Q6_V_hi_W(sp));
 }
 
-#define DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, VEC_ATTR, VEC_FN, PAIR_F16_FN)                                            \
+#define DEFINE_UNARY_SCALE_BIAS_F32_FN(NAME, VEC_ATTR, VEC_FN)                                                         \
     static VEC_ATTR HVX_Vector unary_vec_##NAME##_scale_bias_f32(                                                      \
         HVX_Vector x,                                                                                                  \
         HVX_Vector v_in_s,                                                                                             \
@@ -3073,23 +3081,6 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
         HVX_Vector u = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x, v_in_s), v_in_b);                                    \
         HVX_Vector y = VEC_FN(u);                                                                                      \
         return hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y, v_out_s), v_out_b);                                          \
-    }                                                                                                                  \
-    static inline HVX_Vector unary_vec_##NAME##_scale_bias_f16(                                                        \
-        HVX_Vector v,                                                                                                  \
-        HVX_Vector v_in_s,                                                                                             \
-        HVX_Vector v_in_b,                                                                                             \
-        HVX_Vector v_out_s,                                                                                            \
-        HVX_Vector v_out_b                                                                                             \
-    ) {                                                                                                                \
-        HVX_VectorPair f32p = hvx_vec_f16_to_f32_shuff(v);                                                             \
-        HVX_Vector u_lo = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(f32p), v_in_s), v_in_b);                   \
-        HVX_Vector u_hi = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(f32p), v_in_s), v_in_b);                   \
-        HVX_Vector y_lo;                                                                                               \
-        HVX_Vector y_hi;                                                                                               \
-        PAIR_F16_FN(u_lo, u_hi, &y_lo, &y_hi);                                                                         \
-        HVX_Vector lo = hvx_vec_clamp_f16_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y_lo, v_out_s), v_out_b));       \
-        HVX_Vector hi = hvx_vec_clamp_f16_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y_hi, v_out_s), v_out_b));       \
-        return hvx_vec_f32_to_f16_shuff(lo, hi);                                                                       \
     }                                                                                                                  \
     static void NAME##_scale_bias_f32(const void * restrict src,                                                       \
                                       void * restrict dst,                                                             \
@@ -3126,6 +3117,25 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
             hvx_vec_store_a(&vdst[nvec], nloe * sizeof(float),                                                         \
                             unary_vec_##NAME##_scale_bias_f32(vsrc[nvec], v_in_s, v_in_b, v_out_s, v_out_b));          \
         }                                                                                                              \
+    }
+
+#define DEFINE_UNARY_SCALE_BIAS_F16_FN(NAME, PAIR_F16_FN)                                                              \
+    static inline HVX_Vector unary_vec_##NAME##_scale_bias_f16(                                                        \
+        HVX_Vector v,                                                                                                  \
+        HVX_Vector v_in_s,                                                                                             \
+        HVX_Vector v_in_b,                                                                                             \
+        HVX_Vector v_out_s,                                                                                            \
+        HVX_Vector v_out_b                                                                                             \
+    ) {                                                                                                                \
+        HVX_VectorPair f32p = hvx_vec_f16_to_f32_shuff(v);                                                             \
+        HVX_Vector u_lo = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(f32p), v_in_s), v_in_b);                   \
+        HVX_Vector u_hi = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(f32p), v_in_s), v_in_b);                   \
+        HVX_Vector y_lo;                                                                                               \
+        HVX_Vector y_hi;                                                                                               \
+        PAIR_F16_FN(u_lo, u_hi, &y_lo, &y_hi);                                                                         \
+        HVX_Vector lo = hvx_vec_clamp_f16_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y_lo, v_out_s), v_out_b));       \
+        HVX_Vector hi = hvx_vec_clamp_f16_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y_hi, v_out_s), v_out_b));       \
+        return hvx_vec_f32_to_f16_shuff(lo, hi);                                                                       \
     }                                                                                                                  \
     static void NAME##_scale_bias_f16(const void * restrict src,                                                       \
                                       void * restrict dst,                                                             \
@@ -3164,6 +3174,10 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
         }                                                                                                              \
     }
 
+#define DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, VEC_ATTR, VEC_FN, PAIR_F16_FN)                                            \
+    DEFINE_UNARY_SCALE_BIAS_F32_FN(NAME, VEC_ATTR, VEC_FN)                                                             \
+    DEFINE_UNARY_SCALE_BIAS_F16_FN(NAME, PAIR_F16_FN)
+
 #define DEFINE_UNARY_SCALE_BIAS_FNS(NAME, F32_ATTR, F16_HELPER_ATTR, VEC_FN)                                           \
     static F16_HELPER_ATTR HVX_Vector hvx_vec_##NAME##_f32_helper(HVX_Vector u) {                                      \
         return VEC_FN(u);                                                                                              \
@@ -3184,7 +3198,60 @@ DEFINE_UNARY_SCALE_BIAS_FNS(gelu,             inline,                    __attri
 DEFINE_UNARY_SCALE_BIAS_FNS_EX(gelu_quick,    inline,                    hvx_vec_gelu_quick_f32_inline, hvx_vec_gelu_quick_pair_f16_f32)
 DEFINE_UNARY_SCALE_BIAS_FNS(gelu_erf,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_gelu_erf_f32)
 DEFINE_UNARY_SCALE_BIAS_FNS(softplus,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_softplus_f32_inline)
-DEFINE_UNARY_SCALE_BIAS_FNS(tanh,             inline,                    __attribute__((noinline)), hvx_vec_tanh_f32)
+static __attribute__((noinline)) HVX_Vector hvx_vec_tanh_f32_helper(HVX_Vector u) {
+    return hvx_vec_tanh_f32(u);
+}
+static inline void hvx_vec_tanh_pair_f32(HVX_Vector u_lo, HVX_Vector u_hi, HVX_Vector * restrict y_lo, HVX_Vector * restrict y_hi) {
+    *y_lo = hvx_vec_tanh_f32_helper(u_lo);
+    *y_hi = hvx_vec_tanh_f32_helper(u_hi);
+}
+DEFINE_UNARY_SCALE_BIAS_F16_FN(tanh, hvx_vec_tanh_pair_f32)
+
+// Fused affine + SWP tanh for FP32 softcap: out = (2*out_s)*sigmoid((2*in_s)*x + 2*in_b) + (out_b - out_s).
+static void tanh_scale_bias_f32(const void * restrict src,
+                                    void * restrict dst,
+                                    const uint32_t num_rows,
+                                    const uint32_t ne0,
+                                    const struct htp_unary_context * uctx) {
+    const struct htp_unary_kernel_params * kp = uctx->kparams;
+    const size_t src0_row_size_aligned = uctx->src0_row_size_aligned;
+    const size_t dst_row_size_aligned  = uctx->dst_row_size_aligned;
+    const HVX_Vector v_in_s2  = hvx_vec_splat_f32(2.0f * kp->in_scale);
+    const HVX_Vector v_in_b2  = hvx_vec_splat_f32(2.0f * kp->in_bias);
+    const HVX_Vector v_out_s2 = hvx_vec_splat_f32(2.0f * kp->out_scale);
+    const HVX_Vector v_out_bm = hvx_vec_splat_f32(kp->out_bias - kp->out_scale);
+    const HVX_Vector v_one    = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max    = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min    = hvx_vec_splat_f32(-87.0f);
+    const uint32_t nvec = ne0 / VLEN_FP32;
+    const uint32_t nloe = ne0 % VLEN_FP32;
+    if (nloe == 0) {
+        const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+        HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
+        const uint32_t total_vec = num_rows * nvec;
+        _Pragma("clang loop unroll(disable)")
+        for (uint32_t i = 0; i < total_vec; i++) {
+            HVX_Vector u2  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vsrc[i], v_in_s2), v_in_b2));
+            HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(u2, v_one, v_max, v_min);
+            vdst[i]        = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sig, v_out_s2), v_out_bm));
+        }
+        return;
+    }
+    for (uint32_t ir = 0; ir < num_rows; ir++) {
+        const HVX_Vector * restrict vsrc = (const HVX_Vector *) ((const uint8_t *) src + ir * src0_row_size_aligned);
+        HVX_Vector * restrict       vdst = (HVX_Vector *) ((uint8_t *) dst + ir * dst_row_size_aligned);
+        _Pragma("clang loop unroll(disable)")
+        for (uint32_t i = 0; i < nvec; i++) {
+            HVX_Vector u2  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vsrc[i], v_in_s2), v_in_b2));
+            HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(u2, v_one, v_max, v_min);
+            vdst[i]        = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sig, v_out_s2), v_out_bm));
+        }
+        HVX_Vector u2  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vsrc[nvec], v_in_s2), v_in_b2));
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(u2, v_one, v_max, v_min);
+        HVX_Vector out = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sig, v_out_s2), v_out_bm));
+        hvx_vec_store_a(&vdst[nvec], nloe * sizeof(float), out);
+    }
+}
 
 static void abs_f32(const void * restrict src,
                     void * restrict dst,
