@@ -240,17 +240,16 @@ static inline HVX_Vector hmx_glu_geglu_arg_f16(HVX_Vector x) {
     // 0.5 * x * (1 + tanh(inner)) = x * sigmoid(2 * inner)
     const HVX_Vector v_c0 = hvx_vec_splat_f16(2.0f * 0.7978845608028654f * 0.044715f);
     const HVX_Vector v_c1 = hvx_vec_splat_f16(2.0f * 0.7978845608028654f);
-    const HVX_Vector x2   = hvx_vec_mul_f16_f16(x, x);
-    const HVX_Vector poly = hvx_vec_add_f16_f16(hvx_vec_mul_f16_f16(x2, v_c0), v_c1);
-    return hvx_vec_mul_f16_f16(x, poly);
+    const HVX_Vector poly = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, x), v_c0), v_c1);
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(poly, x));
 }
 
 static inline HVX_Vector hmx_glu_geglu_arg_f32(HVX_Vector x) {
-    const HVX_Vector v_c0 = hvx_vec_splat_f32(2.0f * 0.7978845608028654f * 0.044715f);
+    const HVX_Vector v_c0 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(2.0f * 0.7978845608028654f * 0.044715f), Q6_V_vzero());
     const HVX_Vector v_c1 = hvx_vec_splat_f32(2.0f * 0.7978845608028654f);
-    const HVX_Vector x2   = hvx_vec_mul_f32_f32(x, x);
-    const HVX_Vector poly = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x2, v_c0), v_c1);
-    return hvx_vec_mul_f32_f32(x, poly);
+    const HVX_Vector x_qf = Q6_Vqf32_vadd_VsfVsf(x, Q6_V_vzero());
+    const HVX_Vector poly = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x), v_c0), v_c1);
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(poly, x_qf));
 }
 
 #define HMX_GLU_ARG_SWIGLU_F16(x)       (x)
@@ -410,8 +409,13 @@ static __attribute__((noinline)) void hmx_glu_##NAME##_store_strip_f16##SFX(    
         const HVX_Vector * restrict u_f16,                                                          \
         HVX_Vector * restrict scratch,                                                              \
         uint32_t n_rows) {                                                                          \
+    uint32_t k = 0;                                                                                 \
     _Pragma("clang loop unroll(disable)")                                                           \
-    for (uint32_t k = 0; k < n_rows; ++k) {                                                         \
+    for (; k + 1 < n_rows; k += 2) {                                                                \
+        scratch[k + 0] = ARG_F16(g_f16[k + 0]);                                                     \
+        scratch[k + 1] = ARG_F16(g_f16[k + 1]);                                                     \
+    }                                                                                               \
+    if (k < n_rows) {                                                                               \
         scratch[k] = ARG_F16(g_f16[k]);                                                             \
     }                                                                                               \
     hmx_glu_sig_apply_strip_f16##SFX(dst_ptr, dst_stride, scratch, g_f16, u_f16, n_rows);           \
