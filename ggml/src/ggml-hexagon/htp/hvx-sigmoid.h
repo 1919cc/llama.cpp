@@ -304,16 +304,16 @@ static inline void hvx_tanh_f32_aa(uint8_t * restrict dst, const uint8_t * restr
 #define HVX_SIGMOID_RECIP_C4 (0x3113)
 
 static inline HVX_Vector hvx_vec_fast_sigmoid_f16(HVX_Vector x_v) {
+    // Clamp |x| at 10.398 (0x4933) so y = 15360 = 0x3C00 and 0x3C00 - t lands directly in [0, 1] without post-scaling.
     const HVX_Vector a   = Q6_V_vand_VV(x_v, Q6_Vh_vsplat_R(0x7FFF));
-    const HVX_Vector z   = Q6_Vuh_vmin_VuhVuh(a, Q6_Vh_vsplat_R(0x4C50));  // min(|x|, 17.25) so e underflows to exact 0 in fp16
+    const HVX_Vector z   = Q6_Vuh_vmin_VuhVuh(a, Q6_Vh_vsplat_R(0x4933));
     const HVX_Vector y   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z, Q6_Vh_vsplat_R(0x65C5)));
     const HVX_Vector t   = Q6_Vh_equals_Vhf_rnd(y);
     const HVX_Vector rho = Q6_V_vand_VV(t, Q6_Vh_vsplat_R(0x03FF));
     const HVX_Vector r15 = Q6_Vh_vasl_VhR(rho, 5);
     HVX_Vector       rp  = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(r15, HVX_EXP2_FIXED_G2_PAIR), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1));
     rp                   = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, r15), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0));
-    const HVX_Vector b   = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x6400), t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, rho));
-    const HVX_Vector e   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b, Q6_Vh_vsplat_R(0x1400)));
+    const HVX_Vector e   = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x3C00), t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, rho));
     const HVX_Vector tc  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e, Q6_Vh_vsplat_R(0xB800)));
 
     HVX_Vector p = Q6_Vqf16_vmpy_VhfVhf(tc, Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C4));
@@ -333,13 +333,12 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f16(HVX_Vector x_v) {
 
 static inline HVX_VectorPair hvx_vec_fast_sigmoid_f16_pair(HVX_Vector x0, HVX_Vector x1) {
     const HVX_Vector em_mask = Q6_Vh_vsplat_R(0x7FFF);
-    const HVX_Vector v_clamp = Q6_Vh_vsplat_R(0x4C50);  // min(|x|, 17.25) so e underflows to exact 0 in fp16
+    const HVX_Vector v_clamp = Q6_Vh_vsplat_R(0x4933);  // min(|x|, 10.398) so 0x3C00 - t lands directly in [0, 1]
     const HVX_Vector v_scale = Q6_Vh_vsplat_R(0x65C5);
     const HVX_Vector v_frac  = Q6_Vh_vsplat_R(0x03FF);
     const HVX_Vector v_g1    = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1);
     const HVX_Vector v_g0    = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0);
-    const HVX_Vector v_base  = Q6_Vh_vsplat_R(0x6400);
-    const HVX_Vector v_last  = Q6_Vh_vsplat_R(0x1400);
+    const HVX_Vector v_base  = Q6_Vh_vsplat_R(0x3C00);
     const HVX_Vector v_nhalf = Q6_Vh_vsplat_R(0xB800);
 
     const HVX_Vector z0 = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x0, em_mask), v_clamp);
@@ -358,10 +357,8 @@ static inline HVX_VectorPair hvx_vec_fast_sigmoid_f16_pair(HVX_Vector x0, HVX_Ve
     rp0            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, r15_0), v_g0);
     rp1            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, r15_1), v_g0);
 
-    const HVX_Vector b0 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, rho0));
-    const HVX_Vector b1 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, rho1));
-    const HVX_Vector e0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b0, v_last));
-    const HVX_Vector e1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b1, v_last));
+    const HVX_Vector e0 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, rho0));
+    const HVX_Vector e1 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, rho1));
     const HVX_Vector tc0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e0, v_nhalf));
     const HVX_Vector tc1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e1, v_nhalf));
 
@@ -490,13 +487,12 @@ static inline HVX_Vector hvx_vec_tanh_f16(HVX_Vector x) {
 static inline HVX_VectorPair hvx_vec_tanh_f16_pair(HVX_Vector x0, HVX_Vector x1) {
     const HVX_Vector sign_mask = Q6_Vh_vsplat_R(0x8000);
     const HVX_Vector em_mask   = Q6_Vh_vsplat_R(0x7FFF);
-    const HVX_Vector v_clamp   = Q6_Vh_vsplat_R(0x4850); // min(|x|, 8.625) so 2|x| <= 17.25
+    const HVX_Vector v_clamp   = Q6_Vh_vsplat_R(0x4533); // min(|x|, 5.199) so 2|x| <= 10.398 and 0x3C00 - t lands in [0, 1]
     const HVX_Vector v_scale   = Q6_Vh_vsplat_R(0x69C5); // 2 * log2(e) * 1024
     const HVX_Vector v_frac    = Q6_Vh_vsplat_R(0x03FF);
     const HVX_Vector v_g1      = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1);
     const HVX_Vector v_g0      = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0);
-    const HVX_Vector v_base    = Q6_Vh_vsplat_R(0x6400);
-    const HVX_Vector v_last    = Q6_Vh_vsplat_R(0x1400);
+    const HVX_Vector v_base    = Q6_Vh_vsplat_R(0x3C00);
     const HVX_Vector v_nhalf   = Q6_Vh_vsplat_R(0xB800);
 
     const HVX_Vector s0 = Q6_V_vand_VV(x0, sign_mask);
@@ -517,10 +513,8 @@ static inline HVX_VectorPair hvx_vec_tanh_f16_pair(HVX_Vector x0, HVX_Vector x1)
     rp0            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, r15_0), v_g0);
     rp1            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, r15_1), v_g0);
 
-    const HVX_Vector b0 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, rho0));
-    const HVX_Vector b1 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, rho1));
-    const HVX_Vector e0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b0, v_last));
-    const HVX_Vector e1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b1, v_last));
+    const HVX_Vector e0 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, rho0));
+    const HVX_Vector e1 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, rho1));
     const HVX_Vector tc0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e0, v_nhalf));
     const HVX_Vector tc1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e1, v_nhalf));
 
