@@ -691,13 +691,11 @@ static inline HVX_Vector fa_madd_f16_f16(HVX_Vector a, HVX_Vector b, HVX_Vector 
 }
 
 static inline HVX_Vector fa_exp2_pos_f16(HVX_Vector d_pos) {
-    // d_pos >= +0.0 (including -0.0): skip sign-bit clear; clamp at 15.0 (0x4B80) so 0x3C00 - t lands in [0, 1].
+    // d_pos >= +0.0 (including -0.0): clamp at 15.0 (0x4B80); degree-2 minimax in fp16 bits (monotonic, 1.0 at 0, 0.0 at 15).
     const HVX_Vector z   = Q6_Vhf_vmin_VhfVhf(d_pos, Q6_Vh_vsplat_R(0x4B80));
     const HVX_Vector t   = Q6_Vh_equals_Vhf_rnd(Q6_Vh_vadd_VhVh(z, Q6_Vh_vsplat_R(0x2800)));
     const HVX_Vector rho = Q6_V_vand_VV(t, Q6_Vh_vsplat_R(0x03FF));
-    const HVX_Vector r15 = Q6_Vh_vasl_VhR(rho, 5);
-    HVX_Vector       r   = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(r15, HVX_EXP2_FIXED_G2_PAIR), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1));
-    r                    = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(r, r15), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0));
+    const HVX_Vector r   = Q6_Vh_vmpyiacc_VhVhRb(Q6_Vh_vsplat_R(-11220), rho, 0x0b0b0b0b);
     return Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x3C00), t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(r, rho));
 }
 
