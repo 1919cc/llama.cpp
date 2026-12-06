@@ -2801,10 +2801,11 @@ static __attribute__((noinline)) void gdn_build_inv_l_blocks(
     __fp16 * restrict neg_a11_tile,
     HVX_Vector * restrict a_rows_vtcm
 ) {
-    // Keep interleaved (l00, l11) and beta_u16 in L1-cached stack to avoid scalar VTCM loads in inversion
-    uint32_t l_pair_buf[1024 + 32] __attribute__((aligned(128)));
+    (void) a_rows_vtcm;
+    // Keep interleaved (l00, l11), beta_u16, and a_pair in L1-cached stack to avoid VTCM traffic during inversion
+    uint32_t   l_pair_buf[1024 + 32] __attribute__((aligned(128)));
+    HVX_Vector a_pair[32]            __attribute__((aligned(128)));
 
-    HVX_Vector * restrict a_pair     = a_rows_vtcm;
     HVX_Vector * restrict p_lpair    = (HVX_Vector *) l_pair_buf;
     uint16_t * restrict   beta_u16   = (uint16_t *) (l_pair_buf + 1024);
     HVX_Vector * restrict p_l10_tile = (HVX_Vector *) l10_tile;
