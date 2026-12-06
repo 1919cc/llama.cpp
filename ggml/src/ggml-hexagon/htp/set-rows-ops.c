@@ -60,10 +60,15 @@ struct set_rows_context {
     set_rows_compute_fn_t compute;
     uint8_t * vtcm_base;
     const void * src1_data;
+    size_t   zc_slot_bytes;
+    size_t   in_half_bytes;
+    size_t   out_half_bytes;
     uint32_t task_start;
     uint32_t tasks;
     uint32_t tasks_per_hvx;
+    uint32_t max_batch;
     bool     is_i32;
+    bool     zero_copy;
 };
 
 static __attribute__((noinline)) void set_rows_row_f32_f32(void * restrict dst, const void * restrict src, uint32_t n) {
@@ -98,6 +103,14 @@ static __attribute__((noinline)) void set_rows_row_q4_0_f16(void * restrict dst,
     hvx_quantize_row_q4_0_f16(dst, (const __fp16 *) src, n);
 }
 
+struct set_rows_batch {
+    uint32_t row;
+    uint32_t ci02;
+    uint32_t ci03;
+    uint32_t dst_row;
+    uint32_t count;
+};
+
 struct set_rows_pipe_state {
     dma_addr_t            src0_data;
     uintptr_t             src1_data;
@@ -113,10 +126,11 @@ struct set_rows_pipe_state {
     uint32_t              nb1,  nb2,  nb3;
     uint32_t              src0_row_size;
     uint32_t              dst_row_size;
-    size_t                src0_spad_half;
-    size_t                dst_spad_half;
+    size_t                src0_row_aligned;
+    size_t                dst_row_aligned;
     uint32_t              ir0;
     uint32_t              nrows_per_hvx;
+    uint32_t              max_batch;
     uint32_t              step;
     uint32_t              total_steps;
     uint32_t              ci_step;
@@ -127,23 +141,15 @@ struct set_rows_pipe_state {
     bool                  is_i32;
 };
 
-static bool set_rows_next_task(void * ctx, struct dma_pipe_task * task) {
-    struct set_rows_pipe_state * s = (struct set_rows_pipe_state *) ctx;
-    if (s->step >= s->total_steps) {
-        return false;
-    }
+static inline uint64_t set_rows_read_idx(const struct set_rows_pipe_state * s, uint32_t i) {
+    const uintptr_t addr = s->src1_data + (size_t) i * s->nb10 +
+                           (size_t) s->ci11_base * s->nb11 + (size_t) s->ci12_base * s->nb12;
+    return s->is_i32 ? (uint64_t) *(const int32_t *) addr : (uint64_t) *(const int64_t *) addr;
+}
 
-    const uint32_t  i         = s->ir0 + s->ci_step;
-    const uintptr_t src1_addr = s->src1_data + (size_t) i * s->nb10 + (size_t) s->ci11_base * s->nb11 + (size_t) s->ci12_base * s->nb12;
-    const uint64_t  idx       = s->is_i32 ? (uint64_t) *(const int32_t *) src1_addr : (uint64_t) *(const int64_t *) src1_addr;
-
-    task->row = i;
-    task->off = s->ci02;
-    task->len = s->ci03;
-    task->aux = (idx < (uint64_t) s->ne1) ? (uint32_t) idx : UINT32_MAX;
-
-    s->step++;
-    s->ci_step++;
+static inline void set_rows_advance_cursor(struct set_rows_pipe_state * s, uint32_t count) {
+    s->step    += count;
+    s->ci_step += count;
     if (s->ci_step == s->nrows_per_hvx) {
         s->ci_step = 0;
         s->ci02++;
@@ -160,36 +166,69 @@ static bool set_rows_next_task(void * ctx, struct dma_pipe_task * task) {
             }
         }
     }
-    return true;
 }
 
-static void set_rows_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
-    struct set_rows_pipe_state * s = (struct set_rows_pipe_state *) ctx;
-    if (task->aux >= s->ne1) {
-        dma_queue_push(dma_q, dma_make_data(in_spad, 0), 0, 0, 0, 0);
-        return;
+static bool set_rows_next_batch(struct set_rows_pipe_state * s, struct set_rows_batch * b) {
+    while (s->step < s->total_steps) {
+        const uint32_t i0   = s->ir0 + s->ci_step;
+        const uint64_t idx0 = set_rows_read_idx(s, i0);
+        if (idx0 >= (uint64_t) s->ne1) {
+            set_rows_advance_cursor(s, 1);
+            continue;
+        }
+
+        const uint32_t rem   = s->nrows_per_hvx - s->ci_step;
+        const uint32_t limit = MIN(rem, s->max_batch);
+        uint32_t       count = 1;
+        while (count < limit) {
+            const uint64_t idx = set_rows_read_idx(s, i0 + count);
+            if (idx != idx0 + count || idx >= (uint64_t) s->ne1) {
+                break;
+            }
+            count++;
+        }
+
+        b->row     = i0;
+        b->ci02    = s->ci02;
+        b->ci03    = s->ci03;
+        b->dst_row = (uint32_t) idx0;
+        b->count   = count;
+        set_rows_advance_cursor(s, count);
+        return true;
     }
-    const dma_addr_t src0_addr = s->src0_data + (size_t) task->row * s->nb01 + (size_t) task->off * s->nb02 + (size_t) task->len * s->nb03;
+    return false;
+}
+
+static inline void set_rows_zc_push_in(dma_queue * dma_q, const struct set_rows_pipe_state * s,
+                                       const struct set_rows_batch * b, void * spad) {
+    const dma_addr_t src0_addr = s->src0_data + (size_t) b->row * s->nb01 +
+                                 (size_t) b->ci02 * s->nb02 + (size_t) b->ci03 * s->nb03;
+    dma_queue_push(dma_q, dma_make_data(spad, src0_addr),
+                   s->src0_row_size, s->nb01, s->src0_row_size, b->count);
+}
+
+static inline void set_rows_zc_push_out(dma_queue * dma_q, const struct set_rows_pipe_state * s,
+                                        const struct set_rows_batch * b, void * spad) {
+    const dma_addr_t dst_addr = s->dst_data + (size_t) b->dst_row * s->nb1 +
+                                (size_t) b->ci02 * s->nb2 + (size_t) b->ci03 * s->nb3;
+    dma_queue_push(dma_q, dma_make_data(dst_addr, spad),
+                   s->nb1, s->src0_row_size, s->src0_row_size, b->count);
+}
+
+static inline void set_rows_conv_push_in(dma_queue * dma_q, const struct set_rows_pipe_state * s,
+                                         const struct set_rows_batch * b, void * in_spad) {
+    const dma_addr_t src0_addr = s->src0_data + (size_t) b->row * s->nb01 +
+                                 (size_t) b->ci02 * s->nb02 + (size_t) b->ci03 * s->nb03;
     dma_queue_push(dma_q, dma_make_data(in_spad, src0_addr),
-                   s->src0_spad_half, s->src0_row_size, s->src0_row_size, 1);
+                   s->src0_row_aligned, s->nb01, s->src0_row_size, b->count);
 }
 
-static void set_rows_pipe_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
-    struct set_rows_pipe_state * s = (struct set_rows_pipe_state *) ctx;
-    if (task->aux < s->ne1) {
-        s->compute(out_spad, in_spad, s->ne00);
-    }
-}
-
-static void set_rows_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
-    struct set_rows_pipe_state * s = (struct set_rows_pipe_state *) ctx;
-    if (task->aux >= s->ne1) {
-        dma_queue_push(dma_q, dma_make_data(0, out_spad), 0, 0, 0, 0);
-        return;
-    }
-    const dma_addr_t dst_addr = s->dst_data + (size_t) task->aux * s->nb1 + (size_t) task->off * s->nb2 + (size_t) task->len * s->nb3;
+static inline void set_rows_conv_push_out(dma_queue * dma_q, const struct set_rows_pipe_state * s,
+                                          const struct set_rows_batch * b, void * out_spad) {
+    const dma_addr_t dst_addr = s->dst_data + (size_t) b->dst_row * s->nb1 +
+                                (size_t) b->ci02 * s->nb2 + (size_t) b->ci03 * s->nb3;
     dma_queue_push(dma_q, dma_make_data(dst_addr, out_spad),
-                   s->dst_row_size, s->dst_spad_half, s->dst_row_size, 1);
+                   s->nb1, s->dst_row_aligned, s->dst_row_size, b->count);
 }
 
 static void set_rows_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -205,46 +244,117 @@ static void set_rows_thread(const htp_thread_t * th, unsigned int nth, unsigned 
     }
     const uint32_t ir1 = MIN(ir0 + dr, srctx->task_start + srctx->tasks);
 
-    const struct htp_set_rows_vtcm_layout * vtcm_layout = &srctx->vtcm_layout;
-    uint8_t * vtcm_src0 = VTCM_LAYOUT_PTR(uint8_t, srctx->vtcm_base, vtcm_layout->off_src0) + ith * vtcm_layout->src0_bytes_per_hvx;
-    uint8_t * vtcm_dst  = VTCM_LAYOUT_PTR(uint8_t, srctx->vtcm_base, vtcm_layout->off_dst)  + ith * vtcm_layout->dst_bytes_per_hvx;
-    void *    in_buf[2]  = { vtcm_src0, vtcm_src0 + vtcm_layout->src0_spad_half_size };
-    void *    out_buf[2] = { vtcm_dst,  vtcm_dst  + vtcm_layout->dst_spad_half_size };
-
     const uint32_t nrows_per_hvx = ir1 - ir0;
     const uint32_t idx_elem_size = srctx->is_i32 ? sizeof(int32_t) : sizeof(int64_t);
 
     struct set_rows_pipe_state s = {
-        .src0_data      = octx->src[0]->data,
-        .src1_data      = (uintptr_t) srctx->src1_data,
-        .dst_data       = octx->dst->data,
-        .compute        = srctx->compute,
-        .ne00           = ne00,
-        .ne02           = ne02,
-        .ne1            = ne1,
-        .ne11           = ne11,
-        .ne12           = ne12,
+        .src0_data        = octx->src[0]->data,
+        .src1_data        = (uintptr_t) srctx->src1_data,
+        .dst_data         = octx->dst->data,
+        .compute          = srctx->compute,
+        .ne00             = ne00,
+        .ne02             = ne02,
+        .ne1              = ne1,
+        .ne11             = ne11,
+        .ne12             = ne12,
         .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb10 = idx_elem_size, .nb11 = ne10 * idx_elem_size, .nb12 = ne10 * ne11 * idx_elem_size,
         .nb1  = nb1,  .nb2  = nb2,  .nb3  = nb3,
-        .src0_row_size  = htp_tensor_get_row_size(octx->src[0]->type, ne00),
-        .dst_row_size   = htp_tensor_get_row_size(octx->dst->type, ne00),
-        .src0_spad_half = vtcm_layout->src0_spad_half_size,
-        .dst_spad_half  = vtcm_layout->dst_spad_half_size,
-        .ir0            = ir0,
-        .nrows_per_hvx  = nrows_per_hvx,
-        .step           = 0,
-        .total_steps    = ne03 * ne02 * nrows_per_hvx,
-        .ci_step        = 0,
-        .ci02           = 0,
-        .ci03           = 0,
-        .ci11_base      = 0,
-        .ci12_base      = 0,
-        .is_i32         = srctx->is_i32,
+        .src0_row_size    = htp_tensor_get_row_size(octx->src[0]->type, ne00),
+        .dst_row_size     = htp_tensor_get_row_size(octx->dst->type, ne00),
+        .src0_row_aligned = srctx->vtcm_layout.src0_spad_half_size,
+        .dst_row_aligned  = srctx->vtcm_layout.dst_spad_half_size,
+        .ir0              = ir0,
+        .nrows_per_hvx    = nrows_per_hvx,
+        .max_batch        = srctx->max_batch,
+        .step             = 0,
+        .total_steps      = ne03 * ne02 * nrows_per_hvx,
+        .ci_step          = 0,
+        .ci02             = 0,
+        .ci03             = 0,
+        .ci11_base        = 0,
+        .ci12_base        = 0,
+        .is_i32           = srctx->is_i32,
     };
 
-    dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
-                    set_rows_next_task, set_rows_push_in, set_rows_pipe_compute, set_rows_push_out);
+    if (srctx->zero_copy) {
+        // 3-buffer ring overlaps load(k+1), store(k), and load(k+2) without VTCM copy.
+        uint8_t * base   = srctx->vtcm_base + (size_t) ith * 3u * srctx->zc_slot_bytes;
+        void *    buf[3] = { base, base + srctx->zc_slot_bytes, base + 2u * srctx->zc_slot_bytes };
+        struct set_rows_batch t[3];
+        uint32_t head = 0, tail = 0;
+
+        for (uint32_t b = 0; b < 2; ++b) {
+            if (!set_rows_next_batch(&s, &t[tail])) {
+                break;
+            }
+            set_rows_zc_push_in(th->dma_q, &s, &t[tail], buf[tail]);
+            tail++;
+        }
+
+        uint32_t head_slot = 0;
+        uint32_t tail_slot = (tail == 3u) ? 0u : tail;
+        while (head != tail) {
+            const struct set_rows_batch cur = t[head_slot];
+            void * spad = (void *) (uintptr_t) dma_queue_pop(th->dma_q).dst;
+            set_rows_zc_push_out(th->dma_q, &s, &cur, spad);
+
+            if (head > 0) {
+                dma_queue_pop(th->dma_q);
+            }
+            head++;
+            head_slot = (head_slot + 1u == 3u) ? 0u : (head_slot + 1u);
+
+            if (set_rows_next_batch(&s, &t[tail_slot])) {
+                set_rows_zc_push_in(th->dma_q, &s, &t[tail_slot], buf[tail_slot]);
+                tail++;
+                tail_slot = (tail_slot + 1u == 3u) ? 0u : (tail_slot + 1u);
+            }
+        }
+        dma_queue_flush(th->dma_q);
+        return;
+    }
+
+    const size_t in_per_hvx  = 2u * srctx->in_half_bytes;
+    const size_t out_per_hvx = 2u * srctx->out_half_bytes;
+    uint8_t * vtcm_src0 = srctx->vtcm_base + (size_t) ith * in_per_hvx;
+    uint8_t * vtcm_dst  = srctx->vtcm_base + (size_t) octx->n_hvx * in_per_hvx + (size_t) ith * out_per_hvx;
+    void *    in_buf[2]  = { vtcm_src0, vtcm_src0 + srctx->in_half_bytes };
+    void *    out_buf[2] = { vtcm_dst,  vtcm_dst  + srctx->out_half_bytes };
+
+    struct set_rows_batch t[2];
+    uint32_t head = 0, tail = 0;
+    for (uint32_t b = 0; b < 2; ++b) {
+        if (!set_rows_next_batch(&s, &t[tail & 1u])) {
+            break;
+        }
+        dma_queue_push(th->dma_q, dma_make_data(0, out_buf[b]), 0, 0, 0, 0);
+        set_rows_conv_push_in(th->dma_q, &s, &t[tail & 1u], in_buf[b]);
+        tail++;
+    }
+
+    while (head != tail) {
+        const struct set_rows_batch cur = t[head & 1u];
+        head++;
+
+        uint8_t * out_spad = (uint8_t *) (uintptr_t) dma_queue_pop(th->dma_q).src;
+        uint8_t * in_spad  = (uint8_t *) (uintptr_t) dma_queue_pop(th->dma_q).dst;
+
+        htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_COMP, (uint16_t) cur.row);
+        for (uint32_t r = 0; r < cur.count; ++r) {
+            s.compute(out_spad + (size_t) r * s.dst_row_aligned,
+                      in_spad  + (size_t) r * s.src0_row_aligned, s.ne00);
+        }
+        htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HVX_COMP, (uint16_t) cur.row);
+
+        set_rows_conv_push_out(th->dma_q, &s, &cur, out_spad);
+
+        if (set_rows_next_batch(&s, &t[tail & 1u])) {
+            set_rows_conv_push_in(th->dma_q, &s, &t[tail & 1u], in_spad);
+            tail++;
+        }
+    }
+    dma_queue_flush(th->dma_q);
 }
 
 int op_set_rows(struct htp_ops_context * octx) {
@@ -281,8 +391,40 @@ int op_set_rows(struct htp_ops_context * octx) {
     htp_set_rows_vtcm_layout_build(&srctx.vtcm_layout, octx->src[0]->type, octx->dst->type, ne00, n_hvx);
     srctx.vtcm_base = (uint8_t *)octx->ctx->vtcm_base;
 
-    srctx.is_i32  = (octx->src[1]->type == HTP_TYPE_I32);
-    srctx.compute = NULL;
+    srctx.is_i32         = (octx->src[1]->type == HTP_TYPE_I32);
+    srctx.compute        = NULL;
+    srctx.zero_copy      = false;
+    srctx.zc_slot_bytes  = 0;
+    srctx.in_half_bytes  = srctx.vtcm_layout.src0_spad_half_size;
+    srctx.out_half_bytes = srctx.vtcm_layout.dst_spad_half_size;
+    srctx.max_batch      = 1;
+
+    const size_t   vtcm_avail    = octx->ctx->vtcm_size;
+    const uint32_t src0_row_size = htp_tensor_get_row_size(octx->src[0]->type, ne00);
+    const uint32_t row_cap       = MAX(1u, srctx.tasks_per_hvx);
+
+    if (octx->src[0]->type == octx->dst->type && src0_row_size > 0) {
+        const size_t max_slot_bytes = (vtcm_avail / (3u * (size_t) n_hvx)) & ~(size_t) 255u;
+        uint32_t     batch          = MIN(64u, MIN(row_cap, (uint32_t) (max_slot_bytes / src0_row_size)));
+        while (batch > 0 && 3u * (size_t) n_hvx * hex_round_up((size_t) batch * src0_row_size, 256) > vtcm_avail) {
+            batch--;
+        }
+        if (batch >= 1) {
+            srctx.zero_copy     = true;
+            srctx.max_batch     = batch;
+            srctx.zc_slot_bytes = hex_round_up((size_t) batch * src0_row_size, 256);
+        }
+    }
+
+    if (!srctx.zero_copy) {
+        const size_t pair_row_bytes = srctx.vtcm_layout.src0_spad_half_size + srctx.vtcm_layout.dst_spad_half_size;
+        const size_t avail_per_half = vtcm_avail / (2u * (size_t) n_hvx);
+        uint32_t     batch          = (pair_row_bytes > 0) ? (uint32_t) (avail_per_half / pair_row_bytes) : 1u;
+        batch                       = MAX(1u, MIN(32u, MIN(row_cap, batch)));
+        srctx.max_batch             = batch;
+        srctx.in_half_bytes         = (size_t) batch * srctx.vtcm_layout.src0_spad_half_size;
+        srctx.out_half_bytes        = (size_t) batch * srctx.vtcm_layout.dst_spad_half_size;
+    }
 
     if (octx->src[0]->type == HTP_TYPE_F32) {
         switch (octx->dst->type) {
