@@ -94,7 +94,12 @@ static void dma_proxy_thread(void * arg) {
         }
 
         FARF(HIGH, "dma-proxy-thread: sleeping");
-        qurt_futex_wait(&p->seqn, prev_seqn);
+        atomic_store_explicit(&p->sleeping, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&p->seqn, memory_order_seq_cst) == prev_seqn &&
+            !atomic_load_explicit(&p->killed, memory_order_acquire)) {
+            qurt_futex_wait(&p->seqn, prev_seqn);
+        }
+        atomic_store_explicit(&p->sleeping, 0, memory_order_relaxed);
         poll_cnt = DMA_PROXY_POLL_COUNT;
     }
 
@@ -131,6 +136,7 @@ dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma
     atomic_init(&p->idx_write, 0);
     atomic_init(&p->idx_done,  0);
     atomic_init(&p->seqn,      0);
+    atomic_init(&p->sleeping,  0);
     atomic_init(&p->killed,    false);
 
     p->desc = (struct dma_proxy_desc *) block;

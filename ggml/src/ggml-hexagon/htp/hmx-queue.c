@@ -89,7 +89,11 @@ static void hmx_queue_thread(void * arg) {
                 continue;
             }
             FARF(HIGH, "hmx-queue-thread: sleeping");
-            qurt_futex_wait(&q->seqn, prev_seqn);
+            atomic_store_explicit(&q->sleeping, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&q->seqn, memory_order_seq_cst) == prev_seqn) {
+                qurt_futex_wait(&q->seqn, prev_seqn);
+            }
+            atomic_store_explicit(&q->sleeping, 0, memory_order_relaxed);
             poll_cnt = HMX_QUEUE_POLL_COUNT;
             continue;
         }
@@ -134,6 +138,7 @@ hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uin
     atomic_init(&q->idx_write, 0);
     atomic_init(&q->idx_read,  0);
     atomic_init(&q->seqn,      0);
+    atomic_init(&q->sleeping,  0);
 
     q->desc = (struct hmx_queue_desc *) block;
     block += size_desc;

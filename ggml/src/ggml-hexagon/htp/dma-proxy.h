@@ -43,6 +43,7 @@ struct dma_proxy_s {
     atomic_bool             killed;
 
     atomic_uint             idx_done __attribute__((aligned(HEX_L2_LINE_SIZE))); // monotonic, updated by consumer
+    atomic_uint             sleeping; // consumer sleep flag for futex wake elision
     uint32_t                idx_submit; // monotonic, private to consumer
 
     qurt_thread_t           thread;
@@ -77,10 +78,12 @@ static inline bool dma_proxy_push(dma_proxy_t p, dma_data ddata, size_t dst_stri
 
     atomic_store_explicit(&p->idx_write, iw + 1, memory_order_release);
 
-    // wake up proxy thread
+    // Publish seqn with seq_cst before checking sleeping (Dekker pair with consumer).
     unsigned int seqn = atomic_load_explicit(&p->seqn, memory_order_relaxed) + 1;
-    atomic_store_explicit(&p->seqn, seqn, memory_order_release);
-    qurt_futex_wake(&p->seqn, 1);
+    atomic_store_explicit(&p->seqn, seqn, memory_order_seq_cst);
+    if (atomic_load_explicit(&p->sleeping, memory_order_relaxed) != 0) {
+        qurt_futex_wake(&p->seqn, 1);
+    }
 
     return true;
 }
