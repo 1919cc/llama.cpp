@@ -2448,17 +2448,18 @@ static void gdn_hmx_delta_worker(const htp_thread_t * th, void * data) {
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     const size_t   dot_stride = 2u * HMX_FP16_TILE_N_ELMS;
-    // Write delta_tiles in col-major order [c][r] so O_INTRA reads in place
+    // Write delta_tiles in col-major order [c][r] so O_INTRA reads in place.
+    // inv_row_tiles[0,1] is strictly zero (lower-triangular), so r == 0 only needs dot tile 0.
     for (uint32_t h = 0; h < bctx->n_batch; ++h) {
         const struct htp_gdn_head_ptrs * head = &bctx->heads[h];
-        for (uint32_t r = 0; r < 2u; ++r) {
-            const __fp16 * r_tiles = head->inv_row_tiles + r * dot_stride;
-            const __fp16 * c_tiles = head->v_prime_col_tiles;
-            for (uint32_t c = 0; c < n_sv_tiles; ++c) {
-                __fp16 * o_tile = head->delta_tiles + (c * 2u + r) * HMX_FP16_TILE_N_ELMS;
-                hmx_fa_qk_dot_tile(r_tiles, c_tiles, o_tile, 2u);
-                c_tiles += dot_stride;
-            }
+        const __fp16 * inv_r0 = head->inv_row_tiles + 0u * dot_stride;
+        const __fp16 * inv_r1 = head->inv_row_tiles + 1u * dot_stride;
+        const __fp16 * c_tiles = head->v_prime_col_tiles;
+        for (uint32_t c = 0; c < n_sv_tiles; ++c) {
+            __fp16 * o_tile = head->delta_tiles + (c * 2u) * HMX_FP16_TILE_N_ELMS;
+            hmx_fa_qk_dot_tile(inv_r0, c_tiles, o_tile + 0u * HMX_FP16_TILE_N_ELMS, 1u);
+            hmx_fa_qk_dot_tile(inv_r1, c_tiles, o_tile + 1u * HMX_FP16_TILE_N_ELMS, 2u);
+            c_tiles += dot_stride;
         }
     }
 }
@@ -2791,7 +2792,6 @@ static __attribute__((noinline)) void gdn_build_inv_l_blocks(
     HVX_Vector * restrict p_l10_tile = (HVX_Vector *) l10_tile;
 
     HVX_Vector * restrict tile00    = (HVX_Vector *) (inv_row_tiles + 0 * HMX_FP16_TILE_N_ELMS);
-    HVX_Vector * restrict tile01    = (HVX_Vector *) (inv_row_tiles + 1 * HMX_FP16_TILE_N_ELMS);
     HVX_Vector * restrict tile11    = (HVX_Vector *) (inv_row_tiles + 3 * HMX_FP16_TILE_N_ELMS);
     HVX_Vector * restrict p_neg_a11 = (HVX_Vector *) neg_a11_tile;
 
@@ -2800,10 +2800,6 @@ static __attribute__((noinline)) void gdn_build_inv_l_blocks(
     const HVX_Vector * restrict kk11 = (const HVX_Vector *) (kk_tiles + 3 * HMX_FP16_TILE_N_ELMS);
 
     hvx_vmem(beta_u16) = hvx_vec_f32_to_f16(hvx_vmem(beta + 0), hvx_vmem(beta + 32));
-
-    for (uint32_t r = 0; r < 16; ++r) {
-        tile01[r] = Q6_V_vzero();
-    }
 
     {
         const uint32_t * restrict   beta_u32 = (const uint32_t *) beta_u16;

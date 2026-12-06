@@ -2737,6 +2737,7 @@ typedef struct {
     struct fastdiv_values     thread_div;
     bool                      can_skip_block;
     uint8_t                   thread_active[HTP_MAX_NHVX];
+    uint64_t                  thread_active_mask[HTP_MAX_NHVX];
 } fa_softmax_args_t;
 
 static inline HVX_Vector fa_quad_reduce_max_4(HVX_Vector vmax0, HVX_Vector vmax1, HVX_Vector vmax2, HVX_Vector vmax3) {
@@ -3823,6 +3824,7 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
 
     const bool       can_skip      = args->can_skip_block;
     bool             thread_active = false;
+    uint64_t         active_mask   = 0ULL;
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
         const size_t t0     = r_vec_idx * 2u;
@@ -3831,9 +3833,6 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
         uint32_t     cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
 
         if (cmask0 == 0u && cmask1 == 0u) {
-            if (n_row_vec_cnt > 1u || !can_skip) {
-                fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
-            }
             continue;
         }
         // Normalize full-active tile masks to ~0u so softmax helpers take the branch-free counted loop
@@ -3848,7 +3847,8 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
         *(HVX_Vector *) m_new_l1     = v_m_prev;
         *(HVX_Vector *) &rsum_l1[0]  = Q6_V_vzero();
         *(HVX_Vector *) &rsum_l1[32] = Q6_V_vzero();
-        bool group_active            = false;
+        bool t0_active               = false;
+        bool t1_active               = false;
 
         for (uint32_t r_vec_off = 0u; r_vec_off < 64u; r_vec_off += 4u) {
             const uint32_t r = (uint32_t) (r_vec_idx * 64u) + r_vec_off;
@@ -3889,7 +3889,11 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
                 }
             }
 
-            group_active = true;
+            if (r_vec_off < 32u) {
+                t0_active = true;
+            } else {
+                t1_active = true;
+            }
             const HVX_Vector m4_new_hf = Q6_Vhf_vmax_VhfVhf(m4_prev, m4_s_hf);
 
             const uint32_t       m_off = r_vec_off * (uint32_t) sizeof(uint16_t);
@@ -3904,16 +3908,23 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
             Q6_vmem_QRIV(q_rsum, &rsum_l1[r_vec_off & ~31u], Q6_V_vlalign_VVR(rsum4_sf, rsum4_sf, rsum_off));
         }
 
-        if (group_active) {
+        if (t0_active || t1_active) {
             thread_active = true;
+            if (t0_active && t0 < 64u) {
+                active_mask |= (1ULL << t0);
+            }
+            if (t1_active && t1 < 64u) {
+                active_mask |= (1ULL << t1);
+            }
             fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1, r_vec_idx, args->n_row_tiles);
-        } else if (n_row_vec_cnt > 1u || !can_skip) {
+        } else if (t1 >= 64u && (n_row_vec_cnt > 1u || !can_skip)) {
             fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
         }
     }
     if (thread_active) {
         args->thread_active[i] = 1u;
     }
+    args->thread_active_mask[i] = active_mask;
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
 }
 
@@ -3965,6 +3976,7 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
 
     const bool       can_skip      = args->can_skip_block;
     bool             thread_active = false;
+    uint64_t         active_mask   = 0ULL;
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
         const size_t t0     = r_vec_idx * 2u;
@@ -3973,9 +3985,6 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
         uint32_t     cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
 
         if (cmask0 == 0u && cmask1 == 0u) {
-            if (n_row_vec_cnt > 1u || !can_skip) {
-                fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
-            }
             continue;
         }
         // Normalize full-active tile masks to ~0u so softmax helpers take the branch-free counted loop
@@ -3990,7 +3999,8 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
         *(HVX_Vector *) m_new_l1     = v_m_prev;
         *(HVX_Vector *) &rsum_l1[0]  = Q6_V_vzero();
         *(HVX_Vector *) &rsum_l1[32] = Q6_V_vzero();
-        bool group_active            = false;
+        bool t0_active               = false;
+        bool t1_active               = false;
 
         for (uint32_t r_vec_off = 0u; r_vec_off < 64u; r_vec_off += 4u) {
             const uint32_t r = (uint32_t) (r_vec_idx * 64u) + r_vec_off;
@@ -4097,7 +4107,11 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
                     : fa_softmax_quad_exp_sum(rb0, rb1, rb2, rb3, p_st_base, r1_half, kv_rows, cmask, m4_new_hf);
             }
 
-            group_active = true;
+            if (r_vec_off < 32u) {
+                t0_active = true;
+            } else {
+                t1_active = true;
+            }
             const uint32_t       m_off = r_vec_off * (uint32_t) sizeof(uint16_t);
             const HVX_VectorPred q_m   = Q6_Q_and_QQ(Q6_Q_not_Q(Q6_Q_vsetq_R(m_off)), Q6_Q_vsetq2_R(m_off + 8u));
             Q6_vmem_QRIV(q_m, m_new_l1, Q6_V_vlalign_VVR(m4_new_hf, m4_new_hf, m_off));
@@ -4107,16 +4121,23 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
             Q6_vmem_QRIV(q_rsum, &rsum_l1[r_vec_off & ~31u], Q6_V_vlalign_VVR(rsum4_sf, rsum4_sf, rsum_off));
         }
 
-        if (group_active) {
+        if (t0_active || t1_active) {
             thread_active = true;
+            if (t0_active && t0 < 64u) {
+                active_mask |= (1ULL << t0);
+            }
+            if (t1_active && t1 < 64u) {
+                active_mask |= (1ULL << t1);
+            }
             fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1, r_vec_idx, args->n_row_tiles);
-        } else if (n_row_vec_cnt > 1u || !can_skip) {
+        } else if (t1 >= 64u && (n_row_vec_cnt > 1u || !can_skip)) {
             fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
         }
     }
     if (thread_active) {
         args->thread_active[i] = 1u;
     }
+    args->thread_active_mask[i] = active_mask;
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
 }
 
@@ -5298,18 +5319,19 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
 }
 
 typedef struct {
-    __fp16 *         o_curr;
-    const __fp16 *   o_prev;
+    __fp16 *         o_tiles;
     const __fp16 *   p_tiles;
     const __fp16 *   v_tiles;
     const __fp16 *   d_tiles;
     uint8_t *        hmx_scales;
     const uint32_t * tile_cmask;
+    uint64_t         active_row_mask;
     size_t           n_row_tiles;
     size_t           n_col_tiles;
     size_t           n_row_tiles_g_br;
     size_t           n_tiles_per_bc;
     size_t           DV;
+    bool             is_first;
 } hmx_fa_o_update_job_t;
 
 static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
@@ -5322,9 +5344,10 @@ static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
     const __fp16 * restrict d_tiles          = job->d_tiles;
     const __fp16 * restrict p_tiles          = job->p_tiles;
     const __fp16 * restrict v_tiles          = job->v_tiles;
-    const __fp16 * restrict o_prev           = job->o_prev;
-    __fp16 * restrict o_curr                 = job->o_curr;
+    __fp16 *                o_tiles          = job->o_tiles;
     const uint32_t *        tile_cmask       = job->tile_cmask;
+    const uint64_t          active_row_mask  = job->active_row_mask;
+    const bool              is_first         = job->is_first;
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(DV_tiles > 0);
@@ -5334,42 +5357,64 @@ static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
     const size_t   v_stride  = n_tiles_per_bc * HMX_FP16_TILE_N_ELMS;
     const uint32_t full_mask = (n_col_tiles < 32u) ? ((1u << n_col_tiles) - 1u) : ~0u;
     for (size_t r = 0; r < n_row_tiles; ++r) {
-        const uint32_t cmask      = tile_cmask ? (tile_cmask[r] & full_mask) : full_mask;
-        const __fp16 * d_diag     = d_tiles + r * HMX_FP16_TILE_N_ELMS;
-        const __fp16 * p_tile_in  = p_tiles + (r * n_tiles_per_bc) * HMX_FP16_TILE_N_ELMS;
-        const __fp16 * o_rc       = o_prev + r * HMX_FP16_TILE_N_ELMS;
-        const __fp16 * v_tile_in  = v_tiles;
-        __fp16       * o_tile_out = o_curr + r * HMX_FP16_TILE_N_ELMS;
+        if (r < 64u && !(active_row_mask & (1ULL << r))) {
+            continue;
+        }
+        const uint32_t cmask = tile_cmask ? (tile_cmask[r] & full_mask) : full_mask;
+        if (cmask == 0u) {
+            continue;
+        }
+        const __fp16 * p_tile_in = p_tiles + (r * n_tiles_per_bc) * HMX_FP16_TILE_N_ELMS;
+        __fp16 *       o_rc      = o_tiles + r * HMX_FP16_TILE_N_ELMS;
+        const __fp16 * v_tile_in = v_tiles;
 
+        if (is_first) {
+            if (cmask == full_mask) {
+                if (n_col_tiles <= 32u) {
+                    const uint32_t pv_range = (uint32_t) (n_col_tiles * HMX_FP16_TILE_SIZE - 1u);
+                    for (size_t c = 0; c < DV_tiles; ++c) {
+                        hmx_fa_o_update_tile_first_deep(p_tile_in, v_tile_in, o_rc, pv_range);
+                        o_rc      += o_stride;
+                        v_tile_in += v_stride;
+                    }
+                } else {
+                    for (size_t c = 0; c < DV_tiles; ++c) {
+                        hmx_fa_o_update_tile_first(p_tile_in, v_tile_in, o_rc, n_col_tiles);
+                        o_rc      += o_stride;
+                        v_tile_in += v_stride;
+                    }
+                }
+            } else {
+                for (size_t c = 0; c < DV_tiles; ++c) {
+                    hmx_fa_o_update_tile_first_masked(p_tile_in, v_tile_in, o_rc, n_col_tiles, cmask);
+                    o_rc      += o_stride;
+                    v_tile_in += v_stride;
+                }
+            }
+            continue;
+        }
+
+        const __fp16 * d_diag = d_tiles + r * HMX_FP16_TILE_N_ELMS;
         if (cmask == full_mask) {
             if (n_col_tiles <= 32u) {
                 const uint32_t pv_range = (uint32_t) (n_col_tiles * HMX_FP16_TILE_SIZE - 1u);
                 for (size_t c = 0; c < DV_tiles; ++c) {
-                    hmx_fa_o_update_tile_deep(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, pv_range);
-                    o_rc       += o_stride;
-                    v_tile_in  += v_stride;
-                    o_tile_out += o_stride;
+                    hmx_fa_o_update_tile_deep(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, pv_range);
+                    o_rc      += o_stride;
+                    v_tile_in += v_stride;
                 }
             } else {
                 for (size_t c = 0; c < DV_tiles; ++c) {
-                    hmx_fa_o_update_tile(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, n_col_tiles);
-                    o_rc       += o_stride;
-                    v_tile_in  += v_stride;
-                    o_tile_out += o_stride;
+                    hmx_fa_o_update_tile(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, n_col_tiles);
+                    o_rc      += o_stride;
+                    v_tile_in += v_stride;
                 }
-            }
-        } else if (cmask == 0u) {
-            for (size_t c = 0; c < DV_tiles; ++c) {
-                hmx_fa_o_norm_tile(d_diag, o_rc, o_tile_out);
-                o_rc       += o_stride;
-                o_tile_out += o_stride;
             }
         } else {
             for (size_t c = 0; c < DV_tiles; ++c) {
-                hmx_fa_o_update_tile_masked(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, n_col_tiles, cmask);
-                o_rc       += o_stride;
-                v_tile_in  += v_stride;
-                o_tile_out += o_stride;
+                hmx_fa_o_update_tile_masked(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, n_col_tiles, cmask);
+                o_rc      += o_stride;
+                v_tile_in += v_stride;
             }
         }
     }
@@ -5902,6 +5947,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                     hmx_fa_w8a8_pv_job_t w8a8_pv_job[2];
                     hmx_fa_o_update_job_t ou_job[2];
                     bool block_skip[2] = { false, false };
+                    uint64_t block_active_mask[2] = { ~0ULL, ~0ULL };
                     const bool can_skip_quad = (!factx.is_w8a8 && !factx.has_softcap && factx.max_bias == 0.0f);
 
                     // Prefetch second active block early if there are multiple active blocks
@@ -5975,18 +6021,19 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 w8a8_pv_job[prev_buf].n_dot_tiles    = (uint32_t) prev_ct;
                                 hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_w8a8_pv_worker, &w8a8_pv_job[prev_buf]));
                             } else {
-                                ou_job[prev_buf].o_curr           = o_tile_curr;
-                                ou_job[prev_buf].o_prev           = o_tile_prev;
+                                ou_job[prev_buf].o_tiles          = o_tile_prev;
                                 ou_job[prev_buf].p_tiles          = factx.vtcm_p_tiles[prev_buf];
                                 ou_job[prev_buf].v_tiles          = factx.vtcm_v_tiles[prev_buf];
                                 ou_job[prev_buf].d_tiles          = factx.vtcm_d_tiles[prev_buf];
                                 ou_job[prev_buf].hmx_scales       = factx.vtcm_hmx_scales_id;
                                 ou_job[prev_buf].tile_cmask       = (use_tile_cmask && fa_block_needs_mask(mask, block_all_zero, prev_blk)) ? ddr->tile_mask[prev_blk] : NULL;
+                                ou_job[prev_buf].active_row_mask  = block_active_mask[prev_buf];
                                 ou_job[prev_buf].n_row_tiles      = n_row_tiles;
                                 ou_job[prev_buf].n_col_tiles      = prev_ct;
                                 ou_job[prev_buf].n_row_tiles_g_br = n_row_tiles_g_br;
                                 ou_job[prev_buf].n_tiles_per_bc   = n_tiles_per_bc;
                                 ou_job[prev_buf].DV               = DV_pad;
+                                ou_job[prev_buf].is_first         = (step == 1);
                                 hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job[prev_buf]));
                             }
                         }
@@ -6056,24 +6103,25 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         // Run Softmax on HVX (blocking call)
                         fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
 
-                        bool skip_curr = sargs.can_skip_block;
+                        bool     skip_curr = sargs.can_skip_block;
+                        uint64_t mask_curr = ~0ULL;
                         if (skip_curr) {
+                            mask_curr = 0ULL;
                             for (uint32_t t = 0; t < factx.n_hvx; ++t) {
+                                mask_curr |= sargs.thread_active_mask[t];
                                 if (sargs.thread_active[t]) {
                                     skip_curr = false;
-                                    break;
                                 }
                             }
                         }
-                        block_skip[buf_idx] = skip_curr;
+                        block_skip[buf_idx]        = skip_curr;
+                        block_active_mask[buf_idx] = mask_curr;
 
                         // Wait for HMX O update / PV for step - 1 to finish
                         if (step > 0 && !block_skip[1 - buf_idx]) {
                             hmx_queue_pop(hmx_q);
                             if (factx.is_w8a8) {
                                 fa_phase_w8a8_o_accum(&factx, 1 - buf_idx, n_rows_g, q_start, step == 1);
-                            } else {
-                                hex_swap_ptr((void **) &o_tile_curr, (void **) &o_tile_prev);
                             }
                         }
 
@@ -6103,18 +6151,19 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             hmx_queue_pop(hmx_q);
                             fa_phase_w8a8_o_accum(&factx, last_buf, n_rows_g, q_start, n_active_blocks == 1);
                         } else if (!block_skip[last_buf]) {
-                            ou_job[0].o_curr           = o_tile_curr;
-                            ou_job[0].o_prev           = o_tile_prev;
+                            ou_job[0].o_tiles          = o_tile_prev;
                             ou_job[0].p_tiles          = factx.vtcm_p_tiles[last_buf];
                             ou_job[0].v_tiles          = factx.vtcm_v_tiles[last_buf];
                             ou_job[0].d_tiles          = factx.vtcm_d_tiles[last_buf];
                             ou_job[0].hmx_scales       = factx.vtcm_hmx_scales_id;
                             ou_job[0].tile_cmask       = (use_tile_cmask && fa_block_needs_mask(mask, block_all_zero, last_blk)) ? ddr->tile_mask[last_blk] : NULL;
+                            ou_job[0].active_row_mask  = block_active_mask[last_buf];
                             ou_job[0].n_row_tiles      = n_row_tiles;
                             ou_job[0].n_col_tiles      = last_cols;
                             ou_job[0].n_row_tiles_g_br = n_row_tiles_g_br;
                             ou_job[0].n_tiles_per_bc   = n_tiles_per_bc;
                             ou_job[0].DV               = DV_pad;
+                            ou_job[0].is_first         = (n_active_blocks == 1);
                             hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job[0]));
                             if (factx.sinks) {
                                 htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
@@ -6122,8 +6171,6 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                             }
                             hmx_queue_pop(hmx_q);
-
-                            hex_swap_ptr((void **) &o_tile_curr, (void **) &o_tile_prev);
                         } else if (factx.sinks) {
                             htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                             fa_apply_sinks_to_l(&factx, n_row_tiles, kv_head, n_rows_g);
@@ -6133,6 +6180,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                 } else {
                     // Fallback path
+                    const bool can_skip_quad = (!factx.is_w8a8 && !factx.has_softcap && factx.max_bias == 0.0f);
                     for (uint32_t step = 0; step < n_active_blocks; ++step) {
                         const uint32_t kv_blk      = active_blocks[step];
                         const uint32_t kv_start    = kv_blk * Bc;
@@ -6227,7 +6275,20 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
                         sargs.tile_cmask           = (use_tile_cmask && blk_has_mask) ? ddr->tile_mask[kv_blk] : NULL;
                         sargs.slopes               = factx.vtcm_slopes;
+                        sargs.can_skip_block       = (step > 0 && can_skip_quad);
                         fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+
+                        bool     skip_curr = sargs.can_skip_block;
+                        uint64_t mask_curr = ~0ULL;
+                        if (skip_curr) {
+                            mask_curr = 0ULL;
+                            for (uint32_t t = 0; t < factx.n_hvx; ++t) {
+                                mask_curr |= sargs.thread_active_mask[t];
+                                if (sargs.thread_active[t]) {
+                                    skip_curr = false;
+                                }
+                            }
+                        }
 
                         if (factx.is_w8a8) {
                             w8a8_pv_job.p_tiles        = (const uint8_t *) factx.vtcm_p_tiles[0];
@@ -6241,19 +6302,20 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_fa_w8a8_pv_worker, &w8a8_pv_job));
                             hmx_queue_pop(ctx->hmx_queue);
                             fa_phase_w8a8_o_accum(&factx, 0, n_rows_g, q_start, step == 0);
-                        } else {
-                            ou_job.o_curr           = o_tile_curr;
-                            ou_job.o_prev           = o_tile_prev;
+                        } else if (!skip_curr) {
+                            ou_job.o_tiles          = o_tile_prev;
                             ou_job.p_tiles          = factx.vtcm_p_tiles[0];
                             ou_job.v_tiles          = factx.vtcm_v_tiles[0];
                             ou_job.d_tiles          = factx.vtcm_d_tiles[0];
                             ou_job.hmx_scales       = factx.vtcm_hmx_scales_id;
                             ou_job.tile_cmask       = (use_tile_cmask && blk_has_mask) ? ddr->tile_mask[kv_blk] : NULL;
+                            ou_job.active_row_mask  = mask_curr;
                             ou_job.n_row_tiles      = n_row_tiles;
                             ou_job.n_col_tiles      = n_col_tiles;
                             ou_job.n_row_tiles_g_br = n_row_tiles_g_br;
                             ou_job.n_tiles_per_bc   = n_tiles_per_bc;
                             ou_job.DV               = DV_pad;
+                            ou_job.is_first         = (step == 0);
 
                             hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job));
                             if (step + 1 == n_active_blocks && factx.sinks) {
@@ -6262,8 +6324,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                             }
                             hmx_queue_pop(ctx->hmx_queue);
-
-                            hex_swap_ptr((void **) &o_tile_curr, (void **) &o_tile_prev);
+                        } else if (step + 1 == n_active_blocks && factx.sinks) {
+                            htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
+                            fa_apply_sinks_to_l(&factx, n_row_tiles, kv_head, n_rows_g);
+                            htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
                         }
 
                         buf_idx = 1 - buf_idx;
