@@ -394,7 +394,7 @@ static inline void hvx_rope_neox_mul(HVX_Vector v0, HVX_Vector v1, HVX_Vector vc
     *o1 = Q6_Vsf_equals_Vqf32(q1);
 }
 
-static inline void hvx_rope_neox_mul_qf32_q(HVX_Vector v0_qf, HVX_Vector v1_qf, HVX_Vector vcos_qf, HVX_Vector vsin_qf,
+static inline __attribute__((unused)) void hvx_rope_neox_mul_qf32_q(HVX_Vector v0_qf, HVX_Vector v1_qf, HVX_Vector vcos_qf, HVX_Vector vsin_qf,
                                             HVX_Vector * q0, HVX_Vector * q1) {
     HVX_Vector vx0_c = Q6_Vqf32_vmpy_Vqf32Vqf32(v0_qf, vcos_qf);
     HVX_Vector vx0_s = Q6_Vqf32_vmpy_Vqf32Vqf32(v0_qf, vsin_qf);
@@ -780,14 +780,26 @@ static __attribute__((noinline)) void rope_basic_f16_aa_inplace(const struct htp
 
     // Hoist cos/sin across all heads in the block to avoid per-head calls and VTCM reloads
     if (ne == 128) {
+        const HVX_Vector hf_max = Q6_Vh_vsplat_R(0x7bff);
+        const HVX_Vector hf_min = Q6_Vh_vsplat_R(0xfbff);
+        const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
+#if __HVX_ARCH__ >= 79
+        const HVX_Vector vcos0 = vt[0], vsin0 = vt[1], vcos1 = vt[2], vsin1 = vt[3];
+        for (uint32_t i = 0; i < nr; i++) {
+            HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
+            HVX_VectorPair vx0 = Q6_Wsf_vmpy_VhfVhf(vp[0], one_hf);
+            HVX_VectorPair vx1 = Q6_Wsf_vmpy_VhfVhf(vp[1], one_hf);
+            HVX_Vector q0, q1, q2, q3;
+            hvx_rope_neox_mul_q(Q6_V_lo_W(vx0), Q6_V_hi_W(vx0), vcos0, vsin0, &q0, &q1);
+            hvx_rope_neox_mul_q(Q6_V_lo_W(vx1), Q6_V_hi_W(vx1), vcos1, vsin1, &q2, &q3);
+            vp[0] = rope_clamp_pack_qf32_shuff(q0, q1, hf_min, hf_max);
+            vp[1] = rope_clamp_pack_qf32_shuff(q2, q3, hf_min, hf_max);
+        }
+#else
         const HVX_Vector vcos0  = hvx_vec_f32_to_qf32(vt[0]);
         const HVX_Vector vsin0  = hvx_vec_f32_to_qf32(vt[1]);
         const HVX_Vector vcos1  = hvx_vec_f32_to_qf32(vt[2]);
         const HVX_Vector vsin1  = hvx_vec_f32_to_qf32(vt[3]);
-        const HVX_Vector hf_max = Q6_Vh_vsplat_R(0x7bff);
-        const HVX_Vector hf_min = Q6_Vh_vsplat_R(0xfbff);
-        const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
-
         for (uint32_t i = 0; i < nr; i++) {
             HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
             HVX_VectorPair vx0 = Q6_Wqf32_vmpy_VhfVhf(vp[0], one_hf);
@@ -798,6 +810,7 @@ static __attribute__((noinline)) void rope_basic_f16_aa_inplace(const struct htp
             vp[0] = rope_clamp_pack_qf32_shuff(q0, q1, hf_min, hf_max);
             vp[1] = rope_clamp_pack_qf32_shuff(q2, q3, hf_min, hf_max);
         }
+#endif
         return;
     }
 
@@ -808,6 +821,17 @@ static __attribute__((noinline)) void rope_basic_f16_aa_inplace(const struct htp
         const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
 
         for (uint32_t b = 0; b < nvec; b++) {
+#if __HVX_ARCH__ >= 79
+            const HVX_Vector vcos = vt[b * 2 + 0];
+            const HVX_Vector vsin = vt[b * 2 + 1];
+            for (uint32_t i = 0; i < nr; i++) {
+                HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs) + b;
+                HVX_VectorPair vx = Q6_Wsf_vmpy_VhfVhf(*vp, one_hf);
+                HVX_Vector q0, q1;
+                hvx_rope_neox_mul_q(Q6_V_lo_W(vx), Q6_V_hi_W(vx), vcos, vsin, &q0, &q1);
+                *vp = rope_clamp_pack_qf32_shuff(q0, q1, hf_min, hf_max);
+            }
+#else
             const HVX_Vector vcos = hvx_vec_f32_to_qf32(vt[b * 2 + 0]);
             const HVX_Vector vsin = hvx_vec_f32_to_qf32(vt[b * 2 + 1]);
             for (uint32_t i = 0; i < nr; i++) {
@@ -817,6 +841,7 @@ static __attribute__((noinline)) void rope_basic_f16_aa_inplace(const struct htp
                 hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vx), Q6_V_hi_W(vx), vcos, vsin, &q0, &q1);
                 *vp = rope_clamp_pack_qf32_shuff(q0, q1, hf_min, hf_max);
             }
+#endif
         }
         return;
     }
@@ -849,16 +874,20 @@ static __attribute__((noinline)) void rope_neox_f16_aa_inplace(const struct htp_
         const HVX_Vector hf_min = Q6_Vh_vsplat_R(0xfbff);
         const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
 #if __HVX_ARCH__ >= 79
-        const HVX_Vector vcos0 = vt[0], vsin0 = vt[1], vcos1 = vt[2], vsin1 = vt[3];
+        // Pre-deinterleave cos/sin to match raw Wsf_vmpy even/odd lanes and skip per-head vshuff/vdeal.
+        const HVX_VectorPair vcos_eo = Q6_W_vdeal_VVR(vt[2], vt[0], -4);
+        const HVX_VectorPair vsin_eo = Q6_W_vdeal_VVR(vt[3], vt[1], -4);
+        const HVX_Vector vcos_e = Q6_V_lo_W(vcos_eo), vcos_o = Q6_V_hi_W(vcos_eo);
+        const HVX_Vector vsin_e = Q6_V_lo_W(vsin_eo), vsin_o = Q6_V_hi_W(vsin_eo);
         for (uint32_t i = 0; i < nr; i++) {
             HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
-            HVX_VectorPair vp0 = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vp[0]), one_hf);
-            HVX_VectorPair vp1 = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vp[1]), one_hf);
-            HVX_Vector q0_lo, q1_lo, q0_hi, q1_hi;
-            hvx_rope_neox_mul_q(Q6_V_lo_W(vp0), Q6_V_lo_W(vp1), vcos0, vsin0, &q0_lo, &q1_lo);
-            hvx_rope_neox_mul_q(Q6_V_hi_W(vp0), Q6_V_hi_W(vp1), vcos1, vsin1, &q0_hi, &q1_hi);
-            vp[0] = rope_clamp_pack_qf32(q0_lo, q0_hi, hf_min, hf_max);
-            vp[1] = rope_clamp_pack_qf32(q1_lo, q1_hi, hf_min, hf_max);
+            HVX_VectorPair vp0 = Q6_Wsf_vmpy_VhfVhf(vp[0], one_hf);
+            HVX_VectorPair vp1 = Q6_Wsf_vmpy_VhfVhf(vp[1], one_hf);
+            HVX_Vector q0_e, q1_e, q0_o, q1_o;
+            hvx_rope_neox_mul_q(Q6_V_lo_W(vp0), Q6_V_lo_W(vp1), vcos_e, vsin_e, &q0_e, &q1_e);
+            hvx_rope_neox_mul_q(Q6_V_hi_W(vp0), Q6_V_hi_W(vp1), vcos_o, vsin_o, &q0_o, &q1_o);
+            vp[0] = rope_clamp_pack_qf32_shuff(q0_e, q0_o, hf_min, hf_max);
+            vp[1] = rope_clamp_pack_qf32_shuff(q1_e, q1_o, hf_min, hf_max);
         }
 #else
         const HVX_Vector vcos0 = hvx_vec_f32_to_qf32(vt[0]), vsin0 = hvx_vec_f32_to_qf32(vt[1]);
@@ -911,17 +940,19 @@ static __attribute__((noinline)) void rope_neox_f16_aa_inplace(const struct htp_
 
         for (uint32_t b = 0; b < nvec; b++) {
 #if __HVX_ARCH__ >= 79
-            const HVX_Vector vcos0 = vt[b * 4 + 0], vsin0 = vt[b * 4 + 1];
-            const HVX_Vector vcos1 = vt[b * 4 + 2], vsin1 = vt[b * 4 + 3];
+            const HVX_VectorPair vcos_eo = Q6_W_vdeal_VVR(vt[b * 4 + 2], vt[b * 4 + 0], -4);
+            const HVX_VectorPair vsin_eo = Q6_W_vdeal_VVR(vt[b * 4 + 3], vt[b * 4 + 1], -4);
+            const HVX_Vector vcos_e = Q6_V_lo_W(vcos_eo), vcos_o = Q6_V_hi_W(vcos_eo);
+            const HVX_Vector vsin_e = Q6_V_lo_W(vsin_eo), vsin_o = Q6_V_hi_W(vsin_eo);
             for (uint32_t i = 0; i < nr; i++) {
                 HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
-                HVX_VectorPair vp0 = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vp[b]), one_hf);
-                HVX_VectorPair vp1 = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vp[nvec + b]), one_hf);
-                HVX_Vector q0_lo, q1_lo, q0_hi, q1_hi;
-                hvx_rope_neox_mul_q(Q6_V_lo_W(vp0), Q6_V_lo_W(vp1), vcos0, vsin0, &q0_lo, &q1_lo);
-                hvx_rope_neox_mul_q(Q6_V_hi_W(vp0), Q6_V_hi_W(vp1), vcos1, vsin1, &q0_hi, &q1_hi);
-                vp[b]        = rope_clamp_pack_qf32(q0_lo, q0_hi, hf_min, hf_max);
-                vp[nvec + b] = rope_clamp_pack_qf32(q1_lo, q1_hi, hf_min, hf_max);
+                HVX_VectorPair vp0 = Q6_Wsf_vmpy_VhfVhf(vp[b], one_hf);
+                HVX_VectorPair vp1 = Q6_Wsf_vmpy_VhfVhf(vp[nvec + b], one_hf);
+                HVX_Vector q0_e, q1_e, q0_o, q1_o;
+                hvx_rope_neox_mul_q(Q6_V_lo_W(vp0), Q6_V_lo_W(vp1), vcos_e, vsin_e, &q0_e, &q1_e);
+                hvx_rope_neox_mul_q(Q6_V_hi_W(vp0), Q6_V_hi_W(vp1), vcos_o, vsin_o, &q0_o, &q1_o);
+                vp[b]        = rope_clamp_pack_qf32_shuff(q0_e, q0_o, hf_min, hf_max);
+                vp[nvec + b] = rope_clamp_pack_qf32_shuff(q1_e, q1_o, hf_min, hf_max);
             }
 #else
             const HVX_Vector vcos0 = hvx_vec_f32_to_qf32(vt[b * 4 + 0]), vsin0 = hvx_vec_f32_to_qf32(vt[b * 4 + 1]);
