@@ -54,59 +54,35 @@ static inline void hmx_fa_qk_dot_tile(
     __fp16 *       out_tile,
     size_t         n_dot_tiles
 ) {
-    if (n_dot_tiles == 2) {
+    if (n_dot_tiles == 1) {
         asm volatile(
             HMX_LOAD_MPY_F16("%1", "%2", "%0")
-            HMX_LOAD_MPY_F16("%3", "%4", "%0")
+            HMX_STORE_AFTER_F16("%3", "%4")
             :
-            : "r"(2047),
-              "r"(row_tiles + 0 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 0 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 1 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 1 * HMX_FP16_TILE_N_ELMS)
+            : "r"(2047), "r"(row_tiles), "r"(col_tiles), "r"(out_tile), "r"(0)
+            : "memory"
         );
-    } else if (n_dot_tiles == 4) {
+        return;
+    }
+    if (n_dot_tiles <= 32) {
+        const uint32_t range = (uint32_t) (n_dot_tiles * HMX_FP16_TILE_SIZE - 1u);
+        asm volatile(
+            HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+            HMX_STORE_AFTER_F16("%3", "%4")
+            :
+            : "r"(range), "r"(row_tiles), "r"(col_tiles), "r"(out_tile), "r"(0)
+            : "memory"
+        );
+        return;
+    }
+    for (size_t k = 0; k < n_dot_tiles; ++k) {
         asm volatile(
             HMX_LOAD_MPY_F16("%1", "%2", "%0")
-            HMX_LOAD_MPY_F16("%3", "%4", "%0")
-            HMX_LOAD_MPY_F16("%5", "%6", "%0")
-            HMX_LOAD_MPY_F16("%7", "%8", "%0")
             :
-            : "r"(2047),
-              "r"(row_tiles + 0 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 0 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 1 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 1 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 2 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 2 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 3 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 3 * HMX_FP16_TILE_N_ELMS)
+            : "r"(2047), "r"(row_tiles), "r"(col_tiles)
         );
-    } else if (n_dot_tiles == 8) {
-        asm volatile(
-            HMX_LOAD_MPY_F16("%1", "%2", "%0")
-            HMX_LOAD_MPY_F16("%3", "%4", "%0")
-            HMX_LOAD_MPY_F16("%5", "%6", "%0")
-            HMX_LOAD_MPY_F16("%7", "%8", "%0")
-            HMX_LOAD_MPY_F16("%9", "%10", "%0")
-            HMX_LOAD_MPY_F16("%11", "%12", "%0")
-            HMX_LOAD_MPY_F16("%13", "%14", "%0")
-            HMX_LOAD_MPY_F16("%15", "%16", "%0")
-            :
-            : "r"(2047),
-              "r"(row_tiles + 0 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 0 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 1 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 1 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 2 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 2 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 3 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 3 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 4 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 4 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 5 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 5 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 6 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 6 * HMX_FP16_TILE_N_ELMS),
-              "r"(row_tiles + 7 * HMX_FP16_TILE_N_ELMS), "r"(col_tiles + 7 * HMX_FP16_TILE_N_ELMS)
-        );
-    } else {
-        for (size_t k = 0; k < n_dot_tiles; ++k) {
-            asm volatile(
-                HMX_LOAD_MPY_F16("%1", "%2", "%0")
-                :
-                : "r"(2047), "r"(row_tiles), "r"(col_tiles)
-            );
-            row_tiles += HMX_FP16_TILE_N_ELMS;
-            col_tiles += HMX_FP16_TILE_N_ELMS;
-        }
+        row_tiles += HMX_FP16_TILE_N_ELMS;
+        col_tiles += HMX_FP16_TILE_N_ELMS;
     }
     asm volatile(
         HMX_STORE_AFTER_F16("%0", "%1")
@@ -237,6 +213,81 @@ static inline void hmx_fa_o_update_tile_masked(
         :
         : "r"(2047), "r"(d_diag), "r"(o_rc)
     );
+    for (size_t k = 0; k < n_col_tiles; ++k) {
+        if (cmask & (1u << k)) {
+            asm volatile(
+                HMX_LOAD_MPY_F16("%1", "%2", "%0")
+                :
+                : "r"(2047), "r"(p_tile_in), "r"(v_tile_in)
+            );
+        }
+        p_tile_in += HMX_FP16_TILE_N_ELMS;
+        v_tile_in += HMX_FP16_TILE_N_ELMS;
+    }
+    asm volatile(
+        HMX_STORE_AFTER_F16("%0", "%1")
+        :
+        : "r"(o_tile_out), "r"(0)
+        : "memory"
+    );
+}
+
+static inline void hmx_fa_o_update_tile_first_deep(
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    uint32_t       pv_range
+) {
+    asm volatile(
+        HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+        HMX_STORE_AFTER_F16("%3", "%4")
+        :
+        : "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+          "r"(o_tile_out), "r"(0)
+        : "memory"
+    );
+}
+
+static inline void hmx_fa_o_update_tile_first(
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    size_t         n_col_tiles
+) {
+    for (size_t k = 0; k < n_col_tiles; ++k) {
+        asm volatile(
+            HMX_LOAD_MPY_F16("%1", "%2", "%0")
+            :
+            : "r"(2047), "r"(p_tile_in), "r"(v_tile_in)
+        );
+        p_tile_in += HMX_FP16_TILE_N_ELMS;
+        v_tile_in += HMX_FP16_TILE_N_ELMS;
+    }
+    asm volatile(
+        HMX_STORE_AFTER_F16("%0", "%1")
+        :
+        : "r"(o_tile_out), "r"(0)
+        : "memory"
+    );
+}
+
+static inline void hmx_fa_o_update_tile_first_masked(
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    size_t         n_col_tiles,
+    uint32_t       cmask
+) {
+    const uint32_t c_lo    = (uint32_t) __builtin_ctz(cmask);
+    const uint32_t shifted = cmask >> c_lo;
+    if ((shifted & (shifted + 1u)) == 0u) {
+        const uint32_t n_run = 32u - (uint32_t) __builtin_clz(shifted);
+        hmx_fa_o_update_tile_first_deep(
+            p_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            v_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            o_tile_out, n_run * HMX_FP16_TILE_SIZE - 1u);
+        return;
+    }
     for (size_t k = 0; k < n_col_tiles; ++k) {
         if (cmask & (1u << k)) {
             asm volatile(

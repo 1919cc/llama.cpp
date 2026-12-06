@@ -110,6 +110,44 @@ static void cpy_thread_##NAME##_reshape(const htp_thread_t * th, unsigned int nt
     dma_addr_t src0_addr = src0->data + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03;                    \
                                                                                                       \
     const bool rows_contig = (nb00 == ELEM_SIZE) && (nb0 == ELEM_SIZE);                               \
+    if (rows_contig && htp_tensor_is_contiguous(dst, ELEM_SIZE)) {                                    \
+        uint32_t exp_src = ne01 * nb01;                                                               \
+        bool     src_2d  = true;                                                                      \
+        if (ne02 != 1) {                                                                              \
+            src_2d = src_2d && (nb02 == exp_src);                                                     \
+        }                                                                                             \
+        exp_src *= ne02;                                                                              \
+        if (ne03 != 1) {                                                                              \
+            src_2d = src_2d && (nb03 == exp_src);                                                     \
+        }                                                                                             \
+        const uint32_t row_bytes = ne00 * ELEM_SIZE;                                                  \
+        if (src_2d && (row_bytes | nb01) <= DMA_MAX_2D_ROW_SIZE) {                                    \
+            if (i00 != 0) {                                                                           \
+                const uint32_t lead = MIN(ne00 - i00, th_end - e);                                    \
+                dma_cpy_sametype_reshape_contig(dma_q, dst_addr, src0_addr, lead * ELEM_SIZE);        \
+                e        += lead;                                                                     \
+                dst_addr += lead * ELEM_SIZE;                                                         \
+                if (e < th_end) {                                                                     \
+                    const uint32_t next_row = fastdiv(e, &rsh->div_ne00);                             \
+                    src0_addr = src0->data + (dma_addr_t) next_row * nb01;                            \
+                }                                                                                     \
+            }                                                                                         \
+            const uint32_t full_rows = fastdiv(th_end - e, &rsh->div_ne00);                           \
+            if (full_rows > 0) {                                                                      \
+                dma_cpy_push_2d_chunked(dma_q, dst_addr, src0_addr,                                   \
+                                        row_bytes, nb01, row_bytes, full_rows);                       \
+                e         += full_rows * ne00;                                                        \
+                dst_addr  += (dma_addr_t) full_rows * row_bytes;                                      \
+                src0_addr += (dma_addr_t) full_rows * nb01;                                           \
+            }                                                                                         \
+            if (e < th_end) {                                                                         \
+                dma_cpy_sametype_reshape_contig(dma_q, dst_addr, src0_addr,                           \
+                                                (th_end - e) * ELEM_SIZE);                            \
+            }                                                                                         \
+            dma_queue_flush(dma_q);                                                                   \
+            return;                                                                                   \
+        }                                                                                             \
+    }                                                                                                 \
                                                                                                       \
     while (e < th_end) {                                                                              \
         const uint32_t run = MIN(MIN(ne00 - i00, ne0 - i10), th_end - e);                             \
