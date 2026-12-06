@@ -1691,11 +1691,18 @@ static __attribute__((noinline)) void rms_norm_rows_f16_f16_ne128(const void * r
         uint32_t u3 = (uint32_t) Q6_R_vextract_VR(scale_x4, 12);
         if (((u0 - 0x38800000u) <= 0x0e800000u) & ((u1 - 0x38800000u) <= 0x0e800000u) &
             ((u2 - 0x38800000u) <= 0x0e800000u) & ((u3 - 0x38800000u) <= 0x0e800000u)) {
-            HVX_Vector shf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_vzero(), hvx_vec_f32_to_qf32(scale_x4)));
-            HVX_Vector sc0 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 0)  & 0xffffu);
-            HVX_Vector sc1 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 4)  & 0xffffu);
-            HVX_Vector sc2 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 8)  & 0xffffu);
-            HVX_Vector sc3 = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(shf, 12) & 0xffffu);
+            // Broadcast the 4 repeating FP16 scales in-register via 4/8-byte vshuff without vextract/vsplat.
+            const HVX_Vector     sq    = hvx_vec_f32_to_qf32(scale_x4);
+            const HVX_Vector     shf   = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(sq, sq));
+            const HVX_VectorPair p0213 = Q6_W_vshuff_VVR(shf, shf, 4);
+            const HVX_Vector     v02   = Q6_V_lo_W(p0213);
+            const HVX_Vector     v13   = Q6_V_hi_W(p0213);
+            const HVX_VectorPair p02   = Q6_W_vshuff_VVR(v02, v02, 8);
+            const HVX_VectorPair p13   = Q6_W_vshuff_VVR(v13, v13, 8);
+            const HVX_Vector     sc0   = Q6_V_lo_W(p02);
+            const HVX_Vector     sc2   = Q6_V_hi_W(p02);
+            const HVX_Vector     sc1   = Q6_V_lo_W(p13);
+            const HVX_Vector     sc3   = Q6_V_hi_W(p13);
             d0[0] = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x00, sc0), hf_min), hf_max);
             d0[1] = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x01, sc0), hf_min), hf_max);
             d1[0] = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x10, sc1), hf_min), hf_max);

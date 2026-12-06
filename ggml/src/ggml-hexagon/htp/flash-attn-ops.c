@@ -4021,6 +4021,7 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
                 }
             } else {
                 HVX_Vector m4_s_hf;
+                bool       use_bin_pair = false;
                 if (!has_mask) {
                     m4_s_hf = fa_softmax_quad_s_max_nomask(s_ld_base, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask);
                 } else {
@@ -4040,9 +4041,12 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
                         m3 = (r + 3u < n_rows_g) ? (args->mask_vtcm + fastdiv(r + 3u, &factx->div_G) * m_stride) : m0;
                     }
                     if (m1 == m0 && m2 == m0 && m3 == m0) {
-                        m4_s_hf = is_bin
-                            ? fa_softmax_quad_s_max_bin(s_ld_base, m0, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask)
-                            : fa_softmax_quad_s_max_add(s_ld_base, m0, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask);
+                        use_bin_pair = is_bin && !is_partial && (kv_rows & 63u) == 0u;
+                        m4_s_hf = use_bin_pair
+                            ? fa_softmax_quad_s_max_bin_pair(s_ld_base, m0, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask)
+                            : (is_bin
+                                ? fa_softmax_quad_s_max_bin(s_ld_base, m0, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask)
+                                : fa_softmax_quad_s_max_add(s_ld_base, m0, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask));
                     } else {
                         m4_s_hf = is_bin
                             ? fa_softmax_quad_s_max_4m_bin(s_ld_base, m0, m1, m2, m3, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask)
@@ -4088,7 +4092,9 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
                 }
 
                 m4_new_hf = Q6_Vhf_vmax_VhfVhf(m4_prev, m4_s_hf);
-                rsum4_sf  = fa_softmax_quad_exp_sum(rb0, rb1, rb2, rb3, p_st_base, r1_half, kv_rows, cmask, m4_new_hf);
+                rsum4_sf  = use_bin_pair
+                    ? fa_softmax_quad_exp_sum_pair(rb0, rb1, rb2, rb3, p_st_base, r1_half, kv_rows, cmask, m4_new_hf)
+                    : fa_softmax_quad_exp_sum(rb0, rb1, rb2, rb3, p_st_base, r1_half, kv_rows, cmask, m4_new_hf);
             }
 
             group_active = true;

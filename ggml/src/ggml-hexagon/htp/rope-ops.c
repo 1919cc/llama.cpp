@@ -280,11 +280,6 @@ static __attribute__((noinline)) void mrope_cache_init(const float    pos_t,
                              const float    theta_scale,
                              const float *  theta_powers,
                              const float    theta_scale_32) {
-    if (!indep_sects && pos_t == pos_h && pos_t == pos_w && pos_t == pos_e) {
-        rope_cache_init(pos_t, freq_scale, freq_factors, corr_dims, n_cache, ext_factor, mscale, cache, theta_scale, theta_powers, theta_scale_32);
-        return;
-    }
-
     const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
     const int sec_w     = sections[0] + sections[1];
     const int sec_e     = sec_w + sections[2];
@@ -297,6 +292,13 @@ static __attribute__((noinline)) void mrope_cache_init(const float    pos_t,
         && n_pairs <= (uint32_t) (3 * sections[1] + 1)
         && n_pairs <= (uint32_t) (3 * sections[2] + 2);
     const bool contig = !is_imrope && !indep_sects && no_wrap;
+
+    // Skip section multiplexing when all active position streams are equal (e is unused if covered by t/h/w).
+    if (!indep_sects && pos_t == pos_h && pos_t == pos_w &&
+        (pos_t == pos_e || imrope_mod3 || (contig && n_pairs <= (uint32_t) sec_e))) {
+        rope_cache_init(pos_t, freq_scale, freq_factors, corr_dims, n_cache, ext_factor, mscale, cache, theta_scale, theta_powers, theta_scale_32);
+        return;
+    }
 
     if (ext_factor == 0.0f && (imrope_mod3 || contig)) {
         HVX_Vector v_powers     = hvx_vmemu(theta_powers);
