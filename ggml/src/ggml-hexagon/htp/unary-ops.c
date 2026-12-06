@@ -1057,7 +1057,7 @@ static inline void rms_norm_apply_4rows_inl_f16_f16(const uint8_t * restrict src
     }
 }
 
-static inline void rms_norm_apply_4rows_inl_mul_f16_f32_f16(const uint8_t * restrict src,
+static __attribute__((noinline)) void rms_norm_apply_4rows_inl_mul_f16_f32_f16(const uint8_t * restrict src,
                                                             size_t src_stride,
                                                             const uint8_t * restrict mul,
                                                             uint8_t * restrict dst,
@@ -1311,6 +1311,31 @@ DEFINE_RMS_NORM_APPLY_4ROWS(mul_f16_f16_f32,       true,  true,  true,  false)
         const HVX_Vector scale_qf1 = Q6_Vqf32_vadd_VsfVsf(scale_v1, Q6_V_vzero());                                     \
         const HVX_Vector scale_qf2 = Q6_Vqf32_vadd_VsfVsf(scale_v2, Q6_V_vzero());                                     \
         const HVX_Vector scale_qf3 = Q6_Vqf32_vadd_VsfVsf(scale_v3, Q6_V_vzero());                                     \
+        if (!S0_F16 && !S1_F16 && !S2_F16 && !D_F16 && __HVX_ARCH__ >= 85) {                                           \
+            const HVX_Vector * restrict vw = (const HVX_Vector *) mul;                                                 \
+            const HVX_Vector * restrict s0 = (const HVX_Vector *) (src + 0 * src_stride);                              \
+            const HVX_Vector * restrict s1 = (const HVX_Vector *) (src + 1 * src_stride);                              \
+            const HVX_Vector * restrict s2 = (const HVX_Vector *) (src + 2 * src_stride);                              \
+            const HVX_Vector * restrict s3 = (const HVX_Vector *) (src + 3 * src_stride);                              \
+            const HVX_Vector * restrict a0 = (const HVX_Vector *) (add + 0 * add_stride);                              \
+            const HVX_Vector * restrict a1 = (const HVX_Vector *) (add + 1 * add_stride);                              \
+            const HVX_Vector * restrict a2 = (const HVX_Vector *) (add + 2 * add_stride);                              \
+            const HVX_Vector * restrict a3 = (const HVX_Vector *) (add + 3 * add_stride);                              \
+            HVX_Vector * restrict       d0 = (HVX_Vector *) (dst + 0 * dst_stride);                                    \
+            HVX_Vector * restrict       d1 = (HVX_Vector *) (dst + 1 * dst_stride);                                    \
+            HVX_Vector * restrict       d2 = (HVX_Vector *) (dst + 2 * dst_stride);                                    \
+            HVX_Vector * restrict       d3 = (HVX_Vector *) (dst + 3 * dst_stride);                                    \
+            const uint32_t              nv = n / VLEN_FP32;                                                            \
+            _Pragma("clang loop unroll(disable)")                                                                      \
+            for (uint32_t k = 0; k < nv; k++) {                                                                        \
+                const HVX_Vector w = vw[k];                                                                            \
+                d0[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0[k], w), scale_qf0), a0[k])); \
+                d1[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[k], w), scale_qf1), a1[k])); \
+                d2[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s2[k], w), scale_qf2), a2[k])); \
+                d3[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s3[k], w), scale_qf3), a3[k])); \
+            }                                                                                                          \
+            return;                                                                                                    \
+        }                                                                                                              \
         _Pragma("clang loop unroll(disable) pipeline(disable)")                                                        \
         for (uint32_t i = 0; i < n; i += 64) {                                                                         \
             const HVX_VectorPair wp = rms_load_pair_f32(mul, i, S1_F16);                                               \
@@ -1636,30 +1661,23 @@ static const unary_compute_fn_t rms_norm_rows_table[2][2] = {
     { rms_norm_rows_f16_f32, rms_norm_rows_f16_f16 },
 };
 
-// Single-pass in-register 4-row RMS_NORM+SCALE for F16->F16 ne0=128 (avoids second VTCM read pass).
-static __attribute__((noinline)) void rms_norm_rows_f16_f16_ne128(const void * restrict src,
-                                                                  void * restrict dst,
-                                                                  const uint32_t num_rows,
-                                                                  const uint32_t ne0,
-                                                                  const struct htp_unary_context * uctx) {
-    htp_unary_op_preamble;
-    (void) ne0;
-    float epsilon = 0.f;
-    float scale   = 0.f;
-    memcpy(&epsilon, &op_params[0], sizeof(float));
-    memcpy(&scale,   &op_params[1], sizeof(float));
+#if __HVX_ARCH__ >= 79
+// Isolated 4-row kernel prevents LLVM from hoisting constants across the scalar tail and spilling them in the loop.
+static __attribute__((noinline)) void rms_norm_rows_f16_f16_ne128_x4(const uint8_t * restrict src_local,
+                                                                     uint8_t * restrict       dst_local,
+                                                                     const uint32_t           num_rows4,
+                                                                     const size_t             src0_row_size_aligned,
+                                                                     const size_t             dst_row_size_aligned,
+                                                                     const float              epsilon,
+                                                                     const float              scale_eff) {
     const HVX_Vector inv_ne0_v     = hvx_vec_splat_f32(1.0f / 128.0f);
     const HVX_Vector eps_v         = hvx_vec_splat_f32(epsilon);
-    const HVX_Vector scale_param_v = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
+    const HVX_Vector scale_param_v = hvx_vec_splat_f32(scale_eff);
     const HVX_Vector one_hf        = hvx_vec_splat_f16(1.0f);
     const HVX_Vector hf_max        = Q6_Vh_vsplat_R(0x7bff);
     const HVX_Vector hf_min        = Q6_Vh_vsplat_R(0xfbff);
-    const uint8_t * restrict src_local = (const uint8_t *) src;
-    uint8_t * restrict       dst_local = (uint8_t *) dst;
-    uint32_t ir = 0;
-#if __HVX_ARCH__ >= 79
     #pragma clang loop unroll(disable)
-    for (; ir + 4 <= num_rows; ir += 4) {
+    for (uint32_t ir = 0; ir < num_rows4; ir += 4) {
         const HVX_Vector * restrict s0 = (const HVX_Vector *) (src_local + 0 * src0_row_size_aligned);
         const HVX_Vector * restrict s1 = (const HVX_Vector *) (src_local + 1 * src0_row_size_aligned);
         const HVX_Vector * restrict s2 = (const HVX_Vector *) (src_local + 2 * src0_row_size_aligned);
@@ -1742,16 +1760,44 @@ static __attribute__((noinline)) void rms_norm_rows_f16_f16_ne128(const void * r
         src_local += 4 * src0_row_size_aligned;
         dst_local += 4 * dst_row_size_aligned;
     }
-#else
-    (void) one_hf;
-    (void) hf_max;
-    (void) hf_min;
+}
 #endif
-    for (; ir < num_rows; ir++) {
-        HVX_Vector scale_v = rms_norm_row_scale_precomp_f16(src_local, 128, inv_ne0_v, eps_v, scale_param_v);
-        rms_norm_apply_row_inl_f16_f16(src_local, NULL, NULL, dst_local, 128, scale_v);
-        src_local += src0_row_size_aligned;
-        dst_local += dst_row_size_aligned;
+
+// Single-pass in-register 4-row RMS_NORM+SCALE for F16->F16 ne0=128 (avoids second VTCM read pass).
+static __attribute__((noinline)) void rms_norm_rows_f16_f16_ne128(const void * restrict src,
+                                                                  void * restrict dst,
+                                                                  const uint32_t num_rows,
+                                                                  const uint32_t ne0,
+                                                                  const struct htp_unary_context * uctx) {
+    htp_unary_op_preamble;
+    (void) ne0;
+    float epsilon = 0.f;
+    float scale   = 0.f;
+    memcpy(&epsilon, &op_params[0], sizeof(float));
+    memcpy(&scale,   &op_params[1], sizeof(float));
+    const float              scale_eff = (scale != 0.0f) ? scale : 1.0f;
+    const uint8_t * restrict src_local = (const uint8_t *) src;
+    uint8_t * restrict       dst_local = (uint8_t *) dst;
+    uint32_t ir = 0;
+#if __HVX_ARCH__ >= 79
+    const uint32_t num_rows4 = num_rows & ~3u;
+    if (num_rows4 > 0) {
+        rms_norm_rows_f16_f16_ne128_x4(src_local, dst_local, num_rows4, src0_row_size_aligned, dst_row_size_aligned, epsilon, scale_eff);
+        src_local += num_rows4 * src0_row_size_aligned;
+        dst_local += num_rows4 * dst_row_size_aligned;
+        ir         = num_rows4;
+    }
+#endif
+    if (ir < num_rows) {
+        const HVX_Vector inv_ne0_v     = hvx_vec_splat_f32(1.0f / 128.0f);
+        const HVX_Vector eps_v         = hvx_vec_splat_f32(epsilon);
+        const HVX_Vector scale_param_v = hvx_vec_splat_f32(scale_eff);
+        for (; ir < num_rows; ir++) {
+            HVX_Vector scale_v = rms_norm_row_scale_precomp_f16(src_local, 128, inv_ne0_v, eps_v, scale_param_v);
+            rms_norm_apply_row_inl_f16_f16(src_local, NULL, NULL, dst_local, 128, scale_v);
+            src_local += src0_row_size_aligned;
+            dst_local += dst_row_size_aligned;
+        }
     }
 }
 
