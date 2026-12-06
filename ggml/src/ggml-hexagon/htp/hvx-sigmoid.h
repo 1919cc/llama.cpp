@@ -254,14 +254,8 @@ static inline HVX_Vector hvx_vec_silu_f32(HVX_Vector x) {
         uint32_t i = 0;                                               \
                                                                       \
         _Pragma("clang loop unroll(disable)")                         \
-        for (; i + 1 < nvec; i += 2) {                                \
-             HVX_VectorPair p = hvx_vec_tanh_f32_pair(vsrc[i], vsrc[i + 1]); \
-             vdst[i]     = Q6_V_lo_W(p);                              \
-             vdst[i + 1] = Q6_V_hi_W(p);                              \
-        }                                                             \
-        if (i < nvec) {                                               \
+        for (; i < nvec; i++) {                                       \
              vdst[i] = hvx_vec_tanh_f32(vsrc[i]);                     \
-             i++;                                                     \
         }                                                             \
         if (nloe) {                                                   \
              HVX_Vector tmp = hvx_vec_tanh_f32(vsrc[i]);              \
