@@ -5265,6 +5265,8 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
     __builtin_assume(n_dot_tiles > 0);
 
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)job->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const size_t   dot_stride = n_dot_tiles * HMX_FP16_TILE_N_ELMS;
     const uint32_t dot_range  = (uint32_t) (n_dot_tiles * HMX_FP16_TILE_SIZE - 1u);
     const bool     use_deep   = (n_dot_tiles <= 32u);
@@ -5280,6 +5282,29 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
 
         if (use_deep) {
             if (cmask == full_mask) {
+#if __HVX_ARCH__ >= 73
+                asm volatile(
+                    HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+                    : : "r"(dot_range), "r"(row_tiles), "r"(col_tiles) : "memory"
+                );
+                hmx_fa_pipe_commit(out_tile, &prev_out);
+                col_tiles += dot_stride;
+                out_tile  += HMX_FP16_TILE_N_ELMS;
+                for (size_t c = 1; c < n_col_tiles; ++c) {
+                    asm volatile(
+                        HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+                        HMX_STORE_CVT_SM("%3", "%4")
+                        HMX_CVT_HF_ACC("%5")
+                        :
+                        : "r"(dot_range), "r"(row_tiles), "r"(col_tiles),
+                          "r"(prev_out), "r"(0), "r"(2u)
+                        : "memory"
+                    );
+                    prev_out   = out_tile;
+                    col_tiles += dot_stride;
+                    out_tile  += HMX_FP16_TILE_N_ELMS;
+                }
+#else
                 for (size_t c = 0; c < n_col_tiles; ++c) {
                     asm volatile(
                         HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
@@ -5291,16 +5316,15 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
                     col_tiles += dot_stride;
                     out_tile  += HMX_FP16_TILE_N_ELMS;
                 }
+#endif
             } else {
                 for (size_t c = 0; c < n_col_tiles; ++c) {
                     if (cmask & (1u << c)) {
                         asm volatile(
                             HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
-                            HMX_STORE_AFTER_F16("%3", "%4")
-                            :
-                            : "r"(dot_range), "r"(row_tiles), "r"(col_tiles), "r"(out_tile), "r"(0)
-                            : "memory"
+                            : : "r"(dot_range), "r"(row_tiles), "r"(col_tiles) : "memory"
                         );
+                        hmx_fa_pipe_commit(out_tile, &prev_out);
                     }
                     col_tiles += dot_stride;
                     out_tile  += HMX_FP16_TILE_N_ELMS;
@@ -5309,13 +5333,14 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
         } else {
             for (size_t c = 0; c < n_col_tiles; ++c) {
                 if (!tile_cmask || (cmask & (1u << c))) {
-                    hmx_fa_qk_dot_tile(row_tiles, col_tiles, out_tile, n_dot_tiles);
+                    hmx_fa_qk_dot_tile_pipe(row_tiles, col_tiles, out_tile, n_dot_tiles, &prev_out);
                 }
                 col_tiles += dot_stride;
                 out_tile  += HMX_FP16_TILE_N_ELMS;
             }
         }
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 typedef struct {
@@ -5353,6 +5378,8 @@ static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
     __builtin_assume(DV_tiles > 0);
 
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)job->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const size_t   o_stride  = n_row_tiles_g_br * HMX_FP16_TILE_N_ELMS;
     const size_t   v_stride  = n_tiles_per_bc * HMX_FP16_TILE_N_ELMS;
     const uint32_t full_mask = (n_col_tiles < 32u) ? ((1u << n_col_tiles) - 1u) : ~0u;
@@ -5372,21 +5399,41 @@ static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
             if (cmask == full_mask) {
                 if (n_col_tiles <= 32u) {
                     const uint32_t pv_range = (uint32_t) (n_col_tiles * HMX_FP16_TILE_SIZE - 1u);
+#if __HVX_ARCH__ >= 73
+                    hmx_fa_o_update_tile_first_pipe_deep(p_tile_in, v_tile_in, o_rc, pv_range, &prev_out);
+                    o_rc      += o_stride;
+                    v_tile_in += v_stride;
+                    for (size_t c = 1; c < DV_tiles; ++c) {
+                        asm volatile(
+                            HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+                            HMX_STORE_CVT_SM("%3", "%4")
+                            HMX_CVT_HF_ACC("%5")
+                            :
+                            : "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+                              "r"(prev_out), "r"(0), "r"(2u)
+                            : "memory"
+                        );
+                        prev_out   = o_rc;
+                        o_rc      += o_stride;
+                        v_tile_in += v_stride;
+                    }
+#else
                     for (size_t c = 0; c < DV_tiles; ++c) {
                         hmx_fa_o_update_tile_first_deep(p_tile_in, v_tile_in, o_rc, pv_range);
                         o_rc      += o_stride;
                         v_tile_in += v_stride;
                     }
+#endif
                 } else {
                     for (size_t c = 0; c < DV_tiles; ++c) {
-                        hmx_fa_o_update_tile_first(p_tile_in, v_tile_in, o_rc, n_col_tiles);
+                        hmx_fa_o_update_tile_first_pipe(p_tile_in, v_tile_in, o_rc, n_col_tiles, &prev_out);
                         o_rc      += o_stride;
                         v_tile_in += v_stride;
                     }
                 }
             } else {
                 for (size_t c = 0; c < DV_tiles; ++c) {
-                    hmx_fa_o_update_tile_first_masked(p_tile_in, v_tile_in, o_rc, n_col_tiles, cmask);
+                    hmx_fa_o_update_tile_first_pipe_masked(p_tile_in, v_tile_in, o_rc, n_col_tiles, cmask, &prev_out);
                     o_rc      += o_stride;
                     v_tile_in += v_stride;
                 }
@@ -5398,26 +5445,49 @@ static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
         if (cmask == full_mask) {
             if (n_col_tiles <= 32u) {
                 const uint32_t pv_range = (uint32_t) (n_col_tiles * HMX_FP16_TILE_SIZE - 1u);
+#if __HVX_ARCH__ >= 73
+                hmx_fa_o_update_tile_pipe_deep(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, pv_range, &prev_out);
+                o_rc      += o_stride;
+                v_tile_in += v_stride;
+                for (size_t c = 1; c < DV_tiles; ++c) {
+                    asm volatile(
+                        HMX_LOAD_MPY_F16("%1", "%2", "%0")
+                        HMX_STORE_CVT_SM("%6", "%7")
+                        HMX_LOAD_MPY_DEEP_F16("%4", "%5", "%3")
+                        HMX_CVT_HF_ACC("%8")
+                        :
+                        : "r"(2047), "r"(d_diag), "r"(o_rc),
+                          "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+                          "r"(prev_out), "r"(0), "r"(2u)
+                        : "memory"
+                    );
+                    prev_out   = o_rc;
+                    o_rc      += o_stride;
+                    v_tile_in += v_stride;
+                }
+#else
                 for (size_t c = 0; c < DV_tiles; ++c) {
                     hmx_fa_o_update_tile_deep(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, pv_range);
                     o_rc      += o_stride;
                     v_tile_in += v_stride;
                 }
+#endif
             } else {
                 for (size_t c = 0; c < DV_tiles; ++c) {
-                    hmx_fa_o_update_tile(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, n_col_tiles);
+                    hmx_fa_o_update_tile_pipe(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, n_col_tiles, &prev_out);
                     o_rc      += o_stride;
                     v_tile_in += v_stride;
                 }
             }
         } else {
             for (size_t c = 0; c < DV_tiles; ++c) {
-                hmx_fa_o_update_tile_masked(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, n_col_tiles, cmask);
+                hmx_fa_o_update_tile_pipe_masked(d_diag, o_rc, p_tile_in, v_tile_in, o_rc, n_col_tiles, cmask, &prev_out);
                 o_rc      += o_stride;
                 v_tile_in += v_stride;
             }
         }
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 // Populate per-GQA-row ALiBi slopes for a given KV head.

@@ -373,6 +373,12 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
 #define HMX_CLRACC_F16() \
     "mxclracc.hf\n"
 
+#define HMX_SWAPACC_HF() \
+    "mxswapacc.hf\n"
+
+#define HMX_CVT_HF_ACC(ctrl) \
+    "cvt.hf = acc(" ctrl ")\n"
+
 // --- Fixed-point INT HMX inline asm macros and helpers (v73+) ---
 
 #define HMX_CLRACC_INT() \

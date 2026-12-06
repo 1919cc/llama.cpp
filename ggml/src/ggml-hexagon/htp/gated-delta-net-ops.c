@@ -2292,13 +2292,14 @@ struct htp_gdn_batch_context {
     const struct htp_gdn_kernel_params * kparams;
 };
 
-static inline void gdn_hmx_run_gemm(
+static inline void gdn_hmx_run_gemm_pipe(
     const __fp16 * row_tiles,
     const __fp16 * col_tiles,
     __fp16 *       out_tiles,
     uint32_t       n_row_tiles,
     uint32_t       n_col_tiles,
-    uint32_t       n_dot_tiles
+    uint32_t       n_dot_tiles,
+    __fp16 **      prev_out
 ) {
     const size_t dot_stride = (size_t) n_dot_tiles * HMX_FP16_TILE_N_ELMS;
     for (uint32_t r = 0; r < n_row_tiles; ++r) {
@@ -2307,7 +2308,7 @@ static inline void gdn_hmx_run_gemm(
         __fp16 *       o_tile  = out_tiles + r * n_col_tiles * HMX_FP16_TILE_N_ELMS;
 
         for (uint32_t c = 0; c < n_col_tiles; ++c) {
-            hmx_fa_qk_dot_tile(r_tiles, c_tiles, o_tile, n_dot_tiles);
+            hmx_fa_qk_dot_tile_pipe(r_tiles, c_tiles, o_tile, n_dot_tiles, prev_out);
             c_tiles += dot_stride;
             o_tile  += HMX_FP16_TILE_N_ELMS;
         }
@@ -2315,11 +2316,12 @@ static inline void gdn_hmx_run_gemm(
 }
 
 // HMX FP16 dot where row_tiles are laid out col-major [d][r] (tile stride 2 along dot dim).
-static inline void gdn_hmx_dot_row_stride2_tile(
+static inline void gdn_hmx_dot_row_stride2_tile_pipe(
     const __fp16 * row_tiles,
     const __fp16 * col_tiles,
     __fp16 *       out_tile,
-    size_t         n_dot_tiles
+    size_t         n_dot_tiles,
+    __fp16 **      prev_out
 ) {
     if (n_dot_tiles == 4u) {
         asm volatile(
@@ -2354,18 +2356,15 @@ static inline void gdn_hmx_dot_row_stride2_tile(
             );
         }
     }
-    asm volatile(
-        HMX_STORE_AFTER_F16("%0", "%1")
-        :
-        : "r"(out_tile), "r"(0)
-        : "memory"
-    );
+    hmx_fa_pipe_commit(out_tile, prev_out);
 }
 
 static void gdn_hmx_kk_worker(const htp_thread_t * th, void * data) {
     (void) th;
     const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     const size_t   dot_stride = (size_t) n_sv_tiles * HMX_FP16_TILE_N_ELMS;
     const uint32_t buf_idx    = bctx->kk_buf;
@@ -2376,16 +2375,19 @@ static void gdn_hmx_kk_worker(const htp_thread_t * th, void * data) {
         const __fp16 * k_col0 = bctx->heads[h].k_col_tiles + 0u * dot_stride;
         const __fp16 * k_col1 = bctx->heads[h].k_col_tiles + 1u * dot_stride;
         __fp16 *       kk     = bctx->heads[h].kk_tiles;
-        gdn_hmx_dot_row_stride2_tile(k_row0, k_col0, kk + 0u * HMX_FP16_TILE_N_ELMS, n_sv_tiles);
-        gdn_hmx_dot_row_stride2_tile(k_row1, k_col0, kk + 2u * HMX_FP16_TILE_N_ELMS, n_sv_tiles);
-        gdn_hmx_dot_row_stride2_tile(k_row1, k_col1, kk + 3u * HMX_FP16_TILE_N_ELMS, n_sv_tiles);
+        gdn_hmx_dot_row_stride2_tile_pipe(k_row0, k_col0, kk + 0u * HMX_FP16_TILE_N_ELMS, n_sv_tiles, &prev_out);
+        gdn_hmx_dot_row_stride2_tile_pipe(k_row1, k_col0, kk + 2u * HMX_FP16_TILE_N_ELMS, n_sv_tiles, &prev_out);
+        gdn_hmx_dot_row_stride2_tile_pipe(k_row1, k_col1, kk + 3u * HMX_FP16_TILE_N_ELMS, n_sv_tiles, &prev_out);
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 static void gdn_hmx_qk_worker(const htp_thread_t * th, void * data) {
     (void) th;
     const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     const size_t   dot_stride = (size_t) n_sv_tiles * HMX_FP16_TILE_N_ELMS;
     // Skip upper-right tile (0,1): decay_a[0..31, 32..63] is strictly zero.
@@ -2395,30 +2397,37 @@ static void gdn_hmx_qk_worker(const htp_thread_t * th, void * data) {
         const __fp16 * k_col0 = bctx->heads[h].k_col_tiles + 0u * dot_stride;
         const __fp16 * k_col1 = bctx->heads[h].k_col_tiles + 1u * dot_stride;
         __fp16 *       qk     = bctx->heads[h].qk_tiles;
-        hmx_fa_qk_dot_tile(q_row0, k_col0, qk + 0u * HMX_FP16_TILE_N_ELMS, n_sv_tiles);
-        hmx_fa_qk_dot_tile(q_row1, k_col0, qk + 2u * HMX_FP16_TILE_N_ELMS, n_sv_tiles);
-        hmx_fa_qk_dot_tile(q_row1, k_col1, qk + 3u * HMX_FP16_TILE_N_ELMS, n_sv_tiles);
+        hmx_fa_qk_dot_tile_pipe(q_row0, k_col0, qk + 0u * HMX_FP16_TILE_N_ELMS, n_sv_tiles, &prev_out);
+        hmx_fa_qk_dot_tile_pipe(q_row1, k_col0, qk + 2u * HMX_FP16_TILE_N_ELMS, n_sv_tiles, &prev_out);
+        hmx_fa_qk_dot_tile_pipe(q_row1, k_col1, qk + 3u * HMX_FP16_TILE_N_ELMS, n_sv_tiles, &prev_out);
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 static void gdn_hmx_ks_worker(const htp_thread_t * th, void * data) {
     (void) th;
     const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     for (uint32_t h = 0; h < bctx->n_batch; ++h) {
-        gdn_hmx_run_gemm(bctx->heads[h].k_prime_row_tiles, bctx->heads[h].s_col_tiles, bctx->heads[h].v_inter_tiles, 2u, n_sv_tiles, n_sv_tiles);
+        gdn_hmx_run_gemm_pipe(bctx->heads[h].k_prime_row_tiles, bctx->heads[h].s_col_tiles, bctx->heads[h].v_inter_tiles, 2u, n_sv_tiles, n_sv_tiles, &prev_out);
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 static void gdn_hmx_qs_worker(const htp_thread_t * th, void * data) {
     (void) th;
     const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     for (uint32_t h = 0; h < bctx->n_batch; ++h) {
-        gdn_hmx_run_gemm(bctx->heads[h].q_prime_row_tiles, bctx->heads[h].s_col_tiles, bctx->heads[h].o_inter_tiles, 2u, n_sv_tiles, n_sv_tiles);
+        gdn_hmx_run_gemm_pipe(bctx->heads[h].q_prime_row_tiles, bctx->heads[h].s_col_tiles, bctx->heads[h].o_inter_tiles, 2u, n_sv_tiles, n_sv_tiles, &prev_out);
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 static void gdn_hmx_inv10_worker(const htp_thread_t * th, void * data) {
@@ -2446,6 +2455,8 @@ static void gdn_hmx_delta_worker(const htp_thread_t * th, void * data) {
     (void) th;
     const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     const size_t   dot_stride = 2u * HMX_FP16_TILE_N_ELMS;
     // Write delta_tiles in col-major order [c][r] so O_INTRA reads in place.
@@ -2457,17 +2468,20 @@ static void gdn_hmx_delta_worker(const htp_thread_t * th, void * data) {
         const __fp16 * c_tiles = head->v_prime_col_tiles;
         for (uint32_t c = 0; c < n_sv_tiles; ++c) {
             __fp16 * o_tile = head->delta_tiles + (c * 2u) * HMX_FP16_TILE_N_ELMS;
-            hmx_fa_qk_dot_tile(inv_r0, c_tiles, o_tile + 0u * HMX_FP16_TILE_N_ELMS, 1u);
-            hmx_fa_qk_dot_tile(inv_r1, c_tiles, o_tile + 1u * HMX_FP16_TILE_N_ELMS, 2u);
+            hmx_fa_qk_dot_tile_pipe(inv_r0, c_tiles, o_tile + 0u * HMX_FP16_TILE_N_ELMS, 1u, &prev_out);
+            hmx_fa_qk_dot_tile_pipe(inv_r1, c_tiles, o_tile + 1u * HMX_FP16_TILE_N_ELMS, 2u, &prev_out);
             c_tiles += dot_stride;
         }
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 static void gdn_hmx_o_intra_worker(const htp_thread_t * th, void * data) {
     (void) th;
     const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     const size_t   dot_stride = 2u * HMX_FP16_TILE_N_ELMS;
     // a_row_tiles[0,1] is strictly zero, so row tile 0 only needs dot tile 0.
@@ -2478,22 +2492,26 @@ static void gdn_hmx_o_intra_worker(const htp_thread_t * th, void * data) {
         __fp16 *       o_r0 = bctx->heads[h].o_intra_tiles;
         __fp16 *       o_r1 = bctx->heads[h].o_intra_tiles + n_sv_tiles * HMX_FP16_TILE_N_ELMS;
         for (uint32_t c = 0; c < n_sv_tiles; ++c) {
-            hmx_fa_qk_dot_tile(a_r0, d_c, o_r0 + c * HMX_FP16_TILE_N_ELMS, 1u);
-            hmx_fa_qk_dot_tile(a_r1, d_c, o_r1 + c * HMX_FP16_TILE_N_ELMS, 2u);
+            hmx_fa_qk_dot_tile_pipe(a_r0, d_c, o_r0 + c * HMX_FP16_TILE_N_ELMS, 1u, &prev_out);
+            hmx_fa_qk_dot_tile_pipe(a_r1, d_c, o_r1 + c * HMX_FP16_TILE_N_ELMS, 2u, &prev_out);
             d_c += dot_stride;
         }
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 static void gdn_hmx_s_update_worker(const htp_thread_t * th, void * data) {
     (void) th;
     const struct htp_gdn_batch_context * bctx = (const struct htp_gdn_batch_context *) data;
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) bctx->hmx_scales));
+    hmx_fa_pipe_init();
+    __fp16 * prev_out = NULL;
     const uint32_t n_sv_tiles = bctx->S_v >> 5;
     const uint32_t buf_idx    = bctx->s_update_buf;
     for (uint32_t h = 0; h < bctx->n_batch; ++h) {
-        gdn_hmx_run_gemm(bctx->heads[h].d_row_tiles, bctx->heads[h].k_col_tiles_64x128[buf_idx], bctx->heads[h].s_update_tiles, n_sv_tiles, n_sv_tiles, 2u);
+        gdn_hmx_run_gemm_pipe(bctx->heads[h].d_row_tiles, bctx->heads[h].k_col_tiles_64x128[buf_idx], bctx->heads[h].s_update_tiles, n_sv_tiles, n_sv_tiles, 2u, &prev_out);
     }
+    hmx_fa_pipe_flush(prev_out);
 }
 
 static inline float gdn_vtcm_load_f32(const float * vtcm_arr, uint32_t idx) {

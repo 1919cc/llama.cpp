@@ -48,6 +48,92 @@ static const int16_t d_tile_scatter_offsets[64] __attribute__((aligned(128))) = 
 };
 // Inner HMX tile computation kernels
 
+// On v73+, cvt.hf converts acc -> cvt, clears acc, and swaps acc banks, so storing
+// prev_out from cvt can overlap with the next tile's HMX multiply.
+#if __HVX_ARCH__ >= 73
+static inline void hmx_fa_pipe_init(void) {
+    asm volatile(
+        HMX_CLRACC_F16()
+        HMX_SWAPACC_HF()
+        HMX_CLRACC_F16()
+        : : : "memory"
+    );
+}
+
+static inline void hmx_fa_pipe_commit(__fp16 * out_tile, __fp16 ** prev_out) {
+    if (*prev_out) {
+        asm volatile(
+            HMX_STORE_CVT_SM("%0", "%1")
+            : : "r"(*prev_out), "r"(0) : "memory"
+        );
+    }
+    asm volatile(
+        HMX_CVT_HF_ACC("%0")
+        : : "r"(2u) : "memory"
+    );
+    *prev_out = out_tile;
+}
+
+static inline void hmx_fa_pipe_flush(__fp16 * prev_out) {
+    if (prev_out) {
+        asm volatile(
+            HMX_STORE_CVT_SM("%0", "%1")
+            : : "r"(prev_out), "r"(0) : "memory"
+        );
+    }
+}
+#else
+static inline void hmx_fa_pipe_init(void) {}
+
+static inline void hmx_fa_pipe_commit(__fp16 * out_tile, __fp16 ** prev_out) {
+    (void) prev_out;
+    asm volatile(
+        HMX_STORE_AFTER_F16("%0", "%1")
+        : : "r"(out_tile), "r"(0) : "memory"
+    );
+}
+
+static inline void hmx_fa_pipe_flush(__fp16 * prev_out) {
+    (void) prev_out;
+}
+#endif
+
+static inline void hmx_fa_qk_dot_tile_pipe(
+    const __fp16 * row_tiles,
+    const __fp16 * col_tiles,
+    __fp16 *       out_tile,
+    size_t         n_dot_tiles,
+    __fp16 **      prev_out
+) {
+    if (n_dot_tiles == 1) {
+        asm volatile(
+            HMX_LOAD_MPY_F16("%1", "%2", "%0")
+            :
+            : "r"(2047), "r"(row_tiles), "r"(col_tiles)
+            : "memory"
+        );
+    } else if (n_dot_tiles <= 32) {
+        const uint32_t range = (uint32_t) (n_dot_tiles * HMX_FP16_TILE_SIZE - 1u);
+        asm volatile(
+            HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+            :
+            : "r"(range), "r"(row_tiles), "r"(col_tiles)
+            : "memory"
+        );
+    } else {
+        for (size_t k = 0; k < n_dot_tiles; ++k) {
+            asm volatile(
+                HMX_LOAD_MPY_F16("%1", "%2", "%0")
+                :
+                : "r"(2047), "r"(row_tiles), "r"(col_tiles)
+            );
+            row_tiles += HMX_FP16_TILE_N_ELMS;
+            col_tiles += HMX_FP16_TILE_N_ELMS;
+        }
+    }
+    hmx_fa_pipe_commit(out_tile, prev_out);
+}
+
 static inline void hmx_fa_qk_dot_tile(
     const __fp16 * row_tiles,
     const __fp16 * col_tiles,
@@ -305,6 +391,199 @@ static inline void hmx_fa_o_update_tile_first_masked(
         : "r"(o_tile_out), "r"(0)
         : "memory"
     );
+}
+
+static inline void hmx_fa_o_update_tile_pipe(
+    const __fp16 * d_diag,
+    const __fp16 * o_rc,
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    size_t         n_col_tiles,
+    __fp16 **      prev_out
+) {
+    asm volatile(
+        HMX_LOAD_MPY_F16("%1", "%2", "%0")
+        :
+        : "r"(2047), "r"(d_diag), "r"(o_rc)
+    );
+    for (size_t k = 0; k < n_col_tiles; ++k) {
+        asm volatile(
+            HMX_LOAD_MPY_F16("%1", "%2", "%0")
+            :
+            : "r"(2047), "r"(p_tile_in), "r"(v_tile_in)
+        );
+        p_tile_in += HMX_FP16_TILE_N_ELMS;
+        v_tile_in += HMX_FP16_TILE_N_ELMS;
+    }
+    hmx_fa_pipe_commit(o_tile_out, prev_out);
+}
+
+static inline void hmx_fa_o_update_tile_pipe_deep(
+    const __fp16 * d_diag,
+    const __fp16 * o_rc,
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    uint32_t       pv_range,
+    __fp16 **      prev_out
+) {
+#if __HVX_ARCH__ >= 73
+    if (*prev_out) {
+        asm volatile(
+            HMX_LOAD_MPY_F16("%1", "%2", "%0")
+            HMX_STORE_CVT_SM("%6", "%7")
+            HMX_LOAD_MPY_DEEP_F16("%4", "%5", "%3")
+            HMX_CVT_HF_ACC("%8")
+            :
+            : "r"(2047), "r"(d_diag), "r"(o_rc),
+              "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+              "r"(*prev_out), "r"(0), "r"(2u)
+            : "memory"
+        );
+    } else {
+        asm volatile(
+            HMX_LOAD_MPY_F16("%1", "%2", "%0")
+            HMX_LOAD_MPY_DEEP_F16("%4", "%5", "%3")
+            HMX_CVT_HF_ACC("%6")
+            :
+            : "r"(2047), "r"(d_diag), "r"(o_rc),
+              "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+              "r"(2u)
+            : "memory"
+        );
+    }
+    *prev_out = o_tile_out;
+#else
+    (void) prev_out;
+    hmx_fa_o_update_tile_deep(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, pv_range);
+#endif
+}
+
+static inline void hmx_fa_o_update_tile_pipe_masked(
+    const __fp16 * d_diag,
+    const __fp16 * o_rc,
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    size_t         n_col_tiles,
+    uint32_t       cmask,
+    __fp16 **      prev_out
+) {
+    const uint32_t c_lo    = (uint32_t) __builtin_ctz(cmask);
+    const uint32_t shifted = cmask >> c_lo;
+    if ((shifted & (shifted + 1u)) == 0u) {
+        const uint32_t n_run = 32u - (uint32_t) __builtin_clz(shifted);
+        hmx_fa_o_update_tile_pipe_deep(
+            d_diag, o_rc,
+            p_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            v_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            o_tile_out, n_run * HMX_FP16_TILE_SIZE - 1u, prev_out);
+        return;
+    }
+    asm volatile(
+        HMX_LOAD_MPY_F16("%1", "%2", "%0")
+        :
+        : "r"(2047), "r"(d_diag), "r"(o_rc)
+    );
+    for (size_t k = 0; k < n_col_tiles; ++k) {
+        if (cmask & (1u << k)) {
+            asm volatile(
+                HMX_LOAD_MPY_F16("%1", "%2", "%0")
+                :
+                : "r"(2047), "r"(p_tile_in), "r"(v_tile_in)
+            );
+        }
+        p_tile_in += HMX_FP16_TILE_N_ELMS;
+        v_tile_in += HMX_FP16_TILE_N_ELMS;
+    }
+    hmx_fa_pipe_commit(o_tile_out, prev_out);
+}
+
+static inline void hmx_fa_o_update_tile_first_pipe_deep(
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    uint32_t       pv_range,
+    __fp16 **      prev_out
+) {
+#if __HVX_ARCH__ >= 73
+    if (*prev_out) {
+        asm volatile(
+            HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+            HMX_STORE_CVT_SM("%3", "%4")
+            HMX_CVT_HF_ACC("%5")
+            :
+            : "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+              "r"(*prev_out), "r"(0), "r"(2u)
+            : "memory"
+        );
+    } else {
+        asm volatile(
+            HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+            HMX_CVT_HF_ACC("%3")
+            :
+            : "r"(pv_range), "r"(p_tile_in), "r"(v_tile_in),
+              "r"(2u)
+            : "memory"
+        );
+    }
+    *prev_out = o_tile_out;
+#else
+    (void) prev_out;
+    hmx_fa_o_update_tile_first_deep(p_tile_in, v_tile_in, o_tile_out, pv_range);
+#endif
+}
+
+static inline void hmx_fa_o_update_tile_first_pipe(
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    size_t         n_col_tiles,
+    __fp16 **      prev_out
+) {
+    for (size_t k = 0; k < n_col_tiles; ++k) {
+        asm volatile(
+            HMX_LOAD_MPY_F16("%1", "%2", "%0")
+            :
+            : "r"(2047), "r"(p_tile_in), "r"(v_tile_in)
+        );
+        p_tile_in += HMX_FP16_TILE_N_ELMS;
+        v_tile_in += HMX_FP16_TILE_N_ELMS;
+    }
+    hmx_fa_pipe_commit(o_tile_out, prev_out);
+}
+
+static inline void hmx_fa_o_update_tile_first_pipe_masked(
+    const __fp16 * p_tile_in,
+    const __fp16 * v_tile_in,
+    __fp16 *       o_tile_out,
+    size_t         n_col_tiles,
+    uint32_t       cmask,
+    __fp16 **      prev_out
+) {
+    const uint32_t c_lo    = (uint32_t) __builtin_ctz(cmask);
+    const uint32_t shifted = cmask >> c_lo;
+    if ((shifted & (shifted + 1u)) == 0u) {
+        const uint32_t n_run = 32u - (uint32_t) __builtin_clz(shifted);
+        hmx_fa_o_update_tile_first_pipe_deep(
+            p_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            v_tile_in + (size_t) c_lo * HMX_FP16_TILE_N_ELMS,
+            o_tile_out, n_run * HMX_FP16_TILE_SIZE - 1u, prev_out);
+        return;
+    }
+    for (size_t k = 0; k < n_col_tiles; ++k) {
+        if (cmask & (1u << k)) {
+            asm volatile(
+                HMX_LOAD_MPY_F16("%1", "%2", "%0")
+                :
+                : "r"(2047), "r"(p_tile_in), "r"(v_tile_in)
+            );
+        }
+        p_tile_in += HMX_FP16_TILE_N_ELMS;
+        v_tile_in += HMX_FP16_TILE_N_ELMS;
+    }
+    hmx_fa_pipe_commit(o_tile_out, prev_out);
 }
 
 static inline void hmx_fa_o_norm_tile(
