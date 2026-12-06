@@ -1310,6 +1310,65 @@ DEFINE_RMS_NORM_APPLY_4ROWS(mul_f32_f16_f16,       true,  false, true,  true)
 DEFINE_RMS_NORM_APPLY_4ROWS(mul_f16_f32_f32,       true,  true,  false, false)
 DEFINE_RMS_NORM_APPLY_4ROWS(mul_f16_f16_f32,       true,  true,  true,  false)
 
+#define DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(SFX, S0_F16, S1_F16, S2_F16, D_F16)                                       \
+    static inline void rms_norm_apply_4rows_inl_mul_add_##SFX(const uint8_t * restrict src,                            \
+                                                              size_t src_stride,                                       \
+                                                              const uint8_t * restrict mul,                            \
+                                                              const uint8_t * restrict add,                            \
+                                                              size_t add_stride,                                       \
+                                                              uint8_t * restrict dst,                                  \
+                                                              size_t dst_stride,                                       \
+                                                              uint32_t n,                                              \
+                                                              HVX_Vector scale_v0,                                     \
+                                                              HVX_Vector scale_v1,                                     \
+                                                              HVX_Vector scale_v2,                                     \
+                                                              HVX_Vector scale_v3) {                                   \
+        const HVX_Vector scale_qf0 = Q6_Vqf32_vadd_VsfVsf(scale_v0, Q6_V_vzero());                                     \
+        const HVX_Vector scale_qf1 = Q6_Vqf32_vadd_VsfVsf(scale_v1, Q6_V_vzero());                                     \
+        const HVX_Vector scale_qf2 = Q6_Vqf32_vadd_VsfVsf(scale_v2, Q6_V_vzero());                                     \
+        const HVX_Vector scale_qf3 = Q6_Vqf32_vadd_VsfVsf(scale_v3, Q6_V_vzero());                                     \
+        _Pragma("clang loop unroll(disable) pipeline(disable)")                                                        \
+        for (uint32_t i = 0; i < n; i += 64) {                                                                         \
+            const HVX_VectorPair wp = rms_load_pair_f32(mul, i, S1_F16);                                               \
+            const HVX_Vector     w0 = Q6_V_lo_W(wp);                                                                   \
+            const HVX_Vector     w1 = Q6_V_hi_W(wp);                                                                   \
+            const uint8_t * restrict s = src;                                                                          \
+            const uint8_t * restrict a = add;                                                                          \
+            uint8_t * restrict       d = dst;                                                                          \
+            {                                                                                                          \
+                HVX_VectorPair sp = rms_load_pair_f32(s, i, S0_F16);                                                   \
+                HVX_VectorPair ap = rms_load_pair_f32(a, i, S2_F16);                                                   \
+                HVX_Vector q0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(sp), w0), scale_qf0), Q6_V_lo_W(ap)); \
+                HVX_Vector q1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(sp), w1), scale_qf0), Q6_V_hi_W(ap)); \
+                rms_store_pair_qf32(d, i, q0, q1, D_F16);                                                              \
+            }                                                                                                          \
+            s += src_stride; a += add_stride; d += dst_stride;                                                         \
+            {                                                                                                          \
+                HVX_VectorPair sp = rms_load_pair_f32(s, i, S0_F16);                                                   \
+                HVX_VectorPair ap = rms_load_pair_f32(a, i, S2_F16);                                                   \
+                HVX_Vector q0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(sp), w0), scale_qf1), Q6_V_lo_W(ap)); \
+                HVX_Vector q1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(sp), w1), scale_qf1), Q6_V_hi_W(ap)); \
+                rms_store_pair_qf32(d, i, q0, q1, D_F16);                                                              \
+            }                                                                                                          \
+            s += src_stride; a += add_stride; d += dst_stride;                                                         \
+            {                                                                                                          \
+                HVX_VectorPair sp = rms_load_pair_f32(s, i, S0_F16);                                                   \
+                HVX_VectorPair ap = rms_load_pair_f32(a, i, S2_F16);                                                   \
+                HVX_Vector q0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(sp), w0), scale_qf2), Q6_V_lo_W(ap)); \
+                HVX_Vector q1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(sp), w1), scale_qf2), Q6_V_hi_W(ap)); \
+                rms_store_pair_qf32(d, i, q0, q1, D_F16);                                                              \
+            }                                                                                                          \
+            s += src_stride; a += add_stride; d += dst_stride;                                                         \
+            {                                                                                                          \
+                HVX_VectorPair sp = rms_load_pair_f32(s, i, S0_F16);                                                   \
+                HVX_VectorPair ap = rms_load_pair_f32(a, i, S2_F16);                                                   \
+                HVX_Vector q0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(sp), w0), scale_qf3), Q6_V_lo_W(ap)); \
+                HVX_Vector q1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(sp), w1), scale_qf3), Q6_V_hi_W(ap)); \
+                rms_store_pair_qf32(d, i, q0, q1, D_F16);                                                              \
+            }                                                                                                          \
+        }                                                                                                              \
+    }
+
 DEFINE_RMS_NORM_APPLY_ROW(mul_add_f32_f32_f32_f32, true,  true,  false, false, false, false)
 DEFINE_RMS_NORM_APPLY_ROW(mul_add_f32_f32_f32_f16, true,  true,  false, false, false, true)
 DEFINE_RMS_NORM_APPLY_ROW(mul_add_f32_f32_f16_f32, true,  true,  false, false, true,  false)
@@ -1325,8 +1384,26 @@ DEFINE_RMS_NORM_APPLY_ROW(mul_add_f16_f16_f32_f32, true,  true,  true,  true,  f
 DEFINE_RMS_NORM_APPLY_ROW(mul_add_f16_f16_f32_f16, true,  true,  true,  true,  false, true)
 DEFINE_RMS_NORM_APPLY_ROW(mul_add_f16_f16_f16_f32, true,  true,  true,  true,  true,  false)
 
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f32_f32_f32, false, false, false, false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f32_f32_f16, false, false, false, true)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f32_f16_f32, false, false, true,  false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f32_f16_f16, false, false, true,  true)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f16_f32_f32, false, true,  false, false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f16_f32_f16, false, true,  false, true)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f16_f16_f32, false, true,  true,  false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f32_f16_f16_f16, false, true,  true,  true)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f32_f32_f32, true,  false, false, false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f32_f32_f16, true,  false, false, true)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f32_f16_f32, true,  false, true,  false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f32_f16_f16, true,  false, true,  true)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f16_f32_f32, true,  true,  false, false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f16_f32_f16, true,  true,  false, true)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f16_f16_f32, true,  true,  true,  false)
+DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD(f16_f16_f16_f16, true,  true,  true,  true)
+
 #undef DEFINE_RMS_NORM_APPLY_ROW
 #undef DEFINE_RMS_NORM_APPLY_4ROWS
+#undef DEFINE_RMS_NORM_APPLY_4ROWS_MUL_ADD
 
 #define DEFINE_RMS_NORM_BLOCK_FNS(SFX, S0_TY)                                                                          \
     static __attribute__((noinline)) void rms_norm_apply_tile_row_##SFX(const uint8_t * restrict src,                  \
@@ -1467,7 +1544,23 @@ DEFINE_RMS_NORM_APPLY_ROW(mul_add_f16_f16_f16_f32, true,  true,  true,  true,  t
         const uint8_t * restrict mul_local = mul_base + (size_t) src1_row_start * mul_stride;                          \
         const uint8_t * restrict add_local = (const uint8_t *) add;                                                    \
         uint8_t * restrict       dst_local = (uint8_t *) dst;                                                          \
-        for (uint32_t ir = 0; ir < num_rows; ir++) {                                                                   \
+        uint32_t ir = 0;                                                                                               \
+        if ((ne0 & 63u) == 0 && mul_stride == 0) {                                                                     \
+            for (; ir + 4 <= num_rows; ir += 4) {                                                                      \
+                HVX_Vector scale_v0, scale_v1, scale_v2, scale_v3;                                                     \
+                rms_norm_4rows_scale_precomp_##S0_TY(src_local, src0_row_size_aligned, ne0,                            \
+                                                     inv_ne0_v, eps_v, scale_param_v,                                  \
+                                                     &scale_v0, &scale_v1, &scale_v2, &scale_v3);                      \
+                rms_norm_apply_4rows_inl_mul_add_##SFX(src_local, src0_row_size_aligned, mul_base,                     \
+                                                       add_local, src2_row_size_aligned,                               \
+                                                       dst_local, dst_row_size_aligned, ne0,                           \
+                                                       scale_v0, scale_v1, scale_v2, scale_v3);                        \
+                src_local += 4 * src0_row_size_aligned;                                                                \
+                add_local += 4 * src2_row_size_aligned;                                                                \
+                dst_local += 4 * dst_row_size_aligned;                                                                 \
+            }                                                                                                          \
+        }                                                                                                              \
+        for (; ir < num_rows; ir++) {                                                                                  \
             HVX_Vector scale_v = rms_norm_row_scale_precomp_##S0_TY(src_local, ne0, inv_ne0_v, eps_v, scale_param_v);  \
             rms_norm_apply_row_inl_mul_add_##SFX(src_local, mul_local, add_local, dst_local, ne0, scale_v);            \
             src_local += src0_row_size_aligned;                                                                        \
