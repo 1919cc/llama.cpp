@@ -2945,6 +2945,28 @@ static inline void gdn_transpose_8rows_stage123(
     dst_tile1[ 8 + g] = Q6_V_lo_W(p37); dst_tile1[12 + g] = Q6_V_hi_W(p37);
 }
 
+static inline void gdn_transpose_4pairs_stage123(
+    HVX_Vector * restrict dst,
+    HVX_Vector            v0,
+    HVX_Vector            v1,
+    HVX_Vector            v2,
+    HVX_Vector            v3,
+    uint32_t              g
+) {
+    // Each v[k] packs [row(2k) cols 0..31, row(2k+1) cols 0..31] from Q6_W_vdeal_VVR(..., -2).
+    const HVX_VectorPair p0 = Q6_W_vshuff_VVR(v1, v0, -4);
+    const HVX_VectorPair p1 = Q6_W_vshuff_VVR(v3, v2, -4);
+    const HVX_VectorPair q0 = Q6_W_vshuff_VVR(Q6_V_hi_W(p0), Q6_V_lo_W(p0), -4);
+    const HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p1), Q6_V_lo_W(p1), -4);
+    const HVX_VectorPair s0 = Q6_W_vshuff_VVR(Q6_V_lo_W(q1), Q6_V_lo_W(q0), -16);
+    const HVX_VectorPair s1 = Q6_W_vshuff_VVR(Q6_V_hi_W(q1), Q6_V_hi_W(q0), -16);
+
+    dst[ 0 + g] = Q6_V_lo_W(s0);
+    dst[ 4 + g] = Q6_V_hi_W(s0);
+    dst[ 8 + g] = Q6_V_lo_W(s1);
+    dst[12 + g] = Q6_V_hi_W(s1);
+}
+
 static inline void gdn_transpose_pair_stage45(
     HVX_Vector * restrict dst_tile0,
     HVX_Vector * restrict dst_tile1
@@ -3293,13 +3315,11 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
 
 #if __HVX_ARCH__ >= 81
 static inline HVX_Vector gdn_exp2_pos_f16(HVX_Vector d_pos) {
-    // d_pos >= +0.0 (including -0.0): skip sign-bit clear; clamp at 15.0 (0x4B80) so 0x3C00 - t lands in [0, 1].
+    // d_pos >= +0.0 (including -0.0): clamp at 15.0 (0x4B80); degree-2 minimax in fp16 bits (monotonic, 1.0 at 0, 0.0 at 15).
     const HVX_Vector z   = Q6_Vhf_vmin_VhfVhf(d_pos, Q6_Vh_vsplat_R(0x4B80));
     const HVX_Vector t   = Q6_Vh_equals_Vhf_rnd(Q6_Vh_vadd_VhVh(z, Q6_Vh_vsplat_R(0x2800)));
     const HVX_Vector rho = Q6_V_vand_VV(t, Q6_Vh_vsplat_R(0x03FF));
-    const HVX_Vector r15 = Q6_Vh_vasl_VhR(rho, 5);
-    HVX_Vector       r   = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(r15, HVX_EXP2_FIXED_G2_PAIR), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1));
-    r                    = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(r, r15), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0));
+    const HVX_Vector r   = Q6_Vh_vmpyiacc_VhVhRb(Q6_Vh_vsplat_R(-11220), rho, 0x0b0b0b0b);
     return Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x3C00), t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(r, rho));
 }
 #else
@@ -3789,7 +3809,7 @@ static void gdn_hvx_phase6_worker(const htp_thread_t * th, unsigned int n, unsig
                 HVX_Vector *       dst_tile1 = (HVX_Vector *) (head->s_col_tiles + (size_t) (r0 * n_tiles + 2 * d + 1) * HMX_FP16_TILE_N_ELMS);
 
                 for (uint32_t g = 0; g < 4; ++g) {
-                    HVX_Vector rv[8];
+                    HVX_Vector lo[4], hi[4];
                     #pragma clang loop unroll(full)
                     for (uint32_t k = 0; k < 4; ++k) {
                         const uint32_t r = 4 * g + k;
@@ -3809,10 +3829,14 @@ static void gdn_hvx_phase6_worker(const htp_thread_t * th, unsigned int n, unsig
                         hvx_vmem(s1 + 0)  = gdn_ftz_f32(Q6_Vsf_equals_Vqf32(q1_lo));
                         hvx_vmem(s1 + 32) = gdn_ftz_f32(Q6_Vsf_equals_Vqf32(q1_hi));
 
-                        rv[2 * k + 0] = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q0_hi, q0_lo)));
-                        rv[2 * k + 1] = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1_hi, q1_lo)));
+                        const HVX_Vector     raw0 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q0_hi, q0_lo));
+                        const HVX_Vector     raw1 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1_hi, q1_lo));
+                        const HVX_VectorPair d01  = Q6_W_vdeal_VVR(raw1, raw0, -2);
+                        lo[k] = Q6_V_lo_W(d01);
+                        hi[k] = Q6_V_hi_W(d01);
                     }
-                    gdn_transpose_8rows_stage123(dst_tile0, dst_tile1, rv, g);
+                    gdn_transpose_4pairs_stage123(dst_tile0, lo[0], lo[1], lo[2], lo[3], g);
+                    gdn_transpose_4pairs_stage123(dst_tile1, hi[0], hi[1], hi[2], hi[3], g);
                 }
                 gdn_transpose_pair_stage45(dst_tile0, dst_tile1);
             }
