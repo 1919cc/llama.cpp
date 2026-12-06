@@ -631,9 +631,23 @@ static __attribute__((noinline)) uint32_t fa_scan_active_blocks(
 }
 
 #if __HVX_ARCH__ >= 81
+#if __HVX_ARCH__ >= 85
+static inline HVX_Vector fa_mul_f16_f16(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vhf_vmpy_VhfVhf(a, b);
+}
+
+static inline HVX_Vector fa_sub_f16_f16(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vhf_vsub_VhfVhf(a, b);
+}
+#else
 static inline HVX_Vector fa_mul_f16_f16(HVX_Vector a, HVX_Vector b) {
     return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, b));
 }
+
+static inline HVX_Vector fa_sub_f16_f16(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(a, b));
+}
+#endif
 
 static inline HVX_Vector fa_madd_f16_f16(HVX_Vector a, HVX_Vector b, HVX_Vector c) {
     return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(a, b), c));
@@ -652,6 +666,10 @@ static inline HVX_Vector fa_exp2_neg_f16(HVX_Vector x_v) {
 #else
 static inline HVX_Vector fa_mul_f16_f16(HVX_Vector a, HVX_Vector b) {
     return hvx_vec_mul_f16_f16(a, b);
+}
+
+static inline HVX_Vector fa_sub_f16_f16(HVX_Vector a, HVX_Vector b) {
+    return hvx_vec_sub_f16_f16(a, b);
 }
 
 static inline HVX_Vector fa_madd_f16_f16(HVX_Vector a, HVX_Vector b, HVX_Vector c) {
@@ -3374,10 +3392,10 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_exp_sum(
         HVX_Vector * pv_out0 = ((HVX_Vector *) p_st_base) + r1_half;
         #pragma clang loop unroll(disable)
         for (size_t ci = 0u; ci < n_vec; ++ci) {
-            const HVX_Vector p0 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb0[ci], vm0)));
-            const HVX_Vector p1 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb1[ci], vm1)));
-            const HVX_Vector p2 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb2[ci], vm2)));
-            const HVX_Vector p3 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb3[ci], vm3)));
+            const HVX_Vector p0 = fa_exp2_neg_f16(fa_sub_f16_f16(rb0[ci], vm0));
+            const HVX_Vector p1 = fa_exp2_neg_f16(fa_sub_f16_f16(rb1[ci], vm1));
+            const HVX_Vector p2 = fa_exp2_neg_f16(fa_sub_f16_f16(rb2[ci], vm2));
+            const HVX_Vector p3 = fa_exp2_neg_f16(fa_sub_f16_f16(rb3[ci], vm3));
 
             const HVX_VectorPair vp01 = Q6_W_vshuff_VVR(p1, p0, -2);
             const HVX_VectorPair vp23 = Q6_W_vshuff_VVR(p3, p2, -2);
@@ -3399,10 +3417,10 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_exp_sum(
             if (((cmask >> (ci * 2u)) & 3u) == 0u) {
                 continue;
             }
-            const HVX_Vector p0 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb0[ci], vm0)));
-            const HVX_Vector p1 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb1[ci], vm1)));
-            const HVX_Vector p2 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb2[ci], vm2)));
-            const HVX_Vector p3 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb3[ci], vm3)));
+            const HVX_Vector p0 = fa_exp2_neg_f16(fa_sub_f16_f16(rb0[ci], vm0));
+            const HVX_Vector p1 = fa_exp2_neg_f16(fa_sub_f16_f16(rb1[ci], vm1));
+            const HVX_Vector p2 = fa_exp2_neg_f16(fa_sub_f16_f16(rb2[ci], vm2));
+            const HVX_Vector p3 = fa_exp2_neg_f16(fa_sub_f16_f16(rb3[ci], vm3));
 
             __fp16 *     out_dtile = p_st_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
             HVX_Vector * pv_out0   = ((HVX_Vector *) out_dtile) + r1_half;
