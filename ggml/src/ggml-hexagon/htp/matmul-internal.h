@@ -475,6 +475,14 @@ typedef struct {
     hmx_glu_store_strip_fn_t      store_strip_fn;
 } hmx_output_glu_state_t;
 
+bool resolve_hmx_glu_store_fns_ex(
+        uint8_t glu_op,
+        size_t dst_elem_size,
+        bool vdeal_out,
+        hmx_glu_store_quad_fn_t * store_quad_fn,
+        hmx_glu_store_tail_fn_t * store_tail_fn,
+        hmx_glu_store_strip_fn_t * store_strip_fn);
+
 bool resolve_hmx_glu_store_fns(
         uint8_t glu_op,
         size_t dst_elem_size,
