@@ -163,9 +163,14 @@ static inline void q2_k_unpack_scales(const uint8_t * restrict tile, HVX_Vector 
     HVX_Vector v_sc = hvx_vmem(tile + 256);
     HVX_Vector v_l  = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(v_sc, Q6_Vb_vsplat_R(0x0F))));
     HVX_Vector v_mn = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(v_sc, 4)));
+#if __HVX_ARCH__ >= 79
+    *v_D = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_l), v_d);
+    *v_M = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_mn), v_m);
+#else
     // qf32 product: rounds like GGML_FP32_TO_FP16(d * scale) (qf16 is off by 1 ulp for many values on v73)
     *v_D = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_l), v_d));
     *v_M = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_mn), v_m));
+#endif
 }
 
 #define IQ2XXS_GROUPS          4           // 8-element grid entries per tile row
