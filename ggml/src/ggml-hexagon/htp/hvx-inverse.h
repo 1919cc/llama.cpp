@@ -89,6 +89,35 @@ static inline HVX_Vector hvx_vec_inverse_f16(HVX_Vector vals) {
     return recip;
 }
 
+// Reciprocal of even halfwords (lanes 0, 2, ..., 62) using half the FP32 conversion work.
+// Output even halfwords match hvx_vec_inverse_f16 bit-for-bit; set is_nonneg when vals >= 0.
+static inline HVX_Vector hvx_vec_inverse_even_f16(HVX_Vector vals, bool is_nonneg) {
+    const HVX_Vector     avals    = is_nonneg ? vals : Q6_V_vand_VV(vals, Q6_Vh_vsplat_R(0x7FFF));
+    const HVX_VectorPred is_small = Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R(0x101), avals);
+
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector to_f32_0 = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(avals, Q6_Vh_vsplat_R(0x3C00)));
+#else
+    const HVX_Vector to_f32_0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(avals, Q6_Vh_vsplat_R(0x3C00))));
+#endif
+
+    const HVX_Vector shl9     = Q6_Vw_vasl_VwR(to_f32_0, 9);
+    const HVX_Vector mant_u16 = Q6_Vh_vshuffo_VhVh(shl9, shl9);
+    const HVX_Vector exp_u16  = Q6_Vuh_vlsr_VuhR(Q6_Vh_vshuffo_VhVh(to_f32_0, to_f32_0), 7);
+
+    const HVX_Vector rm         = hvx_vec_recip_xp1_O3_unsigned(mant_u16);
+    const HVX_Vector vcl0       = Q6_Vuh_vcl0_Vuh(rm);
+    const HVX_Vector mant_recip = Q6_V_vand_VV(Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhVh(rm, vcl0), 5), Q6_Vh_vsplat_R(0x03FF));
+    const HVX_Vector exp_recip  = Q6_Vh_vasl_VhR(Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(143), exp_u16), vcl0), 10);
+
+    HVX_Vector recip = Q6_V_vmux_QVV(is_small, Q6_Vh_vsplat_R(0x7bff), Q6_V_vor_VV(exp_recip, mant_recip));
+    if (!is_nonneg) {
+        const HVX_VectorPred is_neg = Q6_Q_vcmp_gt_VhVh(avals, vals);
+        recip = Q6_V_vandor_VQR(recip, is_neg, 0x80008000);
+    }
+    return recip;
+}
+
 // Reciprocal of positive normal fp16 in [1.0f, 16384.0f] (e.g. 1 + exp(-|x|) in sigmoid).
 static inline HVX_Vector hvx_vec_inverse_pos_f16(HVX_Vector avals) {
     HVX_Vector mant_u16 = Q6_Vh_vasl_VhR(avals, 6);
