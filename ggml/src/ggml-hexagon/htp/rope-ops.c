@@ -54,10 +54,11 @@ struct htp_rope_context {
     float attn_factor;
     float theta_scale;
     float theta_scale_32;
-    float theta_powers[32];
     float corr_dims[2];
-    float precomp_freq[256] __attribute__((aligned(128)));
-    bool  has_precomp_freq;
+    const float * theta_powers;
+    const float * precomp_freq;
+    const float * step_cs;
+    bool          has_precomp_freq;
 
     uint32_t src0_nrows_per_hvx;
 
@@ -135,6 +136,26 @@ static __attribute__((noinline)) void rope_cache_hvx_32(float * cache, uint32_t 
     assert(((uintptr_t) (cache + i0)) % 128 == 0);
     hvx_vmem(cache + i0 + 0)  = vcos;
     hvx_vmem(cache + i0 + 32) = vsin;
+}
+
+static __attribute__((noinline)) void rope_cache_step_recurrence(float * restrict cache,
+                                                                 const float * restrict step_cs,
+                                                                 const uint32_t n_blocks) {
+    HVX_Vector * restrict vc       = (HVX_Vector *) cache;
+    const HVX_Vector * restrict vs = (const HVX_Vector *) step_cs;
+    #pragma clang loop unroll(disable)
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const HVX_Vector c  = vc[2u * b + 0u];
+        const HVX_Vector s  = vc[2u * b + 1u];
+        const HVX_Vector dc = vs[2u * b + 0u];
+        const HVX_Vector ds = vs[2u * b + 1u];
+        const HVX_Vector c_next = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(c, dc), Q6_Vqf32_vmpy_VsfVsf(s, ds)));
+        const HVX_Vector s_next = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(s, dc), Q6_Vqf32_vmpy_VsfVsf(c, ds)));
+        vc[2u * b + 0u] = c_next;
+        vc[2u * b + 1u] = s_next;
+    }
 }
 
 static __attribute__((noinline)) void rope_cache_init_precomp(const float pos,
@@ -1008,7 +1029,14 @@ static __attribute__((noinline)) void rope_neox_f16_ua_inplace(const struct htp_
     }
 }
 
-static inline void rope_init_token_cache(const struct htp_rope_context * rctx, uint32_t i2, float * cache) {
+struct rope_cache_state {
+    int32_t  prev_pos;
+    uint32_t rec_steps;
+    bool     prev_uniform;
+};
+
+static inline void rope_init_token_cache(const struct htp_rope_context * rctx, uint32_t i2,
+                                         struct rope_cache_state * st, float * cache) {
     const struct htp_tensor * dst = rctx->octx->dst;
     const uint32_t  ne2           = dst->ne[2];
     const int32_t * pos           = rctx->pos_data;
@@ -1018,30 +1046,59 @@ static inline void rope_init_token_cache(const struct htp_rope_context * rctx, u
     if (is_mrope) {
         // src1 holds four position arrays stacked along ne0: pos[i2 + k*ne2]
         const bool is_imrope = (rctx->mode == HTP_ROPE_TYPE_IMROPE);
-        const float pos_t = (float) pos[i2];
-        const float pos_h = (float) pos[i2 + ne2];
-        const float pos_w = (float) pos[i2 + ne2 * 2];
-        const float pos_e = (float) pos[i2 + ne2 * 3];
-        const int32_t sec_e = rctx->sections[0] + rctx->sections[1] + rctx->sections[2];
-        const bool e_unused = (pos_t == pos_e) ||
+        const int32_t ipos_t = pos[i2];
+        const int32_t ipos_h = pos[i2 + ne2];
+        const int32_t ipos_w = pos[i2 + ne2 * 2];
+        const int32_t ipos_e = pos[i2 + ne2 * 3];
+        const int32_t sec_e  = rctx->sections[0] + rctx->sections[1] + rctx->sections[2];
+        const bool e_unused  = (ipos_t == ipos_e) ||
             (rctx->sections[3] == 0 && (uint32_t) sec_e >= (rctx->ne_rot >> 1) &&
              (!is_imrope || (rctx->sections[0] > 0 && rctx->sections[1] > 0 && rctx->sections[2] > 0 &&
                              (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[0]) &&
                              (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[1] + 1) &&
                              (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[2] + 2))));
-        if (rctx->has_precomp_freq && !is_vision && pos_t == pos_h && pos_t == pos_w && e_unused) {
-            rope_cache_init_precomp(pos_t, rctx->precomp_freq, rctx->ne_rot >> 6, rctx->attn_factor, cache);
+        if (rctx->has_precomp_freq && !is_vision && ipos_t == ipos_h && ipos_t == ipos_w && e_unused) {
+            if (st->prev_uniform && ipos_t == st->prev_pos) {
+                return;
+            }
+            if (st->prev_uniform && st->rec_steps < 32u && ipos_t == st->prev_pos + 1) {
+                rope_cache_step_recurrence(cache, rctx->step_cs, rctx->ne_rot >> 6);
+                st->prev_pos = ipos_t;
+                st->rec_steps++;
+                return;
+            }
+            rope_cache_init_precomp((float) ipos_t, rctx->precomp_freq, rctx->ne_rot >> 6, rctx->attn_factor, cache);
+            st->prev_pos     = ipos_t;
+            st->rec_steps    = 0;
+            st->prev_uniform = true;
             return;
         }
+        st->prev_uniform = false;
+        st->rec_steps    = 0;
         mrope_cache_init(
-            pos_t, pos_h, pos_w, pos_e,
+            (float) ipos_t, (float) ipos_h, (float) ipos_w, (float) ipos_e,
             rctx->sections, is_imrope, is_vision,
             rctx->freq_scale, rctx->freq_factors, (float *) rctx->corr_dims,
             rctx->ne_rot, rctx->ext_factor, rctx->attn_factor,
             cache, rctx->theta_scale, rctx->theta_powers, rctx->theta_scale_32);
     } else if (rctx->has_precomp_freq) {
-        rope_cache_init_precomp((float) pos[i2], rctx->precomp_freq, rctx->ne_rot >> 6, rctx->attn_factor, cache);
+        const int32_t p = pos[i2];
+        if (st->prev_uniform && p == st->prev_pos) {
+            return;
+        }
+        if (st->prev_uniform && st->rec_steps < 32u && p == st->prev_pos + 1) {
+            rope_cache_step_recurrence(cache, rctx->step_cs, rctx->ne_rot >> 6);
+            st->prev_pos = p;
+            st->rec_steps++;
+            return;
+        }
+        rope_cache_init_precomp((float) p, rctx->precomp_freq, rctx->ne_rot >> 6, rctx->attn_factor, cache);
+        st->prev_pos     = p;
+        st->rec_steps    = 0;
+        st->prev_uniform = true;
     } else {
+        st->prev_uniform = false;
+        st->rec_steps    = 0;
         rope_cache_init(
             (float) pos[i2], rctx->freq_scale, rctx->freq_factors, (float *) rctx->corr_dims,
             rctx->ne_rot, rctx->ext_factor, rctx->attn_factor,
@@ -1095,6 +1152,7 @@ static void rope_task_contig(const htp_thread_t * th, unsigned int nth, unsigned
     uint32_t ir       = src0_start_row;
     uint32_t prev_i2  = (uint32_t) -1;
     uint32_t cur_slot = 0;
+    struct rope_cache_state cst = { 0, 0, false };
 
     for (uint32_t i3 = i3_start; i3 < ne3 && ir < src0_end_row; i3++) {
         uint32_t cur_i2       = (i3 == i3_start) ? i2_start : 0;
@@ -1120,7 +1178,7 @@ static void rope_task_contig(const htp_thread_t * th, unsigned int nth, unsigned
 
         if (rctx->ne_rot > 0 && cur_i2 != prev_i2) {
             prev_i2 = cur_i2;
-            rope_init_token_cache(rctx, cur_i2, theta_cache);
+            rope_init_token_cache(rctx, cur_i2, &cst, theta_cache);
         }
 
         for (uint32_t d = 0; d < dma_depth; d++) { dma_queue_pop_nowait(dma_q); }
@@ -1138,7 +1196,7 @@ static void rope_task_contig(const htp_thread_t * th, unsigned int nth, unsigned
                 const uint32_t run = MIN(rem_c, ne1 - cur_i1);
                 if (rctx->ne_rot > 0 && cur_i2 != prev_i2) {
                     prev_i2 = cur_i2;
-                    rope_init_token_cache(rctx, cur_i2, theta_cache);
+                    rope_init_token_cache(rctx, cur_i2, &cst, theta_cache);
                 }
                 rctx->compute_block(rctx, p, run, theta_cache);
                 p      += run * rctx->src0_row_size_aligned;
@@ -1214,6 +1272,7 @@ static void rope_task(const htp_thread_t * th, unsigned int nth, unsigned int it
     uint32_t ir = src0_start_row;
     uint32_t prev_i2 = (uint32_t) -1;
     uint32_t cur_slot = 0;
+    struct rope_cache_state cst = { 0, 0, false };
 
     for (uint32_t i3 = i3_start; i3 < ne3; i3++) { // batch
         const uint32_t i2_init = (i3 == i3_start) ? i2_start : 0;
@@ -1246,7 +1305,7 @@ static void rope_task(const htp_thread_t * th, unsigned int nth, unsigned int it
                 if (i2 != prev_i2) {
                     prev_i2 = i2;
                     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, i2);
-                    rope_init_token_cache(rctx, i2, theta_cache);
+                    rope_init_token_cache(rctx, i2, &cst, theta_cache);
                     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, i2);
                 }
 
@@ -1370,34 +1429,73 @@ static int execute_op_rope(struct htp_ops_context * octx) {
     struct htp_rope_context rctx;
     memset(&rctx, 0, sizeof(struct htp_rope_context));
 
-    const size_t pos_bytes = hex_round_up(htp_tensor_nbytes(src1), 128);
-    void * pos_buf = (pos_bytes <= octx->ctx->ddr_spad_size) ? octx->ctx->ddr_spad_base : memalign(128, pos_bytes);
-    if (!pos_buf) {
-        return HTP_STATUS_INTERNAL_ERR;
-    }
-    if (htp_tensor_read(&octx->ctx->main_th, pos_buf, pos_bytes, src1) == 0) {
-        if (pos_buf != octx->ctx->ddr_spad_base) {
-            free(pos_buf);
+    const uint32_t src0_nrows_per_hvx = fastdiv(nrows + n_hvx - 1, &octx->n_hvx_div);
+    const size_t   pos_raw_bytes      = htp_tensor_nbytes(src1);
+    const size_t   pos_bytes          = hex_round_up(pos_raw_bytes, 128);
+    const size_t   pos_reserve        = hex_round_up(pos_raw_bytes, 256);
+    const size_t   ff_reserve         = src2 ? layout.freq_factors_size_aligned : 0;
+    const size_t   tables_reserve     = 3328u; // 128B theta_powers + 1024B precomp_freq + 2048B step_cs (256B aligned)
+    const size_t   min_spad_bytes     = layout.bytes_per_hvx * n_hvx;
+    const bool     use_vtcm_pos       = (src1->type == HTP_TYPE_I32) &&
+                                        htp_tensor_is_contiguous(src1, sizeof(int32_t)) &&
+                                        pos_reserve <= 16384u &&
+                                        octx->ctx->vtcm_size >= pos_reserve + ff_reserve + min_spad_bytes;
+    const size_t   pos_ff_reserve     = (use_vtcm_pos ? pos_reserve : 0) + ff_reserve;
+    const bool     use_vtcm_tables    = octx->ctx->vtcm_size >= pos_ff_reserve + tables_reserve + min_spad_bytes;
+
+    dma_queue * main_dma_q = octx->ctx->dma[0];
+    void * pos_buf         = NULL;
+    size_t off_ff          = layout.off_freq_factors;
+    size_t off_tables      = 0;
+    size_t off_spad        = layout.off_spad;
+    uint32_t spad_block    = HTP_ROPE_SPAD_BLOCK;
+    size_t spad_per_hvx    = layout.bytes_per_hvx;
+
+    // Stage contiguous pos and precomputed trig tables in VTCM to avoid L1D/L2 traffic and overlap DMA with setup.
+    const size_t fixed_reserve = pos_ff_reserve + (use_vtcm_tables ? tables_reserve : 0);
+    if (use_vtcm_pos) {
+        pos_buf    = VTCM_LAYOUT_PTR(void, octx->ctx->vtcm_base, 0);
+        off_ff     = pos_reserve;
+        off_tables = pos_ff_reserve;
+        off_spad   = fixed_reserve;
+        dma_queue_push(main_dma_q, dma_make_data(pos_buf, src1->data), pos_reserve, 0, pos_raw_bytes, 1);
+    } else {
+        if (use_vtcm_tables) {
+            off_ff     = 0;
+            off_tables = ff_reserve;
+            off_spad   = fixed_reserve;
         }
-        return HTP_STATUS_INTERNAL_ERR;
+        pos_buf = (pos_bytes <= octx->ctx->ddr_spad_size) ? octx->ctx->ddr_spad_base : memalign(128, pos_bytes);
+        if (!pos_buf) {
+            return HTP_STATUS_INTERNAL_ERR;
+        }
+        if (htp_tensor_read(&octx->ctx->main_th, pos_buf, pos_bytes, src1) == 0) {
+            if (pos_buf != octx->ctx->ddr_spad_base) {
+                free(pos_buf);
+            }
+            return HTP_STATUS_INTERNAL_ERR;
+        }
     }
 
-    // Scale DMA block size up to 64 rows when live VTCM allows.
-    const size_t ff_reserve = src2 ? layout.freq_factors_size_aligned : 0;
-    size_t off_spad = layout.off_spad;
-    size_t off_ff   = layout.off_freq_factors;
-    uint32_t spad_block = HTP_ROPE_SPAD_BLOCK;
-    size_t spad_per_hvx = layout.bytes_per_hvx;
-    if (octx->ctx->vtcm_size > ff_reserve) {
-        const size_t avail_per_hvx = (octx->ctx->vtcm_size - ff_reserve) / n_hvx;
+    // Scale DMA block size up to 64 rows while preserving >= 4 blocks/thread for DMA overlap.
+    if (octx->ctx->vtcm_size > fixed_reserve) {
+        const size_t avail_per_hvx = (octx->ctx->vtcm_size - fixed_reserve) / n_hvx;
         if (avail_per_hvx > layout.theta_cache_size_aligned) {
             const size_t slot_row_bytes = (size_t) HTP_ROPE_SPAD_NSLOTS * layout.src0_row_size_aligned;
+            uint32_t blk_cap = 64u;
+            if (src0_nrows_per_hvx >= 4u * HTP_ROPE_SPAD_BLOCK) {
+                const uint32_t target_blk = ((src0_nrows_per_hvx >> 2) / HTP_ROPE_SPAD_BLOCK) * HTP_ROPE_SPAD_BLOCK;
+                blk_cap = MIN(blk_cap, MAX(target_blk, (uint32_t) HTP_ROPE_SPAD_BLOCK));
+            } else {
+                blk_cap = HTP_ROPE_SPAD_BLOCK;
+            }
             uint32_t max_blk = (uint32_t) ((avail_per_hvx - layout.theta_cache_size_aligned) / slot_row_bytes);
-            max_blk = (MIN(max_blk, 64u) / HTP_ROPE_SPAD_BLOCK) * HTP_ROPE_SPAD_BLOCK;
+            max_blk = (MIN(max_blk, blk_cap) / HTP_ROPE_SPAD_BLOCK) * HTP_ROPE_SPAD_BLOCK;
             if (max_blk > HTP_ROPE_SPAD_BLOCK) {
                 spad_block   = max_blk;
-                off_ff       = 0;
-                off_spad     = ff_reserve;
+                off_ff       = use_vtcm_pos ? pos_reserve : 0;
+                off_tables   = pos_ff_reserve;
+                off_spad     = fixed_reserve;
                 spad_per_hvx = layout.theta_cache_size_aligned + (size_t) spad_block * slot_row_bytes;
             }
         }
@@ -1411,12 +1509,10 @@ static int execute_op_rope(struct htp_ops_context * octx) {
     rctx.pos_data              = (const int32_t *) pos_buf;
 
     if (src2) {
-        dma_queue * dma_q = octx->ctx->dma[0];
         const size_t ff_size = src2->ne[0] * sizeof(float);
         float * vtcm_freq_factors = VTCM_LAYOUT_PTR(float, octx->ctx->vtcm_base, off_ff);
-        dma_queue_push(dma_q, dma_make_data(vtcm_freq_factors, src2->data),
+        dma_queue_push(main_dma_q, dma_make_data(vtcm_freq_factors, src2->data),
                        layout.freq_factors_size_aligned, 0, ff_size, 1);
-        dma_queue_pop(dma_q);
         rctx.freq_factors = vtcm_freq_factors;
     }
 
@@ -1432,7 +1528,25 @@ static int execute_op_rope(struct htp_ops_context * octx) {
 
     rctx.theta_scale    = kparams->theta_scale;
     rctx.theta_scale_32 = kparams->theta_scale_32;
-    hvx_rope_init_theta_powers(rctx.theta_powers, rctx.theta_scale);
+    float theta_powers_fb[32];
+    float * vtcm_precomp_freq = NULL;
+    float * vtcm_step_cs      = NULL;
+    if (use_vtcm_tables) {
+        float * vtcm_tp   = VTCM_LAYOUT_PTR(float, octx->ctx->vtcm_base, off_tables);
+        vtcm_precomp_freq = VTCM_LAYOUT_PTR(float, octx->ctx->vtcm_base, off_tables + 128u);
+        vtcm_step_cs      = VTCM_LAYOUT_PTR(float, octx->ctx->vtcm_base, off_tables + 1152u);
+        hvx_rope_init_theta_powers(vtcm_tp, rctx.theta_scale);
+        rctx.theta_powers = vtcm_tp;
+        rctx.precomp_freq = vtcm_precomp_freq;
+        rctx.step_cs      = vtcm_step_cs;
+    } else {
+        float tp = 1.0f;
+        for (int k = 0; k < 32; ++k) {
+            theta_powers_fb[k] = tp;
+            tp *= rctx.theta_scale;
+        }
+        rctx.theta_powers = theta_powers_fb;
+    }
     rctx.corr_dims[0]   = kparams->corr_dims[0];
     rctx.corr_dims[1]   = kparams->corr_dims[1];
 
@@ -1444,7 +1558,7 @@ static int execute_op_rope(struct htp_ops_context * octx) {
 
     rctx.nrows                 = nrows;
     rctx.row_start             = row_start;
-    rctx.src0_nrows_per_hvx    = fastdiv(nrows + n_hvx - 1, &octx->n_hvx_div);
+    rctx.src0_nrows_per_hvx    = src0_nrows_per_hvx;
     rctx.div_ne2_ne1           = kparams->div_ne2_ne1;
     rctx.div_ne1               = kparams->div_ne1;
 
@@ -1454,10 +1568,19 @@ static int execute_op_rope(struct htp_ops_context * octx) {
     const bool f16_aa    = (rctx.n_offs & 63) == 0;
 
     rctx.ne_rot = is_vision ? ne0 : (uint32_t) rctx.n_dims;
-    // Precompute per-dim frequency table once per op to avoid per-token freq_factors reciprocal.
-    if (rctx.ext_factor == 0.0f && rctx.ne_rot >= 64u && rctx.ne_rot <= 512u && (rctx.ne_rot & 63u) == 0u) {
+
+    // Retire src2 (and src1 if queued ahead) before reading rctx.freq_factors.
+    if (src2) {
+        if (use_vtcm_pos) {
+            dma_queue_pop(main_dma_q);
+        }
+        dma_queue_pop(main_dma_q);
+    }
+
+    // Precompute per-dim frequency table and unit rotation step (cos(w), sin(w)) once per op in VTCM.
+    if (use_vtcm_tables && rctx.ext_factor == 0.0f && rctx.ne_rot >= 64u && rctx.ne_rot <= 512u && (rctx.ne_rot & 63u) == 0u) {
         const uint32_t   nb   = rctx.ne_rot >> 6;
-        const HVX_Vector v_tp = hvx_vmemu(rctx.theta_powers);
+        const HVX_Vector v_tp = hvx_vmem(rctx.theta_powers);
         const HVX_Vector v_fs = hvx_vec_splat_f32(rctx.freq_scale);
         float            tb   = 1.0f;
         for (uint32_t b = 0; b < nb; ++b) {
@@ -1468,10 +1591,15 @@ static int execute_op_rope(struct htp_ops_context * octx) {
             if (rctx.freq_scale != 1.0f) {
                 vf = hvx_vec_mul_f32_f32(vf, v_fs);
             }
-            hvx_vmem(rctx.precomp_freq + b * 32u) = vf;
+            hvx_vmem(vtcm_precomp_freq + b * 32u) = vf;
             tb *= rctx.theta_scale_32;
         }
+        rope_cache_init_precomp(1.0f, vtcm_precomp_freq, nb, 1.0f, vtcm_step_cs);
         rctx.has_precomp_freq = true;
+    }
+
+    if (use_vtcm_pos && !src2) {
+        dma_queue_pop(main_dma_q);
     }
     if (is_f16) {
         if (is_neox || is_vision) {
@@ -1493,7 +1621,7 @@ static int execute_op_rope(struct htp_ops_context * octx) {
 
     work_queue_run(octx->ctx->hvx_queue, is_contig ? rope_task_contig : rope_task, &rctx, n_hvx);
 
-    if (pos_buf != octx->ctx->ddr_spad_base) {
+    if (!use_vtcm_pos && pos_buf != octx->ctx->ddr_spad_base) {
         free(pos_buf);
     }
 

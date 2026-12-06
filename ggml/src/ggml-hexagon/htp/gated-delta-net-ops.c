@@ -3584,23 +3584,6 @@ static void gdn_hvx_phase3_worker(const htp_thread_t * th, unsigned int n, unsig
             dma_queue_pop(dma_q);
         }
     }
-    if (c > 0u) {
-        dma_queue_pop(dma_q);
-    }
-    if (c + 2u < n_chunks) {
-        const uint32_t chunk_size = kparams->chunk_size;
-        const uint32_t t_c2       = (c + 2u) * chunk_size;
-        const uint32_t c2_tokens  = hex_smin(chunk_size, kparams->n_tokens - t_c2);
-        gdn_dma_push_chunk_inputs(dma_q, head->q_f32[curr_buf], head->k_f32[curr_buf], head->v_f32[curr_buf],
-                                  octx->src[0], octx->src[1], octx->src[2],
-                                  head->iq3, head->iq1, head->ik3, head->ik1,
-                                  head->iv3, head->iv1, t_c2, c2_tokens, S_v);
-        if (i == 0u) {
-            gdn_dma_push_chunk_gb(dma_q, bctx->vtcm_g_raw[curr_buf], bctx->vtcm_b_raw[curr_buf],
-                                  octx->src[3], octx->src[4], bctx->iv3, bctx->head_in_seq,
-                                  t_c2, c2_tokens, bctx->n_batch);
-        }
-    }
 }
 
 static void gdn_hvx_phase4_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
@@ -3697,6 +3680,31 @@ static void gdn_hvx_phase4_worker(const htp_thread_t * th, unsigned int n, unsig
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_D_PREP, info);
+
+    // Retire O(c-1) and prefetch c+2 inputs here (overlapped with HMX KK(c+1)) instead of delaying HMX DELTA(c).
+    const struct htp_gdn_kernel_params * kparams  = bctx->kparams;
+    const struct htp_ops_context *       octx     = bctx->octx;
+    dma_queue *                          dma_q    = th->dma_q;
+    const uint32_t                       c        = bctx->c;
+    const uint32_t                       curr_buf = bctx->curr_buf;
+    const uint32_t                       n_chunks = kparams->n_chunks;
+    if (c > 0u) {
+        dma_queue_pop(dma_q);
+    }
+    if (c + 2u < n_chunks) {
+        const uint32_t chunk_size = kparams->chunk_size;
+        const uint32_t t_c2       = (c + 2u) * chunk_size;
+        const uint32_t c2_tokens  = hex_smin(chunk_size, kparams->n_tokens - t_c2);
+        gdn_dma_push_chunk_inputs(dma_q, head->q_f32[curr_buf], head->k_f32[curr_buf], head->v_f32[curr_buf],
+                                  octx->src[0], octx->src[1], octx->src[2],
+                                  head->iq3, head->iq1, head->ik3, head->ik1,
+                                  head->iv3, head->iv1, t_c2, c2_tokens, S_v);
+        if (i == 0u) {
+            gdn_dma_push_chunk_gb(dma_q, bctx->vtcm_g_raw[curr_buf], bctx->vtcm_b_raw[curr_buf],
+                                  octx->src[3], octx->src[4], bctx->iv3, bctx->head_in_seq,
+                                  t_c2, c2_tokens, bctx->n_batch);
+        }
+    }
 }
 
 static void gdn_hvx_phase5_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
