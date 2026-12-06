@@ -274,6 +274,28 @@ static inline void hmx_pack_hf_quad_to_u8_cm_pair(
         Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_hi_W(w_u8), v_zp_u8), v_min_u8b);
 }
 
+// Same as hmx_pack_hf_quad_to_u8_cm_pair for interleaved Q6_Vhf_equals_Wqf32 inputs (skips 4x vdealh).
+static inline void hmx_pack_hf_quad_shuff_to_u8_cm_pair(
+        uint8_t * restrict tile_base,
+        uint32_t kt,
+        uint32_t rg,
+        HVX_Vector hf0,
+        HVX_Vector hf1,
+        HVX_Vector hf2,
+        HVX_Vector hf3) {
+    const HVX_Vector v_zp_u8   = Q6_Vb_vsplat_R(0x80);
+    const HVX_Vector v_min_u8b = Q6_Vb_vsplat_R(1);
+
+    HVX_Vector     vb01 = Q6_Vb_vpack_VhVh_sat(Q6_Vh_equals_Vhf_rnd(hf1), Q6_Vh_equals_Vhf_rnd(hf0));
+    HVX_Vector     vb23 = Q6_Vb_vpack_VhVh_sat(Q6_Vh_equals_Vhf_rnd(hf3), Q6_Vh_equals_Vhf_rnd(hf2));
+    HVX_VectorPair w_u8 = Q6_W_vdeal_VVR(vb23, vb01, -1);
+
+    ((HVX_Vector *) (tile_base + (size_t) (kt + 0) * HMX_W8A8_ACT_TILE_SIZE))[rg] =
+        Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_lo_W(w_u8), v_zp_u8), v_min_u8b);
+    ((HVX_Vector *) (tile_base + (size_t) (kt + 1) * HMX_W8A8_ACT_TILE_SIZE))[rg] =
+        Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_hi_W(w_u8), v_zp_u8), v_min_u8b);
+}
+
 static inline bool hmx_w8a8_f16_inv_scales_quad(
         HVX_Vector vmax0,
         HVX_Vector vmax1,
