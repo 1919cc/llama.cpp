@@ -389,9 +389,31 @@ int op_set_rows(struct htp_ops_context * octx) {
     srctx.tasks_per_hvx = fastdiv(tasks + n_hvx - 1, &octx->n_hvx_div);
 
     htp_set_rows_vtcm_layout_build(&srctx.vtcm_layout, octx->src[0]->type, octx->dst->type, ne00, n_hvx);
-    srctx.vtcm_base = (uint8_t *)octx->ctx->vtcm_base;
 
-    srctx.is_i32         = (octx->src[1]->type == HTP_TYPE_I32);
+    const struct htp_tensor * src1 = octx->src[1];
+    const size_t src1_elem_size    = (src1->type == HTP_TYPE_I32) ? sizeof(int32_t) : sizeof(int64_t);
+    const size_t src1_raw_bytes    = htp_tensor_nbytes(src1);
+    const size_t src1_bytes        = hex_round_up(src1_raw_bytes, 128);
+    const size_t src1_reserve      = hex_round_up(src1_raw_bytes, 256);
+    const size_t min_layout_bytes  = (srctx.vtcm_layout.src0_bytes_per_hvx + srctx.vtcm_layout.dst_bytes_per_hvx) * n_hvx;
+    const bool   use_vtcm_src1     = (src1->type == HTP_TYPE_I32 || src1->type == HTP_TYPE_I64) &&
+                                     src1_raw_bytes > 0 &&
+                                     htp_tensor_is_contiguous(src1, src1_elem_size) &&
+                                     src1_reserve <= 16384u &&
+                                     octx->ctx->vtcm_size >= src1_reserve + min_layout_bytes;
+
+    // Stage contiguous indices directly in VTCM to skip L2 flush and overlap DMA with setup.
+    dma_queue * main_dma_q = octx->ctx->dma[0];
+    void * src1_buf        = NULL;
+    if (use_vtcm_src1) {
+        src1_buf = (void *) octx->ctx->vtcm_base;
+        dma_queue_push(main_dma_q, dma_make_data(src1_buf, src1->data), src1_reserve, 0, src1_raw_bytes, 1);
+        srctx.vtcm_base = (uint8_t *) octx->ctx->vtcm_base + src1_reserve;
+    } else {
+        srctx.vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
+    }
+
+    srctx.is_i32         = (src1->type == HTP_TYPE_I32);
     srctx.compute        = NULL;
     srctx.zero_copy      = false;
     srctx.zc_slot_bytes  = 0;
@@ -399,13 +421,14 @@ int op_set_rows(struct htp_ops_context * octx) {
     srctx.out_half_bytes = srctx.vtcm_layout.dst_spad_half_size;
     srctx.max_batch      = 1;
 
-    const size_t   vtcm_avail    = octx->ctx->vtcm_size;
+    const size_t   vtcm_avail    = octx->ctx->vtcm_size - (use_vtcm_src1 ? src1_reserve : 0);
     const uint32_t src0_row_size = htp_tensor_get_row_size(octx->src[0]->type, ne00);
     const uint32_t row_cap       = MAX(1u, srctx.tasks_per_hvx);
 
     if (octx->src[0]->type == octx->dst->type && src0_row_size > 0) {
-        const size_t max_slot_bytes = (vtcm_avail / (3u * (size_t) n_hvx)) & ~(size_t) 255u;
-        uint32_t     batch          = MIN(64u, MIN(row_cap, (uint32_t) (max_slot_bytes / src0_row_size)));
+        const size_t   max_slot_bytes = (vtcm_avail / (3u * (size_t) n_hvx)) & ~(size_t) 255u;
+        const uint32_t zc_cap         = (row_cap >= 16u) ? MIN(64u, MAX(8u, row_cap >> 2)) : MIN(64u, row_cap);
+        uint32_t       batch          = MIN(zc_cap, (uint32_t) (max_slot_bytes / src0_row_size));
         while (batch > 0 && 3u * (size_t) n_hvx * hex_round_up((size_t) batch * src0_row_size, 256) > vtcm_avail) {
             batch--;
         }
@@ -432,7 +455,9 @@ int op_set_rows(struct htp_ops_context * octx) {
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f32;  break;
             case HTP_TYPE_Q8_0: srctx.compute = set_rows_row_q8_0_f32; break;
             case HTP_TYPE_Q4_0: srctx.compute = set_rows_row_q4_0_f32; break;
-            default:            return HTP_STATUS_NO_SUPPORT;
+            default:
+                if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
+                return HTP_STATUS_NO_SUPPORT;
         }
     } else if (octx->src[0]->type == HTP_TYPE_F16) {
         switch (octx->dst->type) {
@@ -440,22 +465,28 @@ int op_set_rows(struct htp_ops_context * octx) {
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f16;  break;
             case HTP_TYPE_Q8_0: srctx.compute = set_rows_row_q8_0_f16; break;
             case HTP_TYPE_Q4_0: srctx.compute = set_rows_row_q4_0_f16; break;
-            default:            return HTP_STATUS_NO_SUPPORT;
+            default:
+                if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
+                return HTP_STATUS_NO_SUPPORT;
         }
     } else {
+        if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    const size_t src1_bytes = hex_round_up(htp_tensor_nbytes(octx->src[1]), 128);
-    void * src1_buf = (src1_bytes <= octx->ctx->ddr_spad_size) ? octx->ctx->ddr_spad_base : memalign(128, src1_bytes);
-    if (!src1_buf) {
-        return HTP_STATUS_INTERNAL_ERR;
-    }
-    if (htp_tensor_read(&octx->ctx->main_th, src1_buf, src1_bytes, octx->src[1]) == 0) {
-        if (src1_buf != octx->ctx->ddr_spad_base) {
-            free(src1_buf);
+    if (use_vtcm_src1) {
+        dma_queue_pop(main_dma_q);
+    } else {
+        src1_buf = (src1_bytes <= octx->ctx->ddr_spad_size) ? octx->ctx->ddr_spad_base : memalign(128, src1_bytes);
+        if (!src1_buf) {
+            return HTP_STATUS_INTERNAL_ERR;
         }
-        return HTP_STATUS_INTERNAL_ERR;
+        if (htp_tensor_read(&octx->ctx->main_th, src1_buf, src1_bytes, src1) == 0) {
+            if (src1_buf != octx->ctx->ddr_spad_base) {
+                free(src1_buf);
+            }
+            return HTP_STATUS_INTERNAL_ERR;
+        }
     }
     srctx.src1_data = src1_buf;
 
@@ -469,7 +500,7 @@ int op_set_rows(struct htp_ops_context * octx) {
 
     work_queue_run(octx->ctx->hvx_queue, set_rows_thread, &srctx, n_hvx);
 
-    if (src1_buf != octx->ctx->ddr_spad_base) {
+    if (!use_vtcm_src1 && src1_buf != octx->ctx->ddr_spad_base) {
         free(src1_buf);
     }
 

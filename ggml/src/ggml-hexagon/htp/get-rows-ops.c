@@ -509,6 +509,26 @@ int op_get_rows(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
+    const struct htp_tensor * src1 = octx->src[1];
+    const size_t src1_elem_size    = (src1->type == HTP_TYPE_I32) ? sizeof(int32_t) : sizeof(int64_t);
+    const size_t src1_raw_bytes    = htp_tensor_nbytes(src1);
+    const size_t src1_bytes        = hex_round_up(src1_raw_bytes, 128);
+    const size_t src1_reserve      = hex_round_up(src1_raw_bytes, 256);
+    const bool   use_vtcm_src1     = (src1->type == HTP_TYPE_I32 || src1->type == HTP_TYPE_I64) &&
+                                     src1_raw_bytes > 0 &&
+                                     htp_tensor_is_contiguous(src1, src1_elem_size) &&
+                                     src1_reserve <= 16384u &&
+                                     octx->ctx->vtcm_size >= src1_reserve + grctx.vtcm_layout.total_bytes;
+
+    // Stage contiguous indices directly in VTCM to skip L2 flush and overlap DMA with setup.
+    dma_queue * main_dma_q = octx->ctx->dma[0];
+    void * src1_buf        = NULL;
+    if (use_vtcm_src1) {
+        src1_buf        = (void *) octx->ctx->vtcm_base;
+        grctx.vtcm_base = (uint8_t *) octx->ctx->vtcm_base + src1_reserve;
+        dma_queue_push(main_dma_q, dma_make_data(src1_buf, src1->data), src1_reserve, 0, src1_raw_bytes, 1);
+    }
+
     work_queue_func_t q_func = NULL;
     switch (kparams->kernel_type) {
         case HTP_GET_ROWS_KERNEL_SAMETYPE:
@@ -525,7 +545,9 @@ int op_get_rows(struct htp_ops_context * octx) {
                     case HTP_TYPE_Q4_K: grctx.compute_tiled = get_rows_tiled_q4_k_f16;          break;
                     case HTP_TYPE_Q5_K: grctx.compute_tiled = get_rows_tiled_q5_k_f16;          break;
                     case HTP_TYPE_Q6_K: grctx.compute_tiled = get_rows_tiled_q6_k_f16;          break;
-                    default:            return HTP_STATUS_NO_SUPPORT;
+                    default:
+                        if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
+                        return HTP_STATUS_NO_SUPPORT;
                 }
             } else {
                 switch (octx->src[0]->type) {
@@ -537,7 +559,9 @@ int op_get_rows(struct htp_ops_context * octx) {
                     case HTP_TYPE_Q4_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q4_k_f32; break;
                     case HTP_TYPE_Q5_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q5_k_f32; break;
                     case HTP_TYPE_Q6_K: grctx.compute_tiled = hvx_dequantize_row_tiled_q6_k_f32; break;
-                    default:            return HTP_STATUS_NO_SUPPORT;
+                    default:
+                        if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
+                        return HTP_STATUS_NO_SUPPORT;
                 }
             }
             grctx.tile_size   = htp_tensor_get_tile_size(octx->src[0]->type);
@@ -556,7 +580,9 @@ int op_get_rows(struct htp_ops_context * octx) {
                     case HTP_TYPE_Q4_K: grctx.compute_flat = get_rows_flat_q4_k_f16;   break;
                     case HTP_TYPE_Q5_K: grctx.compute_flat = get_rows_flat_q5_k_f16;   break;
                     case HTP_TYPE_Q6_K: grctx.compute_flat = get_rows_flat_q6_k_f16;   break;
-                    default:            return HTP_STATUS_NO_SUPPORT;
+                    default:
+                        if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
+                        return HTP_STATUS_NO_SUPPORT;
                 }
             } else {
                 switch (octx->src[0]->type) {
@@ -569,25 +595,31 @@ int op_get_rows(struct htp_ops_context * octx) {
                     case HTP_TYPE_Q4_K: grctx.compute_flat = hvx_dequantize_row_flat_q4_k_f32; break;
                     case HTP_TYPE_Q5_K: grctx.compute_flat = hvx_dequantize_row_flat_q5_k_f32; break;
                     case HTP_TYPE_Q6_K: grctx.compute_flat = hvx_dequantize_row_flat_q6_k_f32; break;
-                    default:            return HTP_STATUS_NO_SUPPORT;
+                    default:
+                        if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
+                        return HTP_STATUS_NO_SUPPORT;
                 }
             }
             q_func = get_rows_thread_flat;
             break;
         default:
+            if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
             return HTP_STATUS_NO_SUPPORT;
     }
 
-    const size_t src1_bytes = hex_round_up(htp_tensor_nbytes(octx->src[1]), 128);
-    void * src1_buf = (src1_bytes <= octx->ctx->ddr_spad_size) ? octx->ctx->ddr_spad_base : memalign(128, src1_bytes);
-    if (!src1_buf) {
-        return HTP_STATUS_INTERNAL_ERR;
-    }
-    if (htp_tensor_read(&octx->ctx->main_th, src1_buf, src1_bytes, octx->src[1]) == 0) {
-        if (src1_buf != octx->ctx->ddr_spad_base) {
-            free(src1_buf);
+    if (use_vtcm_src1) {
+        dma_queue_pop(main_dma_q);
+    } else {
+        src1_buf = (src1_bytes <= octx->ctx->ddr_spad_size) ? octx->ctx->ddr_spad_base : memalign(128, src1_bytes);
+        if (!src1_buf) {
+            return HTP_STATUS_INTERNAL_ERR;
         }
-        return HTP_STATUS_INTERNAL_ERR;
+        if (htp_tensor_read(&octx->ctx->main_th, src1_buf, src1_bytes, src1) == 0) {
+            if (src1_buf != octx->ctx->ddr_spad_base) {
+                free(src1_buf);
+            }
+            return HTP_STATUS_INTERNAL_ERR;
+        }
     }
     grctx.src1_data = src1_buf;
 
@@ -600,7 +632,7 @@ int op_get_rows(struct htp_ops_context * octx) {
          kparams->kernel_type, n_hvx);
 
     work_queue_run(octx->ctx->hvx_queue, q_func, &grctx, n_hvx);
-    if (src1_buf != octx->ctx->ddr_spad_base) {
+    if (!use_vtcm_src1 && src1_buf != octx->ctx->ddr_spad_base) {
         free(src1_buf);
     }
     return HTP_STATUS_OK;

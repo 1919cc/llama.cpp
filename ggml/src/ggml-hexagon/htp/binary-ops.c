@@ -150,14 +150,46 @@ static void compute_same_shape_##NAME(                                          
     }                                                                                            \
 }
 
-DEFINE_COMPUTE_SAME_SHAPE(add_f32, hvx_add_f32_aaa)
-DEFINE_COMPUTE_SAME_SHAPE(add_f16, hvx_add_f16_aaa)
-DEFINE_COMPUTE_SAME_SHAPE(sub_f32, hvx_sub_f32_aaa)
-DEFINE_COMPUTE_SAME_SHAPE(sub_f16, hvx_sub_f16_aaa)
-DEFINE_COMPUTE_SAME_SHAPE(mul_f32, hvx_mul_f32_aaa)
-DEFINE_COMPUTE_SAME_SHAPE(mul_f16, hvx_mul_f16_aaa)
-DEFINE_COMPUTE_SAME_SHAPE(div_f32, hvx_div_f32_aaa)
-DEFINE_COMPUTE_SAME_SHAPE(div_f16, hvx_div_f16_aaa)
+#define DEFINE_COMPUTE_SAME_SHAPE_FLAT(NAME, ELEM_SZ, HVX_FN)                                    \
+static void compute_same_shape_##NAME(                                                           \
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1,                                   \
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, size_t src1_stride, uint32_t ne00) { \
+    const size_t row_bytes = (size_t) ne00 * (ELEM_SZ);                                          \
+    if (row_bytes == dst_stride && row_bytes == src0_stride && row_bytes == src1_stride) {       \
+        HVX_FN(dst, src0, src1, n_rows * ne00);                                                  \
+        return;                                                                                  \
+    }                                                                                            \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                      \
+        HVX_FN(dst + r * dst_stride, src0 + r * src0_stride, src1 + r * src1_stride, ne00);      \
+    }                                                                                            \
+}
+
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(add_f32, sizeof(float),    hvx_add_f32_aaa)
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(add_f16, sizeof(_Float16), hvx_add_f16_aaa)
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(sub_f32, sizeof(float),    hvx_sub_f32_aaa)
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(sub_f16, sizeof(_Float16), hvx_sub_f16_aaa)
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(mul_f32, sizeof(float),    hvx_mul_f32_aaa)
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(mul_f16, sizeof(_Float16), hvx_mul_f16_aaa)
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(div_f32, sizeof(float),    hvx_div_f32_aaa)
+DEFINE_COMPUTE_SAME_SHAPE_FLAT(div_f16, sizeof(_Float16), hvx_div_f16_aaa)
+
+static void chunked_add_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_add_f32_aaa(dst, src0, src1, n); }
+static void chunked_sub_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_sub_f32_aaa(dst, src0, src1, n); }
+static void chunked_mul_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_mul_f32_aaa(dst, src0, src1, n); }
+static void chunked_div_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_div_f32_aaa(dst, src0, src1, n); }
+static void chunked_add_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_add_f16_aaa(dst, src0, src1, n); }
+static void chunked_sub_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_sub_f16_aaa(dst, src0, src1, n); }
+static void chunked_mul_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_mul_f16_aaa(dst, src0, src1, n); }
+static void chunked_div_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_div_f16_aaa(dst, src0, src1, n); }
+
+static void chunked_add_scalar_f32_aa(uint8_t * dst, const uint8_t * src, float val, uint32_t n)    { hvx_add_scalar_f32_aa(dst, src, val, n); }
+static void chunked_sub_scalar_f32_aa(uint8_t * dst, const uint8_t * src, float val, uint32_t n)    { hvx_sub_scalar_f32_aa(dst, src, val, n); }
+static void chunked_mul_scalar_f32_aa(uint8_t * dst, const uint8_t * src, float val, uint32_t n)    { hvx_mul_scalar_f32_aa(dst, src, val, n); }
+static void chunked_div_scalar_f32_aa(uint8_t * dst, const uint8_t * src, float val, uint32_t n)    { hvx_mul_scalar_f32_aa(dst, src, 1.0f / val, n); }
+static void chunked_add_scalar_f16_aa(uint8_t * dst, const uint8_t * src, _Float16 val, uint32_t n) { hvx_add_scalar_f16_aa(dst, src, val, n); }
+static void chunked_sub_scalar_f16_aa(uint8_t * dst, const uint8_t * src, _Float16 val, uint32_t n) { hvx_sub_scalar_f16_aa(dst, src, val, n); }
+static void chunked_mul_scalar_f16_aa(uint8_t * dst, const uint8_t * src, _Float16 val, uint32_t n) { hvx_mul_scalar_f16_aa(dst, src, val, n); }
+static void chunked_div_scalar_f16_aa(uint8_t * dst, const uint8_t * src, _Float16 val, uint32_t n) { hvx_div_scalar_f16_aa(dst, src, val, n); }
 
 static inline void hvx_add_nx_f32_aa(uint8_t * restrict dst, const uint8_t * const * srcs, uint32_t n_srcs, uint32_t ne00) {
     HVX_Vector * restrict vd = (HVX_Vector *) dst;
@@ -1266,14 +1298,6 @@ static void binary_thread_add_id(const htp_thread_t * th, unsigned int nth, unsi
     binary_io_run(th, ith, bctx, &s, binary_add_id_compute);
 }
 
-static inline void hvx_div_scalar_f32(uint8_t * restrict dst, const uint8_t * restrict src, const float val, const uint32_t num_elems) {
-    hvx_mul_scalar_f32(dst, src, 1.0f / val, num_elems);
-}
-
-static inline void hvx_div_scalar_f16(uint8_t * restrict dst, const uint8_t * restrict src, const _Float16 val, const uint32_t num_elems) {
-    hvx_div_scalar_f16_aa(dst, src, val, num_elems);
-}
-
 static void binary_expand_f16_to_f32(uint8_t * data, uint32_t n) {
     uint32_t end = n;
     while (end > 0) {
@@ -1470,14 +1494,14 @@ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, uns
             } else {
                 ctx->compute_scalar_f16(d_spad, s0_spad, ctx->scalar_f16, cur_elems);
             }
-        } else if (n_srcs > 2 && (ctx->compute == hvx_add_f32 || ctx->compute == hvx_add_f16)) {
+        } else if (n_srcs > 2 && (ctx->compute == chunked_add_f32_aa || ctx->compute == chunked_add_f16_aa)) {
             const uint8_t * s_ptrs[HTP_OP_MAX_INPUTS];
             s_ptrs[0] = s0_spad;
             s_ptrs[1] = s1_spad;
             for (uint32_t s = 2; s < n_srcs; s++) {
                 s_ptrs[s] = (const uint8_t *) dma_queue_pop(dma_q).dst;
             }
-            if (ctx->compute == hvx_add_f32) {
+            if (ctx->compute == chunked_add_f32_aa) {
                 hvx_add_nx_f32_aa(d_spad, s_ptrs, n_srcs, cur_elems);
             } else {
                 hvx_add_nx_f16_aa(d_spad, s_ptrs, n_srcs, cur_elems);
@@ -1552,18 +1576,18 @@ static int execute_op_binary(struct htp_ops_context * octx) {
         if (is_scalar) {
             if (type_key == 7) {
                 switch (octx->op) {
-                    case HTP_OP_ADD: compute_scalar_f32 = hvx_add_scalar_f32; break;
-                    case HTP_OP_SUB: compute_scalar_f32 = hvx_sub_scalar_f32; break;
-                    case HTP_OP_MUL: compute_scalar_f32 = hvx_mul_scalar_f32; break;
-                    case HTP_OP_DIV: compute_scalar_f32 = hvx_div_scalar_f32; break;
+                    case HTP_OP_ADD: compute_scalar_f32 = chunked_add_scalar_f32_aa; break;
+                    case HTP_OP_SUB: compute_scalar_f32 = chunked_sub_scalar_f32_aa; break;
+                    case HTP_OP_MUL: compute_scalar_f32 = chunked_mul_scalar_f32_aa; break;
+                    case HTP_OP_DIV: compute_scalar_f32 = chunked_div_scalar_f32_aa; break;
                     default: break;
                 }
             } else if (type_key == 0) {
                 switch (octx->op) {
-                    case HTP_OP_ADD: compute_scalar_f16 = hvx_add_scalar_f16; break;
-                    case HTP_OP_SUB: compute_scalar_f16 = hvx_sub_scalar_f16; break;
-                    case HTP_OP_MUL: compute_scalar_f16 = hvx_mul_scalar_f16; break;
-                    case HTP_OP_DIV: compute_scalar_f16 = hvx_div_scalar_f16; break;
+                    case HTP_OP_ADD: compute_scalar_f16 = chunked_add_scalar_f16_aa; break;
+                    case HTP_OP_SUB: compute_scalar_f16 = chunked_sub_scalar_f16_aa; break;
+                    case HTP_OP_MUL: compute_scalar_f16 = chunked_mul_scalar_f16_aa; break;
+                    case HTP_OP_DIV: compute_scalar_f16 = chunked_div_scalar_f16_aa; break;
                     default: break;
                 }
             } else if (src0_type == HTP_TYPE_F16 && dst_type == HTP_TYPE_F16) {
@@ -1605,18 +1629,18 @@ static int execute_op_binary(struct htp_ops_context * octx) {
         } else {
             if (type_key == 7) {
                 switch (octx->op) {
-                    case HTP_OP_ADD: compute = hvx_add_f32; break;
-                    case HTP_OP_SUB: compute = hvx_sub_f32; break;
-                    case HTP_OP_MUL: compute = hvx_mul_f32; break;
-                    case HTP_OP_DIV: compute = hvx_div_f32; break;
+                    case HTP_OP_ADD: compute = chunked_add_f32_aa; break;
+                    case HTP_OP_SUB: compute = chunked_sub_f32_aa; break;
+                    case HTP_OP_MUL: compute = chunked_mul_f32_aa; break;
+                    case HTP_OP_DIV: compute = chunked_div_f32_aa; break;
                     default: break;
                 }
             } else if (type_key == 0) {
                 switch (octx->op) {
-                    case HTP_OP_ADD: compute = hvx_add_f16; break;
-                    case HTP_OP_SUB: compute = hvx_sub_f16; break;
-                    case HTP_OP_MUL: compute = hvx_mul_f16; break;
-                    case HTP_OP_DIV: compute = hvx_div_f16; break;
+                    case HTP_OP_ADD: compute = chunked_add_f16_aa; break;
+                    case HTP_OP_SUB: compute = chunked_sub_f16_aa; break;
+                    case HTP_OP_MUL: compute = chunked_mul_f16_aa; break;
+                    case HTP_OP_DIV: compute = chunked_div_f16_aa; break;
                     default: break;
                 }
             } else {
@@ -1654,17 +1678,89 @@ static int execute_op_binary(struct htp_ops_context * octx) {
             return HTP_STATUS_OK;
         }
 
+        // Single-chunk fast path: issue src1 and src0 DMAs concurrently and skip work_queue/dummy-DMA setup.
+        if (nelem <= kparams->chunk_size && n_srcs <= 2u) {
+            const uint32_t s0_bytes  = nelem * src0_elem_size;
+            const uint32_t d_bytes   = nelem * dst_elem_size;
+            const size_t   s0_stride = hex_round_up(s0_bytes, 128);
+            const size_t   d_stride  = hex_round_up(d_bytes, 128);
+            const uint32_t s1_bytes  = is_scalar ? src1_elem_size : (nelem * src1_elem_size);
+            const size_t   s1_stride = is_scalar ? 128u : hex_round_up(s1_bytes, 128);
+            const size_t   total_vtcm = s0_stride + d_stride + s1_stride;
+            if (total_vtcm <= octx->ctx->vtcm_size) {
+                uint8_t *   s0_spad = (uint8_t *) octx->ctx->vtcm_base;
+                uint8_t *   d_spad  = s0_spad + s0_stride;
+                uint8_t *   s1_spad = d_spad + d_stride;
+                dma_queue * dma_q   = octx->ctx->dma[0];
+                const dma_addr_t s0_curr = src0->data + (size_t) elem_start * src0_elem_size;
+                const dma_addr_t d_curr  = dst->data  + (size_t) elem_start * dst_elem_size;
+
+                if (is_scalar) {
+                    dma_queue_push(dma_q, dma_make_data(s1_spad, src1->data), 128, 0, src1_elem_size, 1);
+                    dma_queue_push(dma_q, dma_make_data(s0_spad, s0_curr), s0_stride, s0_stride, s0_bytes, 1);
+                    dma_queue_pop(dma_q); // s1 arrives while s0 is in flight
+                    const HVX_Vector v_src1 = hvx_vmem(s1_spad);
+                    float    scalar_f32 = 0.0f;
+                    _Float16 scalar_f16 = 0;
+                    if (type_key != 0) {
+                        const HVX_Vector v_f32 = (src1_type == HTP_TYPE_F16) ? Q6_V_lo_W(hvx_vec_f16_to_f32(v_src1)) : v_src1;
+                        scalar_f32 = hvx_vec_get_f32(v_f32);
+                    } else {
+                        scalar_f16 = hvx_vec_get_f16(v_src1);
+                    }
+                    dma_queue_pop(dma_q); // s0
+                    htp_trace_event_start(&octx->ctx->trace[0], HTP_TRACE_EVT_HVX_COMP, 0);
+                    if (compute_scalar_f32) {
+                        compute_scalar_f32(d_spad, s0_spad, scalar_f32, nelem);
+                    } else {
+                        compute_scalar_f16(d_spad, s0_spad, scalar_f16, nelem);
+                    }
+                    htp_trace_event_stop(&octx->ctx->trace[0], HTP_TRACE_EVT_HVX_COMP, 0);
+                } else {
+                    const dma_addr_t s1_curr = src1->data + (size_t) elem_start * src1_elem_size;
+                    dma_queue_push(dma_q, dma_make_data(s0_spad, s0_curr), s0_stride, s0_stride, s0_bytes, 1);
+                    dma_queue_push(dma_q, dma_make_data(s1_spad, s1_curr), s1_stride, s1_stride, s1_bytes, 1);
+                    dma_queue_pop(dma_q);
+                    dma_queue_pop(dma_q);
+                    htp_trace_event_start(&octx->ctx->trace[0], HTP_TRACE_EVT_HVX_COMP, 0);
+                    compute(d_spad, s0_spad, s1_spad, nelem);
+                    htp_trace_event_stop(&octx->ctx->trace[0], HTP_TRACE_EVT_HVX_COMP, 0);
+                }
+
+                dma_queue_push(dma_q, dma_make_data(d_curr, d_spad), d_stride, d_stride, d_bytes, 1);
+                dma_queue_pop(dma_q);
+                return HTP_STATUS_OK;
+            }
+        }
+
         if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
             return HTP_STATUS_INVAL_PARAMS;
         }
 
+        struct htp_binary_kernel_params kp_live = *kparams;
+        // Scale chunk size up to 64 KB when live VTCM allows and enough chunks remain for DMA overlap.
+        if (kp_live.chunk_size > 0 && nelem >= (uint32_t) (8u * octx->n_hvx) * (kp_live.chunk_size * 2u)) {
+            const uint32_t max_es = MAX(src0_elem_size, MAX(src1_elem_size, dst_elem_size));
+            const uint32_t cap    = (max_es == 4u) ? 16384u : (max_es == 2u ? 32768u : 65536u);
+            const uint32_t dbl_chunk = MIN(cap, kp_live.chunk_size * 2u);
+            if (dbl_chunk > kp_live.chunk_size) {
+                struct htp_binary_kernel_params kp_try = kp_live;
+                kp_try.chunk_size = dbl_chunk;
+                struct htp_binary_vtcm_layout try_layout;
+                htp_binary_vtcm_layout_build(&try_layout, &kp_try, octx->ctx->vtcm_size);
+                if (try_layout.total_bytes > 0 && try_layout.total_bytes <= octx->ctx->vtcm_size) {
+                    kp_live = kp_try;
+                }
+            }
+        }
+
         struct htp_binary_vtcm_layout vtcm_layout;
-        htp_binary_vtcm_layout_build(&vtcm_layout, kparams, octx->ctx->vtcm_size);
+        htp_binary_vtcm_layout_build(&vtcm_layout, &kp_live, octx->ctx->vtcm_size);
         if (vtcm_layout.total_bytes == 0 || vtcm_layout.total_bytes > octx->ctx->vtcm_size) {
             return HTP_STATUS_VTCM_TOO_SMALL;
         }
 
-        const uint32_t chunk_size = kparams->chunk_size;
+        const uint32_t chunk_size = kp_live.chunk_size;
         const uint32_t total_chunks = (nelem + chunk_size - 1) / chunk_size;
         const uint32_t n_hvx = (total_chunks >= 2) ? MIN(octx->n_hvx, total_chunks) : 1;
         const uint32_t chunks_per_hvx = (total_chunks + n_hvx - 1) / n_hvx;
@@ -2003,7 +2099,15 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     bctx.total_rows            = nrows;
     bctx.row_start             = row_start;
     bctx.n_srcs                = n_srcs;
-    bctx.block_max             = bctx.vtcm_layout.rows_per_buffer;
+    // Cap per-DMA block size so threads get >= 4 pipelined blocks when blocks exceed 16 KB.
+    uint32_t block_max         = bctx.vtcm_layout.rows_per_buffer;
+    const size_t max_row_bytes = MAX(src0_row_size_aligned, dst_row_size_aligned);
+    if (bctx.nrows_per_hvx >= 4u && (size_t) MIN(block_max, bctx.nrows_per_hvx) * max_row_bytes > 16384u) {
+        const uint32_t min_blk    = (uint32_t) MAX(1u, 16384u / max_row_bytes);
+        const uint32_t target_blk = MAX(min_blk, bctx.nrows_per_hvx >> 2);
+        block_max = MIN(block_max, target_blk);
+    }
+    bctx.block_max             = block_max;
     bctx.src0_row_size_aligned = src0_row_size_aligned;
     bctx.src1_row_size_aligned = src1_row_size_aligned;
     bctx.dst_row_size_aligned  = dst_row_size_aligned;
