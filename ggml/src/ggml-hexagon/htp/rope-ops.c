@@ -56,6 +56,8 @@ struct htp_rope_context {
     float theta_scale_32;
     float theta_powers[32];
     float corr_dims[2];
+    float precomp_freq[256] __attribute__((aligned(128)));
+    bool  has_precomp_freq;
 
     uint32_t src0_nrows_per_hvx;
 
@@ -135,6 +137,61 @@ static __attribute__((noinline)) void rope_cache_hvx_32(float * cache, uint32_t 
     hvx_vmem(cache + i0 + 32) = vsin;
 }
 
+static __attribute__((noinline)) void rope_cache_init_precomp(const float pos,
+                                                              const float * restrict precomp_freq,
+                                                              const uint32_t n_blocks,
+                                                              const float mscale,
+                                                              float * restrict cache) {
+    const HVX_Vector v_pos = hvx_vec_splat_f32(pos);
+    const HVX_Vector * restrict vf = (const HVX_Vector *) precomp_freq;
+    const uint32_t n2 = n_blocks >> 1;
+
+    if (mscale == 1.0f) {
+        for (uint32_t k = 0; k < n2; ++k) {
+            const uint32_t b  = 2u * k;
+            const uint32_t i0 = b * 64u;
+            HVX_Vector vt0 = hvx_vec_mul_f32_f32(v_pos, vf[b + 0]);
+            HVX_Vector vt1 = hvx_vec_mul_f32_f32(v_pos, vf[b + 1]);
+            HVX_Vector vc0, vs0, vc1, vs1;
+            hvx_vec_sincos_f32_pair(vt0, vt1, &vc0, &vs0, &vc1, &vs1);
+            hvx_vmem(cache + i0 + 0)  = vc0;
+            hvx_vmem(cache + i0 + 32) = vs0;
+            hvx_vmem(cache + i0 + 64) = vc1;
+            hvx_vmem(cache + i0 + 96) = vs1;
+        }
+        if (n_blocks & 1u) {
+            const uint32_t b  = n_blocks - 1u;
+            const uint32_t i0 = b * 64u;
+            HVX_Vector vc0, vs0;
+            hvx_vec_sincos_f32(hvx_vec_mul_f32_f32(v_pos, vf[b]), &vc0, &vs0);
+            hvx_vmem(cache + i0 + 0)  = vc0;
+            hvx_vmem(cache + i0 + 32) = vs0;
+        }
+    } else {
+        const HVX_Vector v_mscale = hvx_vec_splat_f32(mscale);
+        for (uint32_t k = 0; k < n2; ++k) {
+            const uint32_t b  = 2u * k;
+            const uint32_t i0 = b * 64u;
+            HVX_Vector vt0 = hvx_vec_mul_f32_f32(v_pos, vf[b + 0]);
+            HVX_Vector vt1 = hvx_vec_mul_f32_f32(v_pos, vf[b + 1]);
+            HVX_Vector vc0, vs0, vc1, vs1;
+            hvx_vec_sincos_f32_pair(vt0, vt1, &vc0, &vs0, &vc1, &vs1);
+            hvx_vmem(cache + i0 + 0)  = hvx_vec_mul_f32_f32(vc0, v_mscale);
+            hvx_vmem(cache + i0 + 32) = hvx_vec_mul_f32_f32(vs0, v_mscale);
+            hvx_vmem(cache + i0 + 64) = hvx_vec_mul_f32_f32(vc1, v_mscale);
+            hvx_vmem(cache + i0 + 96) = hvx_vec_mul_f32_f32(vs1, v_mscale);
+        }
+        if (n_blocks & 1u) {
+            const uint32_t b  = n_blocks - 1u;
+            const uint32_t i0 = b * 64u;
+            HVX_Vector vc0, vs0;
+            hvx_vec_sincos_f32(hvx_vec_mul_f32_f32(v_pos, vf[b]), &vc0, &vs0);
+            hvx_vmem(cache + i0 + 0)  = hvx_vec_mul_f32_f32(vc0, v_mscale);
+            hvx_vmem(cache + i0 + 32) = hvx_vec_mul_f32_f32(vs0, v_mscale);
+        }
+    }
+}
+
 static __attribute__((noinline)) void rope_cache_init(const float    theta_base,
                             const float    freq_scale,
                             const float *  freq_factors,
@@ -156,8 +213,22 @@ static __attribute__((noinline)) void rope_cache_init(const float    theta_base,
         float theta_block = theta_base;
 
         if (!freq_factors && freq_scale == 1.0f && mscale == 1.0f) {
-            for (uint32_t b = 0; b < n_blocks; b++) {
-                uint32_t i0 = b * 64;
+            const uint32_t n2 = n_blocks >> 1;
+            for (uint32_t k = 0; k < n2; k++) {
+                const uint32_t i0 = k * 128u;
+                HVX_Vector vt0 = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(theta_block), v_theta_powers);
+                theta_block *= theta_scale_32;
+                HVX_Vector vt1 = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(theta_block), v_theta_powers);
+                theta_block *= theta_scale_32;
+                HVX_Vector vc0, vs0, vc1, vs1;
+                hvx_vec_sincos_f32_pair(vt0, vt1, &vc0, &vs0, &vc1, &vs1);
+                hvx_vmem(cache + i0 + 0)  = vc0;
+                hvx_vmem(cache + i0 + 32) = vs0;
+                hvx_vmem(cache + i0 + 64) = vc1;
+                hvx_vmem(cache + i0 + 96) = vs1;
+            }
+            if (n_blocks & 1u) {
+                const uint32_t i0 = (n_blocks - 1u) * 64u;
                 HVX_Vector v_theta = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(theta_block), v_theta_powers);
                 HVX_Vector vcos, vsin;
                 hvx_vec_sincos_f32(v_theta, &vcos, &vsin);
@@ -947,15 +1018,29 @@ static inline void rope_init_token_cache(const struct htp_rope_context * rctx, u
     if (is_mrope) {
         // src1 holds four position arrays stacked along ne0: pos[i2 + k*ne2]
         const bool is_imrope = (rctx->mode == HTP_ROPE_TYPE_IMROPE);
+        const float pos_t = (float) pos[i2];
+        const float pos_h = (float) pos[i2 + ne2];
+        const float pos_w = (float) pos[i2 + ne2 * 2];
+        const float pos_e = (float) pos[i2 + ne2 * 3];
+        const int32_t sec_e = rctx->sections[0] + rctx->sections[1] + rctx->sections[2];
+        const bool e_unused = (pos_t == pos_e) ||
+            (rctx->sections[3] == 0 && (uint32_t) sec_e >= (rctx->ne_rot >> 1) &&
+             (!is_imrope || (rctx->sections[0] > 0 && rctx->sections[1] > 0 && rctx->sections[2] > 0 &&
+                             (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[0]) &&
+                             (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[1] + 1) &&
+                             (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[2] + 2))));
+        if (rctx->has_precomp_freq && !is_vision && pos_t == pos_h && pos_t == pos_w && e_unused) {
+            rope_cache_init_precomp(pos_t, rctx->precomp_freq, rctx->ne_rot >> 6, rctx->attn_factor, cache);
+            return;
+        }
         mrope_cache_init(
-            (float) pos[i2],
-            (float) pos[i2 + ne2],
-            (float) pos[i2 + ne2 * 2],
-            (float) pos[i2 + ne2 * 3],
+            pos_t, pos_h, pos_w, pos_e,
             rctx->sections, is_imrope, is_vision,
             rctx->freq_scale, rctx->freq_factors, (float *) rctx->corr_dims,
             rctx->ne_rot, rctx->ext_factor, rctx->attn_factor,
             cache, rctx->theta_scale, rctx->theta_powers, rctx->theta_scale_32);
+    } else if (rctx->has_precomp_freq) {
+        rope_cache_init_precomp((float) pos[i2], rctx->precomp_freq, rctx->ne_rot >> 6, rctx->attn_factor, cache);
     } else {
         rope_cache_init(
             (float) pos[i2], rctx->freq_scale, rctx->freq_factors, (float *) rctx->corr_dims,
@@ -1369,6 +1454,25 @@ static int execute_op_rope(struct htp_ops_context * octx) {
     const bool f16_aa    = (rctx.n_offs & 63) == 0;
 
     rctx.ne_rot = is_vision ? ne0 : (uint32_t) rctx.n_dims;
+    // Precompute per-dim frequency table once per op to avoid per-token freq_factors reciprocal.
+    if (rctx.ext_factor == 0.0f && rctx.ne_rot >= 64u && rctx.ne_rot <= 512u && (rctx.ne_rot & 63u) == 0u) {
+        const uint32_t   nb   = rctx.ne_rot >> 6;
+        const HVX_Vector v_tp = hvx_vmemu(rctx.theta_powers);
+        const HVX_Vector v_fs = hvx_vec_splat_f32(rctx.freq_scale);
+        float            tb   = 1.0f;
+        for (uint32_t b = 0; b < nb; ++b) {
+            HVX_Vector vf = hvx_vec_mul_f32_f32(hvx_vec_splat_f32(tb), v_tp);
+            if (rctx.freq_factors) {
+                vf = hvx_vec_mul_f32_f32(vf, hvx_vec_inverse_f32(hvx_vmemu(rctx.freq_factors + b * 32u)));
+            }
+            if (rctx.freq_scale != 1.0f) {
+                vf = hvx_vec_mul_f32_f32(vf, v_fs);
+            }
+            hvx_vmem(rctx.precomp_freq + b * 32u) = vf;
+            tb *= rctx.theta_scale_32;
+        }
+        rctx.has_precomp_freq = true;
+    }
     if (is_f16) {
         if (is_neox || is_vision) {
             rctx.compute_block = f16_aa ? rope_neox_f16_aa_inplace : rope_neox_f16_ua_inplace;

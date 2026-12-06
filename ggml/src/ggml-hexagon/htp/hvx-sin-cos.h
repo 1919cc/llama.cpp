@@ -50,6 +50,59 @@ static inline void hvx_vec_sincos_f32(HVX_Vector x, HVX_Vector * vcos, HVX_Vecto
     *vcos = Q6_V_vxor_VV(cos_y, sign_bit);
     *vsin = Q6_V_vxor_VV(sin_y, sign_bit);
 }
+
+static inline void hvx_vec_sincos_f32_pair(HVX_Vector x0, HVX_Vector x1,
+                                           HVX_Vector * vc0, HVX_Vector * vs0,
+                                           HVX_Vector * vc1, HVX_Vector * vs1) {
+    const HVX_Vector inv_pi = hvx_vec_splat_f32(0.3183098861837907f);
+    const HVX_Vector magic  = hvx_vec_splat_f32(12582912.0f);
+    const HVX_Vector pi     = hvx_vec_splat_f32(3.141592653589793f);
+
+    HVX_Vector n_mag0 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x0, inv_pi), magic);
+    HVX_Vector n_mag1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x1, inv_pi), magic);
+    __asm__("" : "+v"(n_mag0), "+v"(n_mag1));
+    HVX_Vector n_fl0 = Q6_Vsf_vsub_VsfVsf(n_mag0, magic);
+    HVX_Vector n_fl1 = Q6_Vsf_vsub_VsfVsf(n_mag1, magic);
+    HVX_Vector sb0   = Q6_Vw_vasl_VwR(n_mag0, 31);
+    HVX_Vector sb1   = Q6_Vw_vasl_VwR(n_mag1, 31);
+
+    HVX_Vector y0  = Q6_Vsf_vsub_VsfVsf(x0, Q6_Vsf_vmpy_VsfVsf(n_fl0, pi));
+    HVX_Vector y1  = Q6_Vsf_vsub_VsfVsf(x1, Q6_Vsf_vmpy_VsfVsf(n_fl1, pi));
+    HVX_Vector z0  = Q6_Vsf_vmpy_VsfVsf(y0, y0);
+    HVX_Vector z1  = Q6_Vsf_vmpy_VsfVsf(y1, y1);
+    HVX_Vector z20 = Q6_Vsf_vmpy_VsfVsf(z0, z0);
+    HVX_Vector z21 = Q6_Vsf_vmpy_VsfVsf(z1, z1);
+
+    const HVX_Vector c4 = hvx_vec_splat_f32(2.3557242013849433e-05f);
+    const HVX_Vector c3 = hvx_vec_splat_f32(-0.0013871428263450528f);
+    const HVX_Vector c2 = hvx_vec_splat_f32(0.041665895266688284f);
+    const HVX_Vector c1 = hvx_vec_splat_f32(-0.4999999360426369f);
+    const HVX_Vector c0 = hvx_vec_splat_f32(0.9999999999071725f);
+
+    const HVX_Vector s4 = hvx_vec_splat_f32(2.642186986152672e-06f);
+    const HVX_Vector s3 = hvx_vec_splat_f32(-0.00019825318964070864f);
+    const HVX_Vector s2 = hvx_vec_splat_f32(0.00833326283319605f);
+    const HVX_Vector s1 = hvx_vec_splat_f32(-0.16666666082087775f);
+    const HVX_Vector s0 = hvx_vec_splat_f32(0.999999999915155f);
+
+    HVX_Vector cp0_0 = Q6_Vsf_vadd_VsfVsf(c0, Q6_Vsf_vmpy_VsfVsf(z0, c1));
+    HVX_Vector cp1_0 = Q6_Vsf_vadd_VsfVsf(c2, Q6_Vsf_vmpy_VsfVsf(z0, c3));
+    HVX_Vector cp0_1 = Q6_Vsf_vadd_VsfVsf(c0, Q6_Vsf_vmpy_VsfVsf(z1, c1));
+    HVX_Vector cp1_1 = Q6_Vsf_vadd_VsfVsf(c2, Q6_Vsf_vmpy_VsfVsf(z1, c3));
+    HVX_Vector cp2_0 = Q6_Vsf_vadd_VsfVsf(cp1_0, Q6_Vsf_vmpy_VsfVsf(z20, c4));
+    HVX_Vector cp2_1 = Q6_Vsf_vadd_VsfVsf(cp1_1, Q6_Vsf_vmpy_VsfVsf(z21, c4));
+    *vc0 = Q6_V_vxor_VV(Q6_Vsf_vadd_VsfVsf(cp0_0, Q6_Vsf_vmpy_VsfVsf(z20, cp2_0)), sb0);
+    *vc1 = Q6_V_vxor_VV(Q6_Vsf_vadd_VsfVsf(cp0_1, Q6_Vsf_vmpy_VsfVsf(z21, cp2_1)), sb1);
+
+    HVX_Vector sp0_0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vmpy_VsfVsf(z0, s1));
+    HVX_Vector sp1_0 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vmpy_VsfVsf(z0, s3));
+    HVX_Vector sp0_1 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vmpy_VsfVsf(z1, s1));
+    HVX_Vector sp1_1 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vmpy_VsfVsf(z1, s3));
+    HVX_Vector sp2_0 = Q6_Vsf_vadd_VsfVsf(sp1_0, Q6_Vsf_vmpy_VsfVsf(z20, s4));
+    HVX_Vector sp2_1 = Q6_Vsf_vadd_VsfVsf(sp1_1, Q6_Vsf_vmpy_VsfVsf(z21, s4));
+    *vs0 = Q6_V_vxor_VV(Q6_Vsf_vmpy_VsfVsf(y0, Q6_Vsf_vadd_VsfVsf(sp0_0, Q6_Vsf_vmpy_VsfVsf(z20, sp2_0))), sb0);
+    *vs1 = Q6_V_vxor_VV(Q6_Vsf_vmpy_VsfVsf(y1, Q6_Vsf_vadd_VsfVsf(sp0_1, Q6_Vsf_vmpy_VsfVsf(z21, sp2_1))), sb1);
+}
 #else
 static inline void hvx_vec_sincos_reduce_f32(HVX_Vector x, HVX_Vector * y, HVX_Vector * sign) {
     HVX_Vector const_inv_pi  = hvx_vec_splat_f32(0.3183098861837907f);
@@ -104,6 +157,13 @@ static inline void hvx_vec_sincos_f32(HVX_Vector x, HVX_Vector * vcos, HVX_Vecto
 
     *vcos = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(cos_y, sign));
     *vsin = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sin_y, sign));
+}
+
+static inline void hvx_vec_sincos_f32_pair(HVX_Vector x0, HVX_Vector x1,
+                                           HVX_Vector * vc0, HVX_Vector * vs0,
+                                           HVX_Vector * vc1, HVX_Vector * vs1) {
+    hvx_vec_sincos_f32(x0, vc0, vs0);
+    hvx_vec_sincos_f32(x1, vc1, vs1);
 }
 #endif
 

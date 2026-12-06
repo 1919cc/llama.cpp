@@ -258,8 +258,9 @@ static __attribute__((noinline)) void dsv4_hc_pre_plain_block_##SUFFIX(         
     const HVX_Vector w2 = hvx_vec_splat_f32(wb[2] * scale);                             \
     const HVX_Vector w3 = hvx_vec_splat_f32(wb[3] * scale);                             \
     const uint32_t count = block->count;                                                \
-    uint32_t c = 0;                                                                     \
-    for (; c + 2 <= count; c += 2) {                                                    \
+    const uint32_t n2    = count >> 1;                                                  \
+    for (uint32_t k = 0; k < n2; ++k) {                                                 \
+        const uint32_t c = 2u * k;                                                      \
         const uint8_t * xb = x_spad + c * (X_CB);                                       \
         HVX_Vector x0, x1;                                                              \
         DSV4_HC_LOAD2_##TX(x0, x1, xb);                                                 \
@@ -276,7 +277,8 @@ static __attribute__((noinline)) void dsv4_hc_pre_plain_block_##SUFFIX(         
         acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(x1, w3));                  \
         DSV4_HC_STORE2_##TDST(d_spad + c * (D_CB), acc0, acc1);                         \
     }                                                                                   \
-    if (c < count) {                                                                    \
+    if (count & 1u) {                                                                   \
+        const uint32_t c = count - 1u;                                                  \
         const uint8_t * xb = x_spad + c * (X_CB);                                       \
         HVX_Vector x0;                                                                  \
         DSV4_HC_LOAD1_##TX(x0, xb);                                                     \
@@ -347,8 +349,9 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
     const HVX_Vector max_exp  = hvx_vec_splat_f32(86.0f);                               \
     const HVX_Vector min_exp  = hvx_vec_splat_f32(-87.0f);                              \
     const uint32_t count      = block->count;                                           \
-    uint32_t c = 0;                                                                     \
-    for (; c + 2 <= count; c += 2) {                                                    \
+    const uint32_t n2         = count >> 1;                                             \
+    for (uint32_t k = 0; k < n2; ++k) {                                                 \
+        const uint32_t c = 2u * k;                                                      \
         const uint8_t * xb = x_spad + c * (X_CB);                                       \
         const uint8_t * gb = g_spad + c * (G_CB);                                       \
         HVX_Vector x0, x1, g0, g1;                                                      \
@@ -366,7 +369,8 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
         acc1 = hvx_vec_mul_f32_f32(acc1, scale_v);                                      \
         DSV4_HC_STORE2_##TDST(d_spad + c * (D_CB), acc0, acc1);                         \
     }                                                                                   \
-    if (c < count) {                                                                    \
+    if (count & 1u) {                                                                   \
+        const uint32_t c = count - 1u;                                                  \
         const uint8_t * xb = x_spad + c * (X_CB);                                       \
         const uint8_t * gb = g_spad + c * (G_CB);                                       \
         HVX_Vector x0, g0;                                                              \
@@ -726,8 +730,9 @@ static __attribute__((noinline)) void dsv4_hc_post_identity_block_##SUFFIX(     
     const HVX_Vector pv1 = hvx_vec_splat_f32(p[1]);                                     \
     const HVX_Vector pv2 = hvx_vec_splat_f32(p[2]);                                     \
     const HVX_Vector pv3 = hvx_vec_splat_f32(p[3]);                                     \
-    uint32_t i = 0;                                                                     \
-    for (; i + 2 <= count; i += 2) {                                                    \
+    const uint32_t n2 = count >> 1;                                                     \
+    for (uint32_t k = 0; k < n2; ++k) {                                                 \
+        const uint32_t i = 2u * k;                                                      \
         HVX_Vector x0, x1, r0, r1;                                                      \
         DSV4_HC_LOAD2_##TX(x0, x1, xb + i * (X_CB));                                    \
         const uint8_t * rr = rb + i * (R_CB);                                           \
@@ -749,7 +754,8 @@ static __attribute__((noinline)) void dsv4_hc_post_identity_block_##SUFFIX(     
             hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x0, pv3), r0),                      \
             hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(x1, pv3), r1));                     \
     }                                                                                   \
-    if (i < count) {                                                                    \
+    if (count & 1u) {                                                                   \
+        const uint32_t i = count - 1u;                                                  \
         HVX_Vector x0, r0;                                                              \
         DSV4_HC_LOAD1_##TX(x0, xb + i * (X_CB));                                        \
         const uint8_t * rr = rb + i * (R_CB);                                           \
@@ -795,8 +801,9 @@ static __attribute__((noinline)) void dsv4_hc_post_comb_block_##SUFFIX(         
         const HVX_Vector c2 = hvx_vec_splat_f32(c[8 + id]);                             \
         const HVX_Vector c3 = hvx_vec_splat_f32(c[12 + id]);                            \
         uint8_t * dd = db + id * d_stride;                                              \
-        uint32_t i = 0;                                                                 \
-        for (; i + 2 <= count; i += 2) {                                                \
+        const uint32_t n2 = count >> 1;                                                 \
+        for (uint32_t k = 0; k < n2; ++k) {                                             \
+            const uint32_t i = 2u * k;                                                  \
             HVX_Vector v0, v1;                                                          \
             DSV4_HC_LOAD2_##TX(v0, v1, xb + i * (X_CB));                                \
             HVX_Vector acc0 = hvx_vec_mul_f32_f32(v0, pv);                              \
@@ -816,7 +823,8 @@ static __attribute__((noinline)) void dsv4_hc_post_comb_block_##SUFFIX(         
             acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(v1, c3));              \
             DSV4_HC_STORE2_##TDST(dd + i * (D_CB), acc0, acc1);                         \
         }                                                                               \
-        if (i < count) {                                                                \
+        if (count & 1u) {                                                               \
+            const uint32_t i = count - 1u;                                              \
             HVX_Vector v0;                                                              \
             DSV4_HC_LOAD1_##TX(v0, xb + i * (X_CB));                                    \
             HVX_Vector acc0 = hvx_vec_mul_f32_f32(v0, pv);                              \
