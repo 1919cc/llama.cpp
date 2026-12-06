@@ -563,6 +563,10 @@ static inline HVX_Vector fa_mul_f16_f16(HVX_Vector a, HVX_Vector b) {
     return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, b));
 }
 
+static inline HVX_Vector fa_madd_f16_f16(HVX_Vector a, HVX_Vector b, HVX_Vector c) {
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(a, b), c));
+}
+
 static inline HVX_Vector fa_exp2_neg_f16(HVX_Vector x_v) {
     const HVX_Vector z   = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x_v, Q6_Vh_vsplat_R(0x7FFF)), Q6_Vh_vsplat_R(0x4E40));
     const HVX_Vector t   = Q6_Vh_equals_Vhf_rnd(Q6_Vh_vadd_VhVh(z, Q6_Vh_vsplat_R(0x2800)));
@@ -576,6 +580,10 @@ static inline HVX_Vector fa_exp2_neg_f16(HVX_Vector x_v) {
 #else
 static inline HVX_Vector fa_mul_f16_f16(HVX_Vector a, HVX_Vector b) {
     return hvx_vec_mul_f16_f16(a, b);
+}
+
+static inline HVX_Vector fa_madd_f16_f16(HVX_Vector a, HVX_Vector b, HVX_Vector c) {
+    return hvx_vec_add_f16_f16(c, fa_mul_f16_f16(a, b));
 }
 
 static inline HVX_Vector fa_exp2_neg_f16(HVX_Vector x_v) {
@@ -2690,44 +2698,92 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_s_max_bin(
         uint32_t                r1_half,
         size_t                  kv_rows,
         uint32_t                cmask) {
-    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);
-    HVX_Vector       vmax0       = v_neg_inf;
-    HVX_Vector       vmax1       = v_neg_inf;
-    HVX_Vector       vmax2       = v_neg_inf;
-    HVX_Vector       vmax3       = v_neg_inf;
+    const HVX_Vector   v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector   v_threshold = Q6_Vh_vsplat_R(0xcc00);
+    const HVX_Vector * pv_mask     = (const HVX_Vector *) mask_row;
+    const size_t       n_full      = kv_rows >> 6;
+    HVX_Vector         vmax0       = v_neg_inf;
+    HVX_Vector         vmax1       = v_neg_inf;
+    HVX_Vector         vmax2       = v_neg_inf;
+    HVX_Vector         vmax3       = v_neg_inf;
 
-    #pragma clang loop unroll(disable)
-    for (size_t c = 0u; c < kv_rows; c += 64u) {
-        const size_t ci = c >> 6;
-        if (cmask != ~0u && ((cmask >> (ci * 2u)) & 3u) == 0u) {
-            continue;
+    if (cmask == ~0u) {
+        const HVX_Vector * pv_in0 = ((const HVX_Vector *) s_ld_base) + r1_half;
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            pv_in0                     += 32;
+            const HVX_VectorPred q_keep = Q6_Q_vcmp_gt_VhfVhf(pv_mask[ci], v_threshold);
+
+            const HVX_Vector s0 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp01), v_neg_inf);
+            const HVX_Vector s1 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp01), v_neg_inf);
+            const HVX_Vector s2 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp23), v_neg_inf);
+            const HVX_Vector s3 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp23), v_neg_inf);
+
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
         }
-        const __fp16 *       in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
-        const HVX_Vector *   pv_in0   = ((const HVX_Vector *) in_dtile) + r1_half;
-        const HVX_Vector *   pv_in1   = pv_in0 + 16;
+    } else {
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                continue;
+            }
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_VectorPred q_keep = Q6_Q_vcmp_gt_VhfVhf(pv_mask[ci], v_threshold);
 
-        const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in1[0], pv_in0[0], -2);
-        const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in1[1], pv_in0[1], -2);
+            const HVX_Vector s0 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp01), v_neg_inf);
+            const HVX_Vector s1 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp01), v_neg_inf);
+            const HVX_Vector s2 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp23), v_neg_inf);
+            const HVX_Vector s3 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp23), v_neg_inf);
 
-        const uint32_t       rem_bytes = (uint32_t) hex_smin(kv_rows - c, 64u) * (uint32_t) sizeof(__fp16);
-        const HVX_Vector     v_mask    = *(const HVX_Vector *) (mask_row + c);
-        const HVX_VectorPred q_keep    = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold), Q6_Q_vsetq2_R(rem_bytes));
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
 
-        const HVX_Vector s0 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp01), v_neg_inf);
-        const HVX_Vector s1 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp01), v_neg_inf);
-        const HVX_Vector s2 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp23), v_neg_inf);
-        const HVX_Vector s3 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp23), v_neg_inf);
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
+    }
 
-        rb0[ci] = s0;
-        rb1[ci] = s1;
-        rb2[ci] = s2;
-        rb3[ci] = s3;
+    const size_t tail = kv_rows & 63u;
+    if (tail != 0u) {
+        const size_t ci = n_full;
+        if (cmask == ~0u || ((cmask >> (ci * 2u)) & 3u) != 0u) {
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_VectorPred q_keep = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(pv_mask[ci], v_threshold),
+                                                      Q6_Q_vsetq2_R((uint32_t) (tail * sizeof(__fp16))));
 
-        vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
-        vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
-        vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
-        vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+            const HVX_Vector s0 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp01), v_neg_inf);
+            const HVX_Vector s1 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp01), v_neg_inf);
+            const HVX_Vector s2 = Q6_V_vmux_QVV(q_keep, Q6_V_lo_W(vp23), v_neg_inf);
+            const HVX_Vector s3 = Q6_V_vmux_QVV(q_keep, Q6_V_hi_W(vp23), v_neg_inf);
+
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
     }
 
     return fa_quad_reduce_max_4(vmax0, vmax1, vmax2, vmax3);
@@ -2743,46 +2799,120 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_s_max_add(
         uint32_t                r1_half,
         size_t                  kv_rows,
         uint32_t                cmask) {
-    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);
-    const HVX_Vector v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
-    HVX_Vector       vmax0       = v_neg_inf;
-    HVX_Vector       vmax1       = v_neg_inf;
-    HVX_Vector       vmax2       = v_neg_inf;
-    HVX_Vector       vmax3       = v_neg_inf;
+    const HVX_Vector   v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector   v_threshold = Q6_Vh_vsplat_R(0xcc00);
+    const HVX_Vector   v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
+    const HVX_Vector * pv_mask     = (const HVX_Vector *) mask_row;
+    const size_t       n_full      = kv_rows >> 6;
+    HVX_Vector         vmax0       = v_neg_inf;
+    HVX_Vector         vmax1       = v_neg_inf;
+    HVX_Vector         vmax2       = v_neg_inf;
+    HVX_Vector         vmax3       = v_neg_inf;
 
-    #pragma clang loop unroll(disable)
-    for (size_t c = 0u; c < kv_rows; c += 64u) {
-        const size_t ci = c >> 6;
-        if (cmask != ~0u && ((cmask >> (ci * 2u)) & 3u) == 0u) {
-            continue;
+    if (cmask == ~0u) {
+        const HVX_Vector * pv_in0 = ((const HVX_Vector *) s_ld_base) + r1_half;
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            pv_in0                     += 32;
+            const HVX_Vector     v_mask = pv_mask[ci];
+            const HVX_VectorPred q_keep = Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold);
+#if __HVX_ARCH__ >= 81
+            const HVX_Vector v_m_qf = Q6_Vqf16_vmpy_VhfVhf(v_mask, v_log2e);
+            const HVX_Vector s0     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_lo_W(vp01))), v_neg_inf);
+            const HVX_Vector s1     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_hi_W(vp01))), v_neg_inf);
+            const HVX_Vector s2     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_lo_W(vp23))), v_neg_inf);
+            const HVX_Vector s3     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_hi_W(vp23))), v_neg_inf);
+#else
+            const HVX_Vector v_m_sc = fa_mul_f16_f16(v_mask, v_log2e);
+            const HVX_Vector s0     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp01), v_m_sc), v_neg_inf);
+            const HVX_Vector s1     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp01), v_m_sc), v_neg_inf);
+            const HVX_Vector s2     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp23), v_m_sc), v_neg_inf);
+            const HVX_Vector s3     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp23), v_m_sc), v_neg_inf);
+#endif
+
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
         }
-        const __fp16 *       in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
-        const HVX_Vector *   pv_in0   = ((const HVX_Vector *) in_dtile) + r1_half;
-        const HVX_Vector *   pv_in1   = pv_in0 + 16;
+    } else {
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                continue;
+            }
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_Vector     v_mask = pv_mask[ci];
+            const HVX_VectorPred q_keep = Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold);
+#if __HVX_ARCH__ >= 81
+            const HVX_Vector v_m_qf = Q6_Vqf16_vmpy_VhfVhf(v_mask, v_log2e);
+            const HVX_Vector s0     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_lo_W(vp01))), v_neg_inf);
+            const HVX_Vector s1     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_hi_W(vp01))), v_neg_inf);
+            const HVX_Vector s2     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_lo_W(vp23))), v_neg_inf);
+            const HVX_Vector s3     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_hi_W(vp23))), v_neg_inf);
+#else
+            const HVX_Vector v_m_sc = fa_mul_f16_f16(v_mask, v_log2e);
+            const HVX_Vector s0     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp01), v_m_sc), v_neg_inf);
+            const HVX_Vector s1     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp01), v_m_sc), v_neg_inf);
+            const HVX_Vector s2     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp23), v_m_sc), v_neg_inf);
+            const HVX_Vector s3     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp23), v_m_sc), v_neg_inf);
+#endif
 
-        const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in1[0], pv_in0[0], -2);
-        const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in1[1], pv_in0[1], -2);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
 
-        const uint32_t       rem_bytes = (uint32_t) hex_smin(kv_rows - c, 64u) * (uint32_t) sizeof(__fp16);
-        const HVX_Vector     v_mask    = *(const HVX_Vector *) (mask_row + c);
-        const HVX_VectorPred q_keep    = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold), Q6_Q_vsetq2_R(rem_bytes));
-        const HVX_Vector     v_m_sc    = fa_mul_f16_f16(v_mask, v_log2e);
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
+    }
 
-        const HVX_Vector s0 = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp01), v_m_sc), v_neg_inf);
-        const HVX_Vector s1 = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp01), v_m_sc), v_neg_inf);
-        const HVX_Vector s2 = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp23), v_m_sc), v_neg_inf);
-        const HVX_Vector s3 = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp23), v_m_sc), v_neg_inf);
+    const size_t tail = kv_rows & 63u;
+    if (tail != 0u) {
+        const size_t ci = n_full;
+        if (cmask == ~0u || ((cmask >> (ci * 2u)) & 3u) != 0u) {
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_Vector     v_mask = pv_mask[ci];
+            const HVX_VectorPred q_keep = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold),
+                                                      Q6_Q_vsetq2_R((uint32_t) (tail * sizeof(__fp16))));
+#if __HVX_ARCH__ >= 81
+            const HVX_Vector v_m_qf = Q6_Vqf16_vmpy_VhfVhf(v_mask, v_log2e);
+            const HVX_Vector s0     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_lo_W(vp01))), v_neg_inf);
+            const HVX_Vector s1     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_hi_W(vp01))), v_neg_inf);
+            const HVX_Vector s2     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_lo_W(vp23))), v_neg_inf);
+            const HVX_Vector s3     = Q6_V_vmux_QVV(q_keep, Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(v_m_qf, Q6_V_hi_W(vp23))), v_neg_inf);
+#else
+            const HVX_Vector v_m_sc = fa_mul_f16_f16(v_mask, v_log2e);
+            const HVX_Vector s0     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp01), v_m_sc), v_neg_inf);
+            const HVX_Vector s1     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp01), v_m_sc), v_neg_inf);
+            const HVX_Vector s2     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_lo_W(vp23), v_m_sc), v_neg_inf);
+            const HVX_Vector s3     = Q6_V_vmux_QVV(q_keep, hvx_vec_add_f16_f16(Q6_V_hi_W(vp23), v_m_sc), v_neg_inf);
+#endif
 
-        rb0[ci] = s0;
-        rb1[ci] = s1;
-        rb2[ci] = s2;
-        rb3[ci] = s3;
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
 
-        vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
-        vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
-        vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
-        vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
     }
 
     return fa_quad_reduce_max_4(vmax0, vmax1, vmax2, vmax3);
@@ -2798,47 +2928,86 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_s_max_nomask(
         size_t                  kv_rows,
         uint32_t                cmask) {
     const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
+    const size_t     n_full    = kv_rows >> 6;
     HVX_Vector       vmax0     = v_neg_inf;
     HVX_Vector       vmax1     = v_neg_inf;
     HVX_Vector       vmax2     = v_neg_inf;
     HVX_Vector       vmax3     = v_neg_inf;
 
-    #pragma clang loop unroll(disable)
-    for (size_t c = 0u; c < kv_rows; c += 64u) {
-        const size_t ci = c >> 6;
-        if (cmask != ~0u && ((cmask >> (ci * 2u)) & 3u) == 0u) {
-            continue;
+    if (cmask == ~0u) {
+        const HVX_Vector * pv_in0 = ((const HVX_Vector *) s_ld_base) + r1_half;
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            pv_in0                   += 32;
+
+            const HVX_Vector s0 = Q6_V_lo_W(vp01);
+            const HVX_Vector s1 = Q6_V_hi_W(vp01);
+            const HVX_Vector s2 = Q6_V_lo_W(vp23);
+            const HVX_Vector s3 = Q6_V_hi_W(vp23);
+
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
         }
-        const __fp16 *       in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
-        const HVX_Vector *   pv_in0   = ((const HVX_Vector *) in_dtile) + r1_half;
-        const HVX_Vector *   pv_in1   = pv_in0 + 16;
+    } else {
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                continue;
+            }
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
 
-        const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in1[0], pv_in0[0], -2);
-        const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in1[1], pv_in0[1], -2);
+            const HVX_Vector s0 = Q6_V_lo_W(vp01);
+            const HVX_Vector s1 = Q6_V_hi_W(vp01);
+            const HVX_Vector s2 = Q6_V_lo_W(vp23);
+            const HVX_Vector s3 = Q6_V_hi_W(vp23);
 
-        HVX_Vector s0 = Q6_V_lo_W(vp01);
-        HVX_Vector s1 = Q6_V_hi_W(vp01);
-        HVX_Vector s2 = Q6_V_lo_W(vp23);
-        HVX_Vector s3 = Q6_V_hi_W(vp23);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
 
-        const size_t ne = hex_smin(kv_rows - c, 64u);
-        if (ne < 64u) {
-            const HVX_VectorPred q_tail = Q6_Q_vsetq2_R((uint32_t) (ne * sizeof(__fp16)));
-            s0 = Q6_V_vmux_QVV(q_tail, s0, v_neg_inf);
-            s1 = Q6_V_vmux_QVV(q_tail, s1, v_neg_inf);
-            s2 = Q6_V_vmux_QVV(q_tail, s2, v_neg_inf);
-            s3 = Q6_V_vmux_QVV(q_tail, s3, v_neg_inf);
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
         }
+    }
 
-        rb0[ci] = s0;
-        rb1[ci] = s1;
-        rb2[ci] = s2;
-        rb3[ci] = s3;
+    const size_t tail = kv_rows & 63u;
+    if (tail != 0u) {
+        const size_t ci = n_full;
+        if (cmask == ~0u || ((cmask >> (ci * 2u)) & 3u) != 0u) {
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPair vp23   = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_VectorPred q_tail = Q6_Q_vsetq2_R((uint32_t) (tail * sizeof(__fp16)));
 
-        vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
-        vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
-        vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
-        vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+            const HVX_Vector s0 = Q6_V_vmux_QVV(q_tail, Q6_V_lo_W(vp01), v_neg_inf);
+            const HVX_Vector s1 = Q6_V_vmux_QVV(q_tail, Q6_V_hi_W(vp01), v_neg_inf);
+            const HVX_Vector s2 = Q6_V_vmux_QVV(q_tail, Q6_V_lo_W(vp23), v_neg_inf);
+            const HVX_Vector s3 = Q6_V_vmux_QVV(q_tail, Q6_V_hi_W(vp23), v_neg_inf);
+
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+
+            vmax0 = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1 = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            vmax2 = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3 = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
     }
 
     return fa_quad_reduce_max_4(vmax0, vmax1, vmax2, vmax3);
@@ -2857,44 +3026,91 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_s_max_4m_bin(
         uint32_t                r1_half,
         size_t                  kv_rows,
         uint32_t                cmask) {
-    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);
-    HVX_Vector       vmax0       = v_neg_inf;
-    HVX_Vector       vmax1       = v_neg_inf;
-    HVX_Vector       vmax2       = v_neg_inf;
-    HVX_Vector       vmax3       = v_neg_inf;
+    const HVX_Vector   v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector   v_threshold = Q6_Vh_vsplat_R(0xcc00);
+    const HVX_Vector * pm0         = (const HVX_Vector *) m0;
+    const HVX_Vector * pm1         = (const HVX_Vector *) m1;
+    const HVX_Vector * pm2         = (const HVX_Vector *) m2;
+    const HVX_Vector * pm3         = (const HVX_Vector *) m3;
+    const size_t       n_full      = kv_rows >> 6;
+    HVX_Vector         vmax0       = v_neg_inf;
+    HVX_Vector         vmax1       = v_neg_inf;
+    HVX_Vector         vmax2       = v_neg_inf;
+    HVX_Vector         vmax3       = v_neg_inf;
 
-    #pragma clang loop unroll(disable)
-    for (size_t c = 0u; c < kv_rows; c += 64u) {
-        const size_t ci = c >> 6;
-        if (cmask != ~0u && ((cmask >> (ci * 2u)) & 3u) == 0u) {
-            continue;
+    if (cmask == ~0u) {
+        const HVX_Vector * pv_in0 = ((const HVX_Vector *) s_ld_base) + r1_half;
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_Vector     s0   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm0[ci], v_threshold), Q6_V_lo_W(vp01), v_neg_inf);
+            const HVX_Vector     s1   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm1[ci], v_threshold), Q6_V_hi_W(vp01), v_neg_inf);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+
+            const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            pv_in0                   += 32;
+            const HVX_Vector     s2   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm2[ci], v_threshold), Q6_V_lo_W(vp23), v_neg_inf);
+            const HVX_Vector     s3   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm3[ci], v_threshold), Q6_V_hi_W(vp23), v_neg_inf);
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+            vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
         }
-        const __fp16 *       in_dtile  = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
-        const HVX_Vector *   pv_in0    = ((const HVX_Vector *) in_dtile) + r1_half;
-        const HVX_Vector *   pv_in1    = pv_in0 + 16;
-        const uint32_t       rem_bytes = (uint32_t) hex_smin(kv_rows - c, 64u) * (uint32_t) sizeof(__fp16);
-        const HVX_VectorPred q_tail    = Q6_Q_vsetq2_R(rem_bytes);
+    } else {
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                continue;
+            }
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_Vector     s0     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm0[ci], v_threshold), Q6_V_lo_W(vp01), v_neg_inf);
+            const HVX_Vector     s1     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm1[ci], v_threshold), Q6_V_hi_W(vp01), v_neg_inf);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
 
-        const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in1[0], pv_in0[0], -2);
-        const HVX_VectorPred q0   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(*(const HVX_Vector *) (m0 + c), v_threshold), q_tail);
-        const HVX_VectorPred q1   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(*(const HVX_Vector *) (m1 + c), v_threshold), q_tail);
-        const HVX_Vector     s0   = Q6_V_vmux_QVV(q0, Q6_V_lo_W(vp01), v_neg_inf);
-        const HVX_Vector     s1   = Q6_V_vmux_QVV(q1, Q6_V_hi_W(vp01), v_neg_inf);
-        rb0[ci] = s0;
-        rb1[ci] = s1;
-        vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
-        vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_Vector     s2   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm2[ci], v_threshold), Q6_V_lo_W(vp23), v_neg_inf);
+            const HVX_Vector     s3   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(pm3[ci], v_threshold), Q6_V_hi_W(vp23), v_neg_inf);
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+            vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
+    }
 
-        const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in1[1], pv_in0[1], -2);
-        const HVX_VectorPred q2   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(*(const HVX_Vector *) (m2 + c), v_threshold), q_tail);
-        const HVX_VectorPred q3   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(*(const HVX_Vector *) (m3 + c), v_threshold), q_tail);
-        const HVX_Vector     s2   = Q6_V_vmux_QVV(q2, Q6_V_lo_W(vp23), v_neg_inf);
-        const HVX_Vector     s3   = Q6_V_vmux_QVV(q3, Q6_V_hi_W(vp23), v_neg_inf);
-        rb2[ci] = s2;
-        rb3[ci] = s3;
-        vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
-        vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+    const size_t tail = kv_rows & 63u;
+    if (tail != 0u) {
+        const size_t ci = n_full;
+        if (cmask == ~0u || ((cmask >> (ci * 2u)) & 3u) != 0u) {
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPred q_tail = Q6_Q_vsetq2_R((uint32_t) (tail * sizeof(__fp16)));
+
+            const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_VectorPred q0   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(pm0[ci], v_threshold), q_tail);
+            const HVX_VectorPred q1   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(pm1[ci], v_threshold), q_tail);
+            const HVX_Vector     s0   = Q6_V_vmux_QVV(q0, Q6_V_lo_W(vp01), v_neg_inf);
+            const HVX_Vector     s1   = Q6_V_vmux_QVV(q1, Q6_V_hi_W(vp01), v_neg_inf);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+
+            const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_VectorPred q2   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(pm2[ci], v_threshold), q_tail);
+            const HVX_VectorPred q3   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(pm3[ci], v_threshold), q_tail);
+            const HVX_Vector     s2   = Q6_V_vmux_QVV(q2, Q6_V_lo_W(vp23), v_neg_inf);
+            const HVX_Vector     s3   = Q6_V_vmux_QVV(q3, Q6_V_hi_W(vp23), v_neg_inf);
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+            vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
     }
 
     return fa_quad_reduce_max_4(vmax0, vmax1, vmax2, vmax3);
@@ -2913,49 +3129,104 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_s_max_4m_add(
         uint32_t                r1_half,
         size_t                  kv_rows,
         uint32_t                cmask) {
-    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);
-    const HVX_Vector v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
-    HVX_Vector       vmax0       = v_neg_inf;
-    HVX_Vector       vmax1       = v_neg_inf;
-    HVX_Vector       vmax2       = v_neg_inf;
-    HVX_Vector       vmax3       = v_neg_inf;
+    const HVX_Vector   v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector   v_threshold = Q6_Vh_vsplat_R(0xcc00);
+    const HVX_Vector   v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
+    const HVX_Vector * pm0         = (const HVX_Vector *) m0;
+    const HVX_Vector * pm1         = (const HVX_Vector *) m1;
+    const HVX_Vector * pm2         = (const HVX_Vector *) m2;
+    const HVX_Vector * pm3         = (const HVX_Vector *) m3;
+    const size_t       n_full      = kv_rows >> 6;
+    HVX_Vector         vmax0       = v_neg_inf;
+    HVX_Vector         vmax1       = v_neg_inf;
+    HVX_Vector         vmax2       = v_neg_inf;
+    HVX_Vector         vmax3       = v_neg_inf;
 
-    #pragma clang loop unroll(disable)
-    for (size_t c = 0u; c < kv_rows; c += 64u) {
-        const size_t ci = c >> 6;
-        if (cmask != ~0u && ((cmask >> (ci * 2u)) & 3u) == 0u) {
-            continue;
+    if (cmask == ~0u) {
+        const HVX_Vector * pv_in0 = ((const HVX_Vector *) s_ld_base) + r1_half;
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_Vector     vm0  = pm0[ci];
+            const HVX_Vector     vm1  = pm1[ci];
+            const HVX_Vector     s0   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold), fa_madd_f16_f16(vm0, v_log2e, Q6_V_lo_W(vp01)), v_neg_inf);
+            const HVX_Vector     s1   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold), fa_madd_f16_f16(vm1, v_log2e, Q6_V_hi_W(vp01)), v_neg_inf);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+
+            const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            pv_in0                   += 32;
+            const HVX_Vector     vm2  = pm2[ci];
+            const HVX_Vector     vm3  = pm3[ci];
+            const HVX_Vector     s2   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm2, v_threshold), fa_madd_f16_f16(vm2, v_log2e, Q6_V_lo_W(vp23)), v_neg_inf);
+            const HVX_Vector     s3   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm3, v_threshold), fa_madd_f16_f16(vm3, v_log2e, Q6_V_hi_W(vp23)), v_neg_inf);
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+            vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
         }
-        const __fp16 *       in_dtile  = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
-        const HVX_Vector *   pv_in0    = ((const HVX_Vector *) in_dtile) + r1_half;
-        const HVX_Vector *   pv_in1    = pv_in0 + 16;
-        const uint32_t       rem_bytes = (uint32_t) hex_smin(kv_rows - c, 64u) * (uint32_t) sizeof(__fp16);
-        const HVX_VectorPred q_tail    = Q6_Q_vsetq2_R(rem_bytes);
+    } else {
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_full; ++ci) {
+            if (((cmask >> (ci * 2u)) & 3u) == 0u) {
+                continue;
+            }
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPair vp01   = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_Vector     vm0    = pm0[ci];
+            const HVX_Vector     vm1    = pm1[ci];
+            const HVX_Vector     s0     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold), fa_madd_f16_f16(vm0, v_log2e, Q6_V_lo_W(vp01)), v_neg_inf);
+            const HVX_Vector     s1     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold), fa_madd_f16_f16(vm1, v_log2e, Q6_V_hi_W(vp01)), v_neg_inf);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
 
-        const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in1[0], pv_in0[0], -2);
-        const HVX_Vector     vm0  = *(const HVX_Vector *) (m0 + c);
-        const HVX_Vector     vm1  = *(const HVX_Vector *) (m1 + c);
-        const HVX_VectorPred q0   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold), q_tail);
-        const HVX_VectorPred q1   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold), q_tail);
-        const HVX_Vector     s0   = Q6_V_vmux_QVV(q0, hvx_vec_add_f16_f16(Q6_V_lo_W(vp01), fa_mul_f16_f16(vm0, v_log2e)), v_neg_inf);
-        const HVX_Vector     s1   = Q6_V_vmux_QVV(q1, hvx_vec_add_f16_f16(Q6_V_hi_W(vp01), fa_mul_f16_f16(vm1, v_log2e)), v_neg_inf);
-        rb0[ci] = s0;
-        rb1[ci] = s1;
-        vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
-        vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+            const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_Vector     vm2  = pm2[ci];
+            const HVX_Vector     vm3  = pm3[ci];
+            const HVX_Vector     s2   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm2, v_threshold), fa_madd_f16_f16(vm2, v_log2e, Q6_V_lo_W(vp23)), v_neg_inf);
+            const HVX_Vector     s3   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(vm3, v_threshold), fa_madd_f16_f16(vm3, v_log2e, Q6_V_hi_W(vp23)), v_neg_inf);
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+            vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
+    }
 
-        const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in1[1], pv_in0[1], -2);
-        const HVX_Vector     vm2  = *(const HVX_Vector *) (m2 + c);
-        const HVX_Vector     vm3  = *(const HVX_Vector *) (m3 + c);
-        const HVX_VectorPred q2   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm2, v_threshold), q_tail);
-        const HVX_VectorPred q3   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm3, v_threshold), q_tail);
-        const HVX_Vector     s2   = Q6_V_vmux_QVV(q2, hvx_vec_add_f16_f16(Q6_V_lo_W(vp23), fa_mul_f16_f16(vm2, v_log2e)), v_neg_inf);
-        const HVX_Vector     s3   = Q6_V_vmux_QVV(q3, hvx_vec_add_f16_f16(Q6_V_hi_W(vp23), fa_mul_f16_f16(vm3, v_log2e)), v_neg_inf);
-        rb2[ci] = s2;
-        rb3[ci] = s3;
-        vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
-        vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+    const size_t tail = kv_rows & 63u;
+    if (tail != 0u) {
+        const size_t ci = n_full;
+        if (cmask == ~0u || ((cmask >> (ci * 2u)) & 3u) != 0u) {
+            const HVX_Vector *   pv_in0 = ((const HVX_Vector *) (s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2u)) + r1_half;
+            const HVX_VectorPred q_tail = Q6_Q_vsetq2_R((uint32_t) (tail * sizeof(__fp16)));
+
+            const HVX_VectorPair vp01 = Q6_W_vdeal_VVR(pv_in0[16], pv_in0[0], -2);
+            const HVX_Vector     vm0  = pm0[ci];
+            const HVX_Vector     vm1  = pm1[ci];
+            const HVX_VectorPred q0   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm0, v_threshold), q_tail);
+            const HVX_VectorPred q1   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm1, v_threshold), q_tail);
+            const HVX_Vector     s0   = Q6_V_vmux_QVV(q0, fa_madd_f16_f16(vm0, v_log2e, Q6_V_lo_W(vp01)), v_neg_inf);
+            const HVX_Vector     s1   = Q6_V_vmux_QVV(q1, fa_madd_f16_f16(vm1, v_log2e, Q6_V_hi_W(vp01)), v_neg_inf);
+            rb0[ci] = s0;
+            rb1[ci] = s1;
+            vmax0   = Q6_Vhf_vmax_VhfVhf(vmax0, s0);
+            vmax1   = Q6_Vhf_vmax_VhfVhf(vmax1, s1);
+
+            const HVX_VectorPair vp23 = Q6_W_vdeal_VVR(pv_in0[17], pv_in0[1], -2);
+            const HVX_Vector     vm2  = pm2[ci];
+            const HVX_Vector     vm3  = pm3[ci];
+            const HVX_VectorPred q2   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm2, v_threshold), q_tail);
+            const HVX_VectorPred q3   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(vm3, v_threshold), q_tail);
+            const HVX_Vector     s2   = Q6_V_vmux_QVV(q2, fa_madd_f16_f16(vm2, v_log2e, Q6_V_lo_W(vp23)), v_neg_inf);
+            const HVX_Vector     s3   = Q6_V_vmux_QVV(q3, fa_madd_f16_f16(vm3, v_log2e, Q6_V_hi_W(vp23)), v_neg_inf);
+            rb2[ci] = s2;
+            rb3[ci] = s3;
+            vmax2   = Q6_Vhf_vmax_VhfVhf(vmax2, s2);
+            vmax3   = Q6_Vhf_vmax_VhfVhf(vmax3, s3);
+        }
     }
 
     return fa_quad_reduce_max_4(vmax0, vmax1, vmax2, vmax3);
@@ -3004,36 +3275,69 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_exp_sum(
     HVX_Vector sum2 = Q6_V_vzero();
     HVX_Vector sum3 = Q6_V_vzero();
 
-    #pragma clang loop unroll(disable)
-    for (size_t c = 0u; c < kv_rows; c += 64u) {
-        const size_t ci = c >> 6;
-        if (cmask != ~0u && ((cmask >> (ci * 2u)) & 3u) == 0u) {
-            continue;
+#if __HVX_ARCH__ >= 85
+    // Branch-free counted loop lets v85 SW-pipeline exp2 without spilling (v81 spills on Bc=256)
+    if (cmask == ~0u) {
+        const size_t n_vec   = (kv_rows + 63u) >> 6;
+        HVX_Vector * pv_out0 = ((HVX_Vector *) p_st_base) + r1_half;
+        #pragma clang loop unroll(disable)
+        for (size_t ci = 0u; ci < n_vec; ++ci) {
+            const HVX_Vector p0 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb0[ci], vm0)));
+            const HVX_Vector p1 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb1[ci], vm1)));
+            const HVX_Vector p2 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb2[ci], vm2)));
+            const HVX_Vector p3 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb3[ci], vm3)));
+
+            const HVX_VectorPair vp01 = Q6_W_vshuff_VVR(p1, p0, -2);
+            const HVX_VectorPair vp23 = Q6_W_vshuff_VVR(p3, p2, -2);
+            pv_out0[0]                = Q6_V_lo_W(vp01);
+            pv_out0[16]               = Q6_V_hi_W(vp01);
+            pv_out0[1]                = Q6_V_lo_W(vp23);
+            pv_out0[17]               = Q6_V_hi_W(vp23);
+            pv_out0                  += 32;
+
+            const HVX_VectorPair sp0 = Q6_Wqf32_vmpy_VhfVhf(p0, v_one);
+            const HVX_VectorPair sp1 = Q6_Wqf32_vmpy_VhfVhf(p1, v_one);
+            const HVX_VectorPair sp2 = Q6_Wqf32_vmpy_VhfVhf(p2, v_one);
+            const HVX_VectorPair sp3 = Q6_Wqf32_vmpy_VhfVhf(p3, v_one);
+            sum0 = Q6_Vqf32_vadd_Vqf32Vqf32(sum0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp0), Q6_V_hi_W(sp0)));
+            sum1 = Q6_Vqf32_vadd_Vqf32Vqf32(sum1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp1), Q6_V_hi_W(sp1)));
+            sum2 = Q6_Vqf32_vadd_Vqf32Vqf32(sum2, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp2), Q6_V_hi_W(sp2)));
+            sum3 = Q6_Vqf32_vadd_Vqf32Vqf32(sum3, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp3), Q6_V_hi_W(sp3)));
         }
-        const HVX_Vector p0 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb0[ci], vm0)));
-        const HVX_Vector p1 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb1[ci], vm1)));
-        const HVX_Vector p2 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb2[ci], vm2)));
-        const HVX_Vector p3 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb3[ci], vm3)));
+    } else
+#endif
+    {
+        #pragma clang loop unroll(disable)
+        for (size_t c = 0u; c < kv_rows; c += 64u) {
+            const size_t ci = c >> 6;
+            if (cmask != ~0u && ((cmask >> (ci * 2u)) & 3u) == 0u) {
+                continue;
+            }
+            const HVX_Vector p0 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb0[ci], vm0)));
+            const HVX_Vector p1 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb1[ci], vm1)));
+            const HVX_Vector p2 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb2[ci], vm2)));
+            const HVX_Vector p3 = fa_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(rb3[ci], vm3)));
 
-        __fp16 *     out_dtile = p_st_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
-        HVX_Vector * pv_out0   = ((HVX_Vector *) out_dtile) + r1_half;
-        HVX_Vector * pv_out1   = pv_out0 + 16;
+            __fp16 *     out_dtile = p_st_base + ci * HMX_FP16_TILE_N_ELMS * 2u;
+            HVX_Vector * pv_out0   = ((HVX_Vector *) out_dtile) + r1_half;
+            HVX_Vector * pv_out1   = pv_out0 + 16;
 
-        const HVX_VectorPair vp01 = Q6_W_vshuff_VVR(p1, p0, -2);
-        const HVX_VectorPair vp23 = Q6_W_vshuff_VVR(p3, p2, -2);
-        pv_out0[0]                = Q6_V_lo_W(vp01);
-        pv_out1[0]                = Q6_V_hi_W(vp01);
-        pv_out0[1]                = Q6_V_lo_W(vp23);
-        pv_out1[1]                = Q6_V_hi_W(vp23);
+            const HVX_VectorPair vp01 = Q6_W_vshuff_VVR(p1, p0, -2);
+            const HVX_VectorPair vp23 = Q6_W_vshuff_VVR(p3, p2, -2);
+            pv_out0[0]                = Q6_V_lo_W(vp01);
+            pv_out1[0]                = Q6_V_hi_W(vp01);
+            pv_out0[1]                = Q6_V_lo_W(vp23);
+            pv_out1[1]                = Q6_V_hi_W(vp23);
 
-        const HVX_VectorPair sp0 = Q6_Wqf32_vmpy_VhfVhf(p0, v_one);
-        const HVX_VectorPair sp1 = Q6_Wqf32_vmpy_VhfVhf(p1, v_one);
-        const HVX_VectorPair sp2 = Q6_Wqf32_vmpy_VhfVhf(p2, v_one);
-        const HVX_VectorPair sp3 = Q6_Wqf32_vmpy_VhfVhf(p3, v_one);
-        sum0 = Q6_Vqf32_vadd_Vqf32Vqf32(sum0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp0), Q6_V_hi_W(sp0)));
-        sum1 = Q6_Vqf32_vadd_Vqf32Vqf32(sum1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp1), Q6_V_hi_W(sp1)));
-        sum2 = Q6_Vqf32_vadd_Vqf32Vqf32(sum2, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp2), Q6_V_hi_W(sp2)));
-        sum3 = Q6_Vqf32_vadd_Vqf32Vqf32(sum3, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp3), Q6_V_hi_W(sp3)));
+            const HVX_VectorPair sp0 = Q6_Wqf32_vmpy_VhfVhf(p0, v_one);
+            const HVX_VectorPair sp1 = Q6_Wqf32_vmpy_VhfVhf(p1, v_one);
+            const HVX_VectorPair sp2 = Q6_Wqf32_vmpy_VhfVhf(p2, v_one);
+            const HVX_VectorPair sp3 = Q6_Wqf32_vmpy_VhfVhf(p3, v_one);
+            sum0 = Q6_Vqf32_vadd_Vqf32Vqf32(sum0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp0), Q6_V_hi_W(sp0)));
+            sum1 = Q6_Vqf32_vadd_Vqf32Vqf32(sum1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp1), Q6_V_hi_W(sp1)));
+            sum2 = Q6_Vqf32_vadd_Vqf32Vqf32(sum2, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp2), Q6_V_hi_W(sp2)));
+            sum3 = Q6_Vqf32_vadd_Vqf32Vqf32(sum3, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(sp3), Q6_V_hi_W(sp3)));
+        }
     }
 
     HVX_Vector_x4 sums = {
@@ -3137,16 +3441,23 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
     bool             thread_active = false;
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
-        const size_t   t0     = r_vec_idx * 2u;
-        const size_t   t1     = t0 + 1u;
-        const uint32_t cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
-        const uint32_t cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
+        const size_t t0     = r_vec_idx * 2u;
+        const size_t t1     = t0 + 1u;
+        uint32_t     cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
+        uint32_t     cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
 
         if (cmask0 == 0u && cmask1 == 0u) {
             if (n_row_vec_cnt > 1u || !can_skip) {
                 fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
             }
             continue;
+        }
+        // Normalize full-active tile masks to ~0u so softmax helpers take the branch-free counted loop
+        if (cmask0 == full_mask) {
+            cmask0 = ~0u;
+        }
+        if (cmask1 == full_mask) {
+            cmask1 = ~0u;
         }
 
         const HVX_Vector v_m_prev    = hvx_vec_f32_to_f16(factx->vtcm_m_vec[t0], factx->vtcm_m_vec[t1]);
@@ -3270,16 +3581,23 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
     bool             thread_active = false;
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
-        const size_t   t0     = r_vec_idx * 2u;
-        const size_t   t1     = t0 + 1u;
-        const uint32_t cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
-        const uint32_t cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
+        const size_t t0     = r_vec_idx * 2u;
+        const size_t t1     = t0 + 1u;
+        uint32_t     cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
+        uint32_t     cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
 
         if (cmask0 == 0u && cmask1 == 0u) {
             if (n_row_vec_cnt > 1u || !can_skip) {
                 fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
             }
             continue;
+        }
+        // Normalize full-active tile masks to ~0u so softmax helpers take the branch-free counted loop
+        if (cmask0 == full_mask) {
+            cmask0 = ~0u;
+        }
+        if (cmask1 == full_mask) {
+            cmask1 = ~0u;
         }
 
         const HVX_Vector v_m_prev    = hvx_vec_f32_to_f16(factx->vtcm_m_vec[t0], factx->vtcm_m_vec[t1]);
