@@ -297,54 +297,68 @@ static inline void hvx_tanh_f32_aa(uint8_t * restrict dst, const uint8_t * restr
 
 #if __HVX_ARCH__ >= 81
 // Centered degree-4 minimax polynomial for 1 / (1 + e) in t = e - 0.5 on [-0.5, 0.5]
-#define HVX_SIGMOID_RECIP_C0 (0x3956)
-#define HVX_SIGMOID_RECIP_C1 (0xB711)
-#define HVX_SIGMOID_RECIP_C2 (0x34AF)
-#define HVX_SIGMOID_RECIP_C3 (0xB365)
-#define HVX_SIGMOID_RECIP_C4 (0x3113)
+#define HVX_SIGMOID_RECIP_F0 (1000)
+#define HVX_SIGMOID_RECIP_F1 (-796)
+#define HVX_SIGMOID_RECIP_F2 (323)
+#define HVX_SIGMOID_RECIP_F2_PAIR ((int32_t) ((uint32_t) (uint16_t) HVX_SIGMOID_RECIP_F2 * 0x00010001u))
 
 static inline HVX_Vector hvx_vec_fast_sigmoid_f16(HVX_Vector x_v) {
     // Clamp |x| at 10.398 (0x4933) so y = 15360 = 0x3C00 and 0x3C00 - t lands directly in [0, 1] without post-scaling.
-    const HVX_Vector a   = Q6_V_vand_VV(x_v, Q6_Vh_vsplat_R(0x7FFF));
-    const HVX_Vector z   = Q6_Vuh_vmin_VuhVuh(a, Q6_Vh_vsplat_R(0x4933));
+    const HVX_Vector em_mask = Q6_Vh_vsplat_R(0x7FFF);
+    const HVX_Vector v_base  = Q6_Vh_vsplat_R(0x3C00);
+    const HVX_Vector v_frac  = Q6_Vh_vsplat_R(0x03FF);
+    const HVX_Vector z   = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x_v, em_mask), Q6_Vh_vsplat_R(0x4933));
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector y   = Q6_Vhf_vmpy_VhfVhf(z, Q6_Vh_vsplat_R(0x65C5));
+#else
     const HVX_Vector y   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z, Q6_Vh_vsplat_R(0x65C5)));
+#endif
     const HVX_Vector t   = Q6_Vh_equals_Vhf_rnd(y);
-    const HVX_Vector rho = Q6_V_vand_VV(t, Q6_Vh_vsplat_R(0x03FF));
+    const HVX_Vector rho = Q6_V_vand_VV(t, v_frac);
     const HVX_Vector r15 = Q6_Vh_vasl_VhR(rho, 5);
     HVX_Vector       rp  = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(r15, HVX_EXP2_FIXED_G2_PAIR), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1));
     rp                   = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, r15), Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0));
-    const HVX_Vector e   = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x3C00), t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, rho));
-    const HVX_Vector tc  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e, Q6_Vh_vsplat_R(0xB800)));
+    const HVX_Vector e   = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, rho));
 
-    HVX_Vector p = Q6_Vqf16_vmpy_VhfVhf(tc, Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C4));
-    p            = Q6_Vqf16_vadd_Vqf16Vhf(p, Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C3));
-    p            = Q6_Vqf16_vmpy_Vqf16Vhf(p, tc);
-    p            = Q6_Vqf16_vadd_Vqf16Vhf(p, Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C2));
-    p            = Q6_Vqf16_vmpy_Vqf16Vhf(p, tc);
-    p            = Q6_Vqf16_vadd_Vqf16Vhf(p, Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C1));
-    p            = Q6_Vqf16_vmpy_Vqf16Vhf(p, tc);
-    const HVX_Vector r_q = Q6_Vqf16_vadd_Vqf16Vhf(p, Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C0));
+    // Fixed-point 1/(1+e) on d in [1, 2]: (0x7800 - d) - u*(1-u)*g(u) with exact endpoints at 0.5 and 1.0.
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector d   = Q6_Vhf_vadd_VhfVhf(v_base, e);
+#else
+    const HVX_Vector d   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v_base, e));
+#endif
+    const HVX_Vector dr15 = Q6_Vh_vasl_VhR(Q6_V_vand_VV(d, v_frac), 5);
+    const HVX_Vector q    = Q6_Vh_vmpy_VhVh_s1_rnd_sat(dr15, Q6_Vh_vsub_VhVh(em_mask, dr15));
+    HVX_Vector       g    = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(dr15, HVX_SIGMOID_RECIP_F2_PAIR), Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F1));
+    g                     = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(g, dr15), Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F0));
+    const HVX_Vector r    = Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x7800), d), Q6_Vh_vmpy_VhVh_s1_rnd_sat(q, g));
 
-    const HVX_Vector     r      = Q6_Vhf_equals_Vqf16(r_q);
-    const HVX_Vector     er     = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(r_q, e));
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector er   = Q6_Vhf_vmpy_VhfVhf(r, e);
+#else
+    const HVX_Vector er   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(r, e));
+#endif
     const HVX_VectorPred is_neg = Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), x_v);
     return Q6_V_vmux_QVV(is_neg, er, r);
 }
 
 static inline HVX_VectorPair hvx_vec_fast_sigmoid_f16_pair(HVX_Vector x0, HVX_Vector x1) {
     const HVX_Vector em_mask = Q6_Vh_vsplat_R(0x7FFF);
-    const HVX_Vector v_clamp = Q6_Vh_vsplat_R(0x4933);  // min(|x|, 10.398) so 0x3C00 - t lands directly in [0, 1]
+    const HVX_Vector v_clamp = Q6_Vh_vsplat_R(0x4933);
     const HVX_Vector v_scale = Q6_Vh_vsplat_R(0x65C5);
     const HVX_Vector v_frac  = Q6_Vh_vsplat_R(0x03FF);
     const HVX_Vector v_g1    = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1);
     const HVX_Vector v_g0    = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0);
     const HVX_Vector v_base  = Q6_Vh_vsplat_R(0x3C00);
-    const HVX_Vector v_nhalf = Q6_Vh_vsplat_R(0xB800);
 
     const HVX_Vector z0 = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x0, em_mask), v_clamp);
     const HVX_Vector z1 = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x1, em_mask), v_clamp);
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector y0 = Q6_Vhf_vmpy_VhfVhf(z0, v_scale);
+    const HVX_Vector y1 = Q6_Vhf_vmpy_VhfVhf(z1, v_scale);
+#else
     const HVX_Vector y0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z0, v_scale));
     const HVX_Vector y1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z1, v_scale));
+#endif
     const HVX_Vector t0 = Q6_Vh_equals_Vhf_rnd(y0);
     const HVX_Vector t1 = Q6_Vh_equals_Vhf_rnd(y1);
     const HVX_Vector rho0 = Q6_V_vand_VV(t0, v_frac);
@@ -359,31 +373,41 @@ static inline HVX_VectorPair hvx_vec_fast_sigmoid_f16_pair(HVX_Vector x0, HVX_Ve
 
     const HVX_Vector e0 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, rho0));
     const HVX_Vector e1 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, rho1));
-    const HVX_Vector tc0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e0, v_nhalf));
-    const HVX_Vector tc1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e1, v_nhalf));
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector d0 = Q6_Vhf_vadd_VhfVhf(v_base, e0);
+    const HVX_Vector d1 = Q6_Vhf_vadd_VhfVhf(v_base, e1);
+#else
+    const HVX_Vector d0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v_base, e0));
+    const HVX_Vector d1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v_base, e1));
+#endif
 
-    const HVX_Vector c4 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C4);
-    const HVX_Vector c3 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C3);
-    const HVX_Vector c2 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C2);
-    const HVX_Vector c1 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C1);
-    const HVX_Vector c0 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C0);
+    const HVX_Vector v_7800 = Q6_Vh_vsplat_R(0x7800);
+    const HVX_Vector v_fc1  = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F1);
+    const HVX_Vector v_fc0  = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F0);
 
-    HVX_Vector p0 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(tc0, c4), c3);
-    HVX_Vector p1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(tc1, c4), c3);
-    p0            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p0, tc0), c2);
-    p1            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p1, tc1), c2);
-    p0            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p0, tc0), c1);
-    p1            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p1, tc1), c1);
-    const HVX_Vector rq0 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p0, tc0), c0);
-    const HVX_Vector rq1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p1, tc1), c0);
+    const HVX_Vector dr15_0 = Q6_Vh_vasl_VhR(Q6_V_vand_VV(d0, v_frac), 5);
+    const HVX_Vector dr15_1 = Q6_Vh_vasl_VhR(Q6_V_vand_VV(d1, v_frac), 5);
+    const HVX_Vector q0     = Q6_Vh_vmpy_VhVh_s1_rnd_sat(dr15_0, Q6_Vh_vsub_VhVh(em_mask, dr15_0));
+    const HVX_Vector q1     = Q6_Vh_vmpy_VhVh_s1_rnd_sat(dr15_1, Q6_Vh_vsub_VhVh(em_mask, dr15_1));
 
-    const HVX_Vector zero   = Q6_V_vzero();
-    const HVX_Vector r0     = Q6_Vhf_equals_Vqf16(rq0);
-    const HVX_Vector r1     = Q6_Vhf_equals_Vqf16(rq1);
-    const HVX_Vector er0    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(rq0, e0));
-    const HVX_Vector er1    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(rq1, e1));
-    const HVX_Vector out0   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(zero, x0), er0, r0);
-    const HVX_Vector out1   = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(zero, x1), er1, r1);
+    HVX_Vector g0 = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(dr15_0, HVX_SIGMOID_RECIP_F2_PAIR), v_fc1);
+    HVX_Vector g1 = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(dr15_1, HVX_SIGMOID_RECIP_F2_PAIR), v_fc1);
+    g0            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(g0, dr15_0), v_fc0);
+    g1            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(g1, dr15_1), v_fc0);
+
+    const HVX_Vector r0 = Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(v_7800, d0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(q0, g0));
+    const HVX_Vector r1 = Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(v_7800, d1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(q1, g1));
+
+    const HVX_Vector zero = Q6_V_vzero();
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector er0  = Q6_Vhf_vmpy_VhfVhf(r0, e0);
+    const HVX_Vector er1  = Q6_Vhf_vmpy_VhfVhf(r1, e1);
+#else
+    const HVX_Vector er0  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(r0, e0));
+    const HVX_Vector er1  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(r1, e1));
+#endif
+    const HVX_Vector out0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(zero, x0), er0, r0);
+    const HVX_Vector out1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(zero, x1), er1, r1);
     return Q6_W_vcombine_VV(out1, out0);
 }
 #else
@@ -493,14 +517,18 @@ static inline HVX_VectorPair hvx_vec_tanh_f16_pair(HVX_Vector x0, HVX_Vector x1)
     const HVX_Vector v_g1      = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G1);
     const HVX_Vector v_g0      = Q6_Vh_vsplat_R(HVX_EXP2_FIXED_G0);
     const HVX_Vector v_base    = Q6_Vh_vsplat_R(0x3C00);
-    const HVX_Vector v_nhalf   = Q6_Vh_vsplat_R(0xB800);
 
     const HVX_Vector s0 = Q6_V_vand_VV(x0, sign_mask);
     const HVX_Vector s1 = Q6_V_vand_VV(x1, sign_mask);
     const HVX_Vector z0 = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x0, em_mask), v_clamp);
     const HVX_Vector z1 = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x1, em_mask), v_clamp);
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector y0 = Q6_Vhf_vmpy_VhfVhf(z0, v_scale);
+    const HVX_Vector y1 = Q6_Vhf_vmpy_VhfVhf(z1, v_scale);
+#else
     const HVX_Vector y0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z0, v_scale));
     const HVX_Vector y1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z1, v_scale));
+#endif
     const HVX_Vector t0 = Q6_Vh_equals_Vhf_rnd(y0);
     const HVX_Vector t1 = Q6_Vh_equals_Vhf_rnd(y1);
     const HVX_Vector rho0 = Q6_V_vand_VV(t0, v_frac);
@@ -515,29 +543,35 @@ static inline HVX_VectorPair hvx_vec_tanh_f16_pair(HVX_Vector x0, HVX_Vector x1)
 
     const HVX_Vector e0 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp0, rho0));
     const HVX_Vector e1 = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp1, rho1));
-    const HVX_Vector tc0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e0, v_nhalf));
-    const HVX_Vector tc1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e1, v_nhalf));
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector d0 = Q6_Vhf_vadd_VhfVhf(v_base, e0);
+    const HVX_Vector d1 = Q6_Vhf_vadd_VhfVhf(v_base, e1);
+#else
+    const HVX_Vector d0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v_base, e0));
+    const HVX_Vector d1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v_base, e1));
+#endif
 
-    const HVX_Vector c4 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C4);
-    const HVX_Vector c3 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C3);
-    const HVX_Vector c2 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C2);
-    const HVX_Vector c1 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C1);
-    const HVX_Vector c0 = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_C0);
+    const HVX_Vector v_7800 = Q6_Vh_vsplat_R(0x7800);
+    const HVX_Vector v_fc1  = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F1);
+    const HVX_Vector v_fc0  = Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F0);
 
-    HVX_Vector p0 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(tc0, c4), c3);
-    HVX_Vector p1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(tc1, c4), c3);
-    p0            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p0, tc0), c2);
-    p1            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p1, tc1), c2);
-    p0            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p0, tc0), c1);
-    p1            = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p1, tc1), c1);
-    const HVX_Vector rq0 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p0, tc0), c0);
-    const HVX_Vector rq1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p1, tc1), c0);
+    const HVX_Vector dr15_0 = Q6_Vh_vasl_VhR(Q6_V_vand_VV(d0, v_frac), 5);
+    const HVX_Vector dr15_1 = Q6_Vh_vasl_VhR(Q6_V_vand_VV(d1, v_frac), 5);
+    const HVX_Vector q0     = Q6_Vh_vmpy_VhVh_s1_rnd_sat(dr15_0, Q6_Vh_vsub_VhVh(em_mask, dr15_0));
+    const HVX_Vector q1     = Q6_Vh_vmpy_VhVh_s1_rnd_sat(dr15_1, Q6_Vh_vsub_VhVh(em_mask, dr15_1));
 
-    const HVX_Vector v_two  = Q6_Vh_vsplat_R(0x4000);
-    const HVX_Vector v_none = Q6_Vh_vsplat_R(0xBC00);
+    HVX_Vector g0 = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(dr15_0, HVX_SIGMOID_RECIP_F2_PAIR), v_fc1);
+    HVX_Vector g1 = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(dr15_1, HVX_SIGMOID_RECIP_F2_PAIR), v_fc1);
+    g0            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(g0, dr15_0), v_fc0);
+    g1            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(g1, dr15_1), v_fc0);
+
+    // 2*r = r + 0x0400 in fp16 exponent since r in [0.5, 1.0].
+    const HVX_Vector v_exp1 = Q6_Vh_vsplat_R(0x0400);
+    const HVX_Vector r0     = Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(v_7800, d0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(q0, g0));
+    const HVX_Vector r1     = Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(v_7800, d1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(q1, g1));
     const HVX_Vector zero   = Q6_V_vzero();
-    HVX_Vector mag0 = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(rq0, v_two), v_none)), zero);
-    HVX_Vector mag1 = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(rq1, v_two), v_none)), zero);
+    HVX_Vector mag0 = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(Q6_Vh_vadd_VhVh(r0, v_exp1), v_base)), zero);
+    HVX_Vector mag1 = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(Q6_Vh_vadd_VhVh(r1, v_exp1), v_base)), zero);
 
     return Q6_W_vcombine_VV(Q6_V_vor_VV(mag1, s1), Q6_V_vor_VV(mag0, s0));
 }
