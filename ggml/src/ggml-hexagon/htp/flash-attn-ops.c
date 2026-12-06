@@ -1670,8 +1670,8 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
     const HVX_Vector v_scat_base = hvx_vmem(hmx_transpose_scatter_offsets);
     const HVX_Vector v_scat_step = Q6_V_vsplat_R(4);
     const HVX_Vector c_qs        = hvx_vmem(hvx_q4_0_qs_vrdelta);
-    const HVX_Vector c_s01       = hvx_vmem(hvx_q4_0_s01_vdelta);
-    const HVX_Vector c_s23       = hvx_vmem(hvx_q4_0_s23_vdelta);
+    const HVX_Vector c_s0123     = hvx_vmem(hvx_q4_0_s0123_vdelta);
+    const HVX_Vector v_lut       = hvx_vmem(hvx_q4_0_to_fp16_lut);
     const size_t     pair_region = (size_t) (2u * HMX_FP16_TILE_SIZE - 1u);
     const size_t     dst_step    = 2u * (size_t) HMX_FP16_TILE_N_ELMS;
     const HVX_Vector vzero       = Q6_V_vzero();
@@ -1689,8 +1689,8 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
         const uint8_t *  s1      = s0 + row_byte_stride;
 
         if (n_groups == 0u) {
-            const HVX_Vector a0 = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s01, c_s23));
-            const HVX_Vector b0 = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s1, c_qs, c_s01, c_s23));
+            const HVX_Vector a0 = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s0123, v_lut));
+            const HVX_Vector b0 = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s1, c_qs, c_s0123, v_lut));
             Q6_vscatter_RMVwV((size_t) tb, pair_region, v_off0, a0);
             Q6_vscatter_RMVwV((size_t) tb, pair_region, v_off1, b0);
             continue;
@@ -1699,8 +1699,8 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
         for (uint32_t g = 0u; g < n_groups; ++g) {
             const uint8_t *      p0 = s0 + (size_t) g * 4u * sizeof(block_q4_0);
             const uint8_t *      p1 = s1 + (size_t) g * 4u * sizeof(block_q4_0);
-            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s01, c_s23);
-            const HVX_VectorPair pb = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p1, c_qs, c_s01, c_s23);
+            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s0123, v_lut);
+            const HVX_VectorPair pb = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p1, c_qs, c_s0123, v_lut);
             Q6_vscatter_RMVwV((size_t) (tb + 0u * dst_step), pair_region, v_off0, Q6_V_lo_W(pa));
             Q6_vscatter_RMVwV((size_t) (tb + 0u * dst_step), pair_region, v_off1, Q6_V_lo_W(pb));
             Q6_vscatter_RMVwV((size_t) (tb + 1u * dst_step), pair_region, v_off0, Q6_V_hi_W(pa));
@@ -1719,7 +1719,7 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
         const uint8_t *  s0       = r0_valid ? (src_q4 + (size_t) r * row_byte_stride) : NULL;
 
         if (n_groups == 0u) {
-            const HVX_Vector a0 = s0 ? Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s01, c_s23)) : vzero;
+            const HVX_Vector a0 = s0 ? Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s0123, v_lut)) : vzero;
             Q6_vscatter_RMVwV((size_t) tb, pair_region, v_off0, a0);
             Q6_vscatter_RMVwV((size_t) tb, pair_region, v_off1, vzero);
             continue;
@@ -1729,7 +1729,7 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
             HVX_Vector a0 = vzero, a1 = vzero;
             if (s0) {
                 const uint8_t *      p0 = s0 + (size_t) g * 4u * sizeof(block_q4_0);
-                const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s01, c_s23);
+                const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s0123, v_lut);
                 a0 = Q6_V_lo_W(pa);
                 a1 = Q6_V_hi_W(pa);
             }
@@ -1932,8 +1932,8 @@ static __attribute__((noinline)) void fa_v_dequant_interleave_q4_0(
     const uint32_t   n_groups    = DV >> 7;
     const size_t     tile_stride = (size_t) n_row_tiles * HMX_FP16_TILE_N_ELMS;
     const HVX_Vector c_qs        = hvx_vmem(hvx_q4_0_qs_vrdelta);
-    const HVX_Vector c_s01       = hvx_vmem(hvx_q4_0_s01_vdelta);
-    const HVX_Vector c_s23       = hvx_vmem(hvx_q4_0_s23_vdelta);
+    const HVX_Vector c_s0123     = hvx_vmem(hvx_q4_0_s0123_vdelta);
+    const HVX_Vector v_lut       = hvx_vmem(hvx_q4_0_to_fp16_lut);
     const HVX_Vector vzero       = Q6_V_vzero();
     const uint32_t   valid_end   = end_row < n_rows ? end_row : n_rows;
     const uint32_t   pair_end    = start_row + ((valid_end > start_row) ? ((valid_end - start_row) & ~1u) : 0u);
@@ -1947,8 +1947,8 @@ static __attribute__((noinline)) void fa_v_dequant_interleave_q4_0(
         const uint8_t * s1      = s0 + row_byte_stride;
 
         if (n_groups == 0u) {
-            const HVX_Vector     a0  = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s01, c_s23));
-            const HVX_Vector     b0  = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s1, c_qs, c_s01, c_s23));
+            const HVX_Vector     a0  = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s0123, v_lut));
+            const HVX_Vector     b0  = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s1, c_qs, c_s0123, v_lut));
             const HVX_VectorPair vp0 = Q6_W_vshuff_VVR(b0, a0, -2);
             ((HVX_Vector *) (tb + 0u * tile_stride))[r1_half] = Q6_V_lo_W(vp0);
             ((HVX_Vector *) (tb + 1u * tile_stride))[r1_half] = Q6_V_hi_W(vp0);
@@ -1958,8 +1958,8 @@ static __attribute__((noinline)) void fa_v_dequant_interleave_q4_0(
         for (uint32_t g = 0u; g < n_groups; ++g) {
             const uint8_t *      p0 = s0 + (size_t) g * 4u * sizeof(block_q4_0);
             const uint8_t *      p1 = s1 + (size_t) g * 4u * sizeof(block_q4_0);
-            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s01, c_s23);
-            const HVX_VectorPair pb = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p1, c_qs, c_s01, c_s23);
+            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s0123, v_lut);
+            const HVX_VectorPair pb = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p1, c_qs, c_s0123, v_lut);
 
             const HVX_VectorPair vp0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pb), Q6_V_lo_W(pa), -2);
             ((HVX_Vector *) (tb + 0u * tile_stride))[r1_half] = Q6_V_lo_W(vp0);
@@ -1981,7 +1981,7 @@ static __attribute__((noinline)) void fa_v_dequant_interleave_q4_0(
         const uint8_t * s0      = src_q4 + (size_t) r * row_byte_stride;
 
         if (n_groups == 0u) {
-            const HVX_Vector     a0  = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s01, c_s23));
+            const HVX_Vector     a0  = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) s0, c_qs, c_s0123, v_lut));
             const HVX_VectorPair vp0 = Q6_W_vshuff_VVR(vzero, a0, -2);
             ((HVX_Vector *) (tb + 0u * tile_stride))[r1_half] = Q6_V_lo_W(vp0);
             ((HVX_Vector *) (tb + 1u * tile_stride))[r1_half] = Q6_V_hi_W(vp0);
@@ -1990,7 +1990,7 @@ static __attribute__((noinline)) void fa_v_dequant_interleave_q4_0(
 
         for (uint32_t g = 0u; g < n_groups; ++g) {
             const uint8_t *      p0 = s0 + (size_t) g * 4u * sizeof(block_q4_0);
-            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s01, c_s23);
+            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p0, c_qs, c_s0123, v_lut);
 
             const HVX_VectorPair vp0 = Q6_W_vshuff_VVR(vzero, Q6_V_lo_W(pa), -2);
             ((HVX_Vector *) (tb + 0u * tile_stride))[r1_half] = Q6_V_lo_W(vp0);
