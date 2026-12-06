@@ -37,14 +37,15 @@ static const int32_t hmx_transpose_scatter_offsets[32] __attribute__((aligned(VL
 
 // 5-stage vshuffvdd transpose of a 32x64 FP16 block into two contiguous 32x32 HMX tiles.
 // Stages 1-3 (-4, -8, -16) mix groups of 8 rows into a 4KB stack scratch; stages 4-5 (-32, -64)
-// Stage in-place in dst_tile0/dst_tile1 (each 4-vector slot holds g=0..3), then
-// combine across the 4 groups in-place with zero stack scratch.
+// Hold tile0 staging vectors in t0[16] to avoid reloading tile0 from VTCM in stage 4-5.
 static inline void hmx_transpose_k_pair_tiles_vshuff(HVX_Vector * restrict dst_tile0,
                                                      HVX_Vector * restrict dst_tile1,
                                                      const uint8_t * restrict src_base,
                                                      size_t row_byte_stride,
                                                      uint32_t valid_rows) {
+    HVX_Vector t0[16];
     if (valid_rows >= HMX_FP16_TILE_N_ROWS) {
+        #pragma unroll
         for (uint32_t g = 0; g < 4; ++g) {
             const uint8_t * p = src_base + (size_t) (8 * g) * row_byte_stride;
             HVX_Vector r0 = hvx_vmem(p); p += row_byte_stride;
@@ -79,13 +80,14 @@ static inline void hmx_transpose_k_pair_tiles_vshuff(HVX_Vector * restrict dst_t
             HVX_VectorPair p26 = Q6_W_vshuff_VVR(r6, r2, -16);
             HVX_VectorPair p37 = Q6_W_vshuff_VVR(r7, r3, -16);
 
-            dst_tile0[ 0 + g] = Q6_V_lo_W(p04); dst_tile0[ 4 + g] = Q6_V_hi_W(p04);
+            t0[ 0 + g]        = Q6_V_lo_W(p04); t0[ 4 + g]        = Q6_V_hi_W(p04);
             dst_tile1[ 0 + g] = Q6_V_lo_W(p15); dst_tile1[ 4 + g] = Q6_V_hi_W(p15);
-            dst_tile0[ 8 + g] = Q6_V_lo_W(p26); dst_tile0[12 + g] = Q6_V_hi_W(p26);
+            t0[ 8 + g]        = Q6_V_lo_W(p26); t0[12 + g]        = Q6_V_hi_W(p26);
             dst_tile1[ 8 + g] = Q6_V_lo_W(p37); dst_tile1[12 + g] = Q6_V_hi_W(p37);
         }
     } else {
         const HVX_Vector vzero = Q6_V_vzero();
+        #pragma unroll
         for (uint32_t g = 0; g < 4; ++g) {
             const uint32_t base_r = 8 * g;
             const uint8_t * p     = src_base + (size_t) base_r * row_byte_stride;
@@ -121,31 +123,42 @@ static inline void hmx_transpose_k_pair_tiles_vshuff(HVX_Vector * restrict dst_t
             HVX_VectorPair p26 = Q6_W_vshuff_VVR(r6, r2, -16);
             HVX_VectorPair p37 = Q6_W_vshuff_VVR(r7, r3, -16);
 
-            dst_tile0[ 0 + g] = Q6_V_lo_W(p04); dst_tile0[ 4 + g] = Q6_V_hi_W(p04);
+            t0[ 0 + g]        = Q6_V_lo_W(p04); t0[ 4 + g]        = Q6_V_hi_W(p04);
             dst_tile1[ 0 + g] = Q6_V_lo_W(p15); dst_tile1[ 4 + g] = Q6_V_hi_W(p15);
-            dst_tile0[ 8 + g] = Q6_V_lo_W(p26); dst_tile0[12 + g] = Q6_V_hi_W(p26);
+            t0[ 8 + g]        = Q6_V_lo_W(p26); t0[12 + g]        = Q6_V_hi_W(p26);
             dst_tile1[ 8 + g] = Q6_V_lo_W(p37); dst_tile1[12 + g] = Q6_V_hi_W(p37);
         }
     }
 
-    for (uint32_t t = 0; t < 2; ++t) {
-        HVX_Vector * dst = t ? dst_tile1 : dst_tile0;
-        for (uint32_t p0 = 0; p0 < 16; p0 += 4) {
-            HVX_Vector a = dst[p0 + 0];
-            HVX_Vector b = dst[p0 + 1];
-            HVX_Vector c = dst[p0 + 2];
-            HVX_Vector d = dst[p0 + 3];
+    #pragma unroll
+    for (uint32_t p0 = 0; p0 < 16; p0 += 4) {
+        HVX_VectorPair pab  = Q6_W_vshuff_VVR(t0[p0 + 1], t0[p0 + 0], -32);
+        HVX_VectorPair pcd  = Q6_W_vshuff_VVR(t0[p0 + 3], t0[p0 + 2], -32);
+        HVX_VectorPair out0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pcd), Q6_V_lo_W(pab), -64);
+        HVX_VectorPair out1 = Q6_W_vshuff_VVR(Q6_V_hi_W(pcd), Q6_V_hi_W(pab), -64);
 
-            HVX_VectorPair pab  = Q6_W_vshuff_VVR(b, a, -32);
-            HVX_VectorPair pcd  = Q6_W_vshuff_VVR(d, c, -32);
-            HVX_VectorPair out0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pcd), Q6_V_lo_W(pab), -64);
-            HVX_VectorPair out1 = Q6_W_vshuff_VVR(Q6_V_hi_W(pcd), Q6_V_hi_W(pab), -64);
+        dst_tile0[p0 + 0] = Q6_V_lo_W(out0);
+        dst_tile0[p0 + 1] = Q6_V_hi_W(out0);
+        dst_tile0[p0 + 2] = Q6_V_lo_W(out1);
+        dst_tile0[p0 + 3] = Q6_V_hi_W(out1);
+    }
 
-            dst[p0 + 0] = Q6_V_lo_W(out0);
-            dst[p0 + 1] = Q6_V_hi_W(out0);
-            dst[p0 + 2] = Q6_V_lo_W(out1);
-            dst[p0 + 3] = Q6_V_hi_W(out1);
-        }
+    #pragma unroll
+    for (uint32_t p0 = 0; p0 < 16; p0 += 4) {
+        HVX_Vector a = dst_tile1[p0 + 0];
+        HVX_Vector b = dst_tile1[p0 + 1];
+        HVX_Vector c = dst_tile1[p0 + 2];
+        HVX_Vector d = dst_tile1[p0 + 3];
+
+        HVX_VectorPair pab  = Q6_W_vshuff_VVR(b, a, -32);
+        HVX_VectorPair pcd  = Q6_W_vshuff_VVR(d, c, -32);
+        HVX_VectorPair out0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pcd), Q6_V_lo_W(pab), -64);
+        HVX_VectorPair out1 = Q6_W_vshuff_VVR(Q6_V_hi_W(pcd), Q6_V_hi_W(pab), -64);
+
+        dst_tile1[p0 + 0] = Q6_V_lo_W(out0);
+        dst_tile1[p0 + 1] = Q6_V_hi_W(out0);
+        dst_tile1[p0 + 2] = Q6_V_lo_W(out1);
+        dst_tile1[p0 + 3] = Q6_V_hi_W(out1);
     }
 }
 
