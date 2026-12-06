@@ -1393,9 +1393,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     mdev_group_init(ctx, req);
 
     work_queue_wakeup(ctx->hvx_queue);
-    if (ctx->hmx_queue) {
-        hmx_queue_wakeup(ctx->hmx_queue);
-    }
+    // Defer HMX lock until an op actually pushes to hmx_queue so pure-HVX decode batches skip HMX lock/unlock.
+    const uint32_t hmx_iw0 = ctx->hmx_queue ? hmx_queue_write_idx(ctx->hmx_queue) : 0;
 
     int op_status = HTP_STATUS_OK;
     octx->status  = HTP_STATUS_OK;
@@ -1422,7 +1421,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     }
 
     dma_proxy_flush(ctx->dma_proxy);
-    if (ctx->hmx_queue) {
+    if (ctx->hmx_queue && hmx_queue_write_idx(ctx->hmx_queue) != hmx_iw0) {
         hmx_queue_suspend(ctx->hmx_queue);
         hmx_queue_flush(ctx->hmx_queue);
     }
@@ -1466,12 +1465,14 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
+#define DSPQUEUE_SPIN_COUNT        2000
 
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
+    uint32_t spin_count = DSPQUEUE_SPIN_COUNT;
 
     vtcm_acquire(ctx);
 
@@ -1485,6 +1486,11 @@ static void process_ops(struct htp_context * ctx) {
 
         err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
         if (err == AEE_EWOULDBLOCK) {
+            if (spin_count) {
+                --spin_count;
+                hex_pause();
+                continue;
+            }
             if (--poll_count) {
                 qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
                 continue;
@@ -1502,7 +1508,8 @@ static void process_ops(struct htp_context * ctx) {
             continue;
         }
 
-        // Reset poll count for valid requests
+        // Reset spin and poll counts for valid requests
+        spin_count = DSPQUEUE_SPIN_COUNT;
         poll_count = DSPQUEUE_POLL_COUNT;
 
         process_opbatch(ctx, &req, &dbuf);

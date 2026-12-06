@@ -47,6 +47,7 @@ struct hmx_queue_s {
     atomic_uint             seqn;      // incremented for all pushes, used with futex
 
     atomic_uint             idx_read __attribute__((aligned(HEX_L2_LINE_SIZE))); // monotonic, updated by consumer
+    atomic_uint             sleeping; // consumer sleep flag for futex wake elision
     bool                    hmx_locked;
 
     qurt_thread_t           thread;
@@ -80,12 +81,18 @@ static inline bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d) {
     q->desc[iw & q->idx_mask] = d;
     atomic_store_explicit(&q->idx_write, iw + 1, memory_order_release);
 
-    // wake up our thread
+    // Publish seqn with seq_cst before checking sleeping (Dekker pair with consumer).
     unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_relaxed) + 1;
-    atomic_store_explicit(&q->seqn, seqn, memory_order_release);
-    qurt_futex_wake(&q->seqn, 1);
+    atomic_store_explicit(&q->seqn, seqn, memory_order_seq_cst);
+    if (atomic_load_explicit(&q->sleeping, memory_order_relaxed) != 0) {
+        qurt_futex_wake(&q->seqn, 1);
+    }
 
     return true;
+}
+
+static inline uint32_t hmx_queue_write_idx(hmx_queue_t q) {
+    return atomic_load_explicit(&q->idx_write, memory_order_relaxed);
 }
 
 static inline bool hmx_queue_signal(hmx_queue_t q, enum hmx_queue_signal sig) {
