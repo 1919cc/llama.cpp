@@ -600,25 +600,26 @@ static __attribute__((noinline)) void hvx_ssm_conv_silu_f16_strip_1d(const __fp1
                                                                      uint32_t                cur_t,
                                                                      size_t                  d_row_stride) {
     const HVX_Vector * restrict sp = (const HVX_Vector *) strip_f16;
-    uint32_t t = 0;
 
 #if __HVX_ARCH__ >= 81
+    // Counted trip count lets LLVM prove finiteness and emit loop0 + SWP.
+    const uint32_t n2 = cur_t >> 1;
     _Pragma("clang loop unroll(disable)")
-    for (; t + 2 <= cur_t; t += 2) {
-        HVX_Vector     x0   = sp[t + 0];
-        HVX_Vector     x1   = sp[t + 1];
+    for (uint32_t k = 0; k < n2; ++k) {
+        HVX_Vector     x0   = sp[2 * k + 0];
+        HVX_Vector     x1   = sp[2 * k + 1];
         HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(x0, x1);
         *(HVX_Vector *) dp                  = hvx_vec_mul_f16_f16(x0, Q6_V_lo_W(sigp));
         *(HVX_Vector *) (dp + d_row_stride) = hvx_vec_mul_f16_f16(x1, Q6_V_hi_W(sigp));
         dp += 2 * d_row_stride;
     }
-    if (t < cur_t) {
-        HVX_Vector x0      = sp[t];
+    if (cur_t & 1u) {
+        HVX_Vector x0      = sp[cur_t - 1];
         *(HVX_Vector *) dp = hvx_vec_mul_f16_f16(x0, hvx_vec_fast_sigmoid_f16(x0));
     }
 #else
     _Pragma("clang loop unroll(disable) pipeline(disable)")
-    for (; t < cur_t; ++t) {
+    for (uint32_t t = 0; t < cur_t; ++t) {
         HVX_Vector x0      = sp[t];
         *(HVX_Vector *) dp = hvx_vec_mul_f16_f16(x0, hvx_vec_fast_sigmoid_f16(x0));
         dp += d_row_stride;
@@ -656,9 +657,9 @@ static __attribute__((noinline)) void hvx_ssm_conv_token_4_dot_f16_strip_f16(flo
     const HVX_Vector hf_min = Q6_Vh_vsplat_R(0xfbff);
     const uint8_t * restrict xp = (const uint8_t *) x_tile + cb * 2;
 
-    uint32_t t = 0;
+    const uint32_t n2 = cur_t >> 1;
     _Pragma("clang loop unroll(disable)")
-    for (; t + 2 <= cur_t; t += 2) {
+    for (uint32_t k = 0; k < n2; ++k) {
         HVX_Vector x0 = *(const HVX_Vector *) xp;
         HVX_Vector x1 = *(const HVX_Vector *) (xp + x_row_stride);
 
@@ -678,7 +679,7 @@ static __attribute__((noinline)) void hvx_ssm_conv_token_4_dot_f16_strip_f16(flo
         xp += 2 * x_row_stride;
         dp += 2 * out_row_stride;
     }
-    if (t < cur_t) {
+    if (cur_t & 1u) {
         HVX_Vector x0 = *(const HVX_Vector *) xp;
         HVX_Vector a0 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(xm3, w0), Q6_Vqf16_vmpy_VhfVhf(xm2, w1));
         HVX_Vector b0 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(xm1, w2), Q6_Vqf16_vmpy_VhfVhf(x0,  w3));
