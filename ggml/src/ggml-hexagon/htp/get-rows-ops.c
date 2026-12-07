@@ -623,6 +623,30 @@ int op_get_rows(struct htp_ops_context * octx) {
     }
     grctx.src1_data = src1_buf;
 
+    // Single-row fast path on main_dma_q: skip worker wakeup and dummy pipeline descriptors.
+    if (tasks == 1u && use_vtcm_src1) {
+        if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE) {
+            struct get_rows_flat_task t = get_rows_flat_calc_task(octx, &grctx, task_start, true);
+            dma_queue_push(main_dma_q, dma_make_data(t.dst_data, t.src0_data),
+                           octx->dst->nb[1], octx->src[0]->nb[1], src0_row_size, 1);
+            dma_queue_flush(main_dma_q);
+            return HTP_STATUS_OK;
+        }
+        if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_FLAT && src0_row_size <= 4096u) {
+            struct get_rows_flat_task t = get_rows_flat_calc_task(octx, &grctx, task_start, true);
+            uint8_t * in_spad  = VTCM_LAYOUT_PTR(uint8_t, grctx.vtcm_base, grctx.vtcm_layout.off_src0);
+            uint8_t * out_spad = VTCM_LAYOUT_PTR(uint8_t, grctx.vtcm_base, grctx.vtcm_layout.off_dst);
+            dma_queue_push(main_dma_q, dma_make_data(in_spad, t.src0_data),
+                           grctx.vtcm_layout.src0_spad_half_size, src0_row_size, src0_row_size, 1);
+            dma_queue_pop(main_dma_q);
+            grctx.compute_flat((float *) out_spad, in_spad, ne00);
+            dma_queue_push(main_dma_q, dma_make_data(t.dst_data, out_spad),
+                           dst_row_size, grctx.vtcm_layout.dst_spad_half_size, dst_row_size, 1);
+            dma_queue_flush(main_dma_q);
+            return HTP_STATUS_OK;
+        }
+    }
+
     FARF(HIGH, "get-rows: (%ux%ux%ux%u) x (%ux%ux%ux%u) -> (%ux%ux%ux%u) : src0-vtcm-size %zu dst-vtcm-size %zu kernel-type %d n-hvx %d\n",
          octx->src[0]->ne[0], octx->src[0]->ne[1], octx->src[0]->ne[2], octx->src[0]->ne[3],
          octx->src[1]->ne[0], octx->src[1]->ne[1], octx->src[1]->ne[2], octx->src[1]->ne[3],

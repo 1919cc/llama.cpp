@@ -1866,7 +1866,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
         }
 
         // Single-chunk fast path: issue src1 and src0 DMAs concurrently and skip work_queue/dummy-DMA setup.
-        if (nelem <= kparams->chunk_size && n_srcs <= 2u) {
+        if ((nelem <= kparams->chunk_size || (is_scalar && (size_t) nelem * MAX(src0_elem_size, dst_elem_size) <= 8192u)) && n_srcs <= 2u) {
             const uint32_t s0_bytes  = nelem * src0_elem_size;
             const uint32_t d_bytes   = nelem * dst_elem_size;
             const size_t   s0_stride = hex_round_up(s0_bytes, 128);
@@ -2285,6 +2285,29 @@ static int execute_op_binary(struct htp_ops_context * octx) {
                        src2_row_bytes, src2->ne[1]);
     }
 
+    const bool single_row_inline = (nrows == 1u) &&
+                                   (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
+                                    kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR);
+    uint32_t   sr_i03 = 0, sr_i02 = 0, sr_i01 = 0;
+    dma_addr_t sr_dst_addr = 0;
+    uint8_t *  sr_s0_spad  = NULL;
+    uint8_t *  sr_d_spad   = NULL;
+
+    if (single_row_inline) {
+        sr_i03 = fastdiv(row_start, &kparams->div_ne012);
+        const uint32_t rem = row_start - sr_i03 * (src0->ne[2] * src0->ne[1]);
+        sr_i02 = fastdiv(rem, &kparams->div_ne01);
+        sr_i01 = rem - sr_i02 * src0->ne[1];
+        const dma_addr_t sr_src0_addr = src0->data + sr_i03 * src0->nb[3] + sr_i02 * src0->nb[2] + sr_i01 * src0->nb[1];
+        sr_dst_addr = dst->data + sr_i03 * dst->nb[3] + sr_i02 * dst->nb[2] + sr_i01 * dst->nb[1];
+        sr_s0_spad  = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src0);
+        sr_d_spad   = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_dst);
+        // Overlap single-row src0 DMA with src1/src2 DMA on main dma_q.
+        while (!dma_queue_push(dma_q, dma_make_data(sr_s0_spad, sr_src0_addr), src0_row_size_aligned, src0->nb[1], src0_row_size, 1)) {
+            dma_queue_pop(dma_q);
+        }
+    }
+
     bctx.octx                  = octx;
     bctx.nrows_per_hvx         = fastdiv(nrows + n_hvx - 1, &octx->n_hvx_div);
     bctx.total_rows            = nrows;
@@ -2344,6 +2367,24 @@ static int execute_op_binary(struct htp_ops_context * octx) {
                 hvx_mul_f16_aaa(vtcm_src1, vtcm_src1, vtcm_src2, n_scalars);
             }
         }
+    }
+
+    if (single_row_inline) {
+        if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST) {
+            ((compute_row_bcast_t) compute_func)(sr_d_spad, sr_s0_spad, vtcm_src1, 1u,
+                                                 dst_row_size_aligned, src0_row_size_aligned, src0->ne[0]);
+        } else {
+            const uint32_t  i13 = fastmodulo(sr_i03, src1->ne[3], &bctx.src1_dim3_div);
+            const uint32_t  i12 = fastmodulo(sr_i02, src1->ne[2], &bctx.src1_dim2_div);
+            const uint32_t  i11 = fastmodulo(sr_i01, src1->ne[1], &bctx.src1_dim1_div);
+            const uint8_t * scalar_table = vtcm_src1 +
+                ((size_t) i13 * src1->ne[2] + i12) * (size_t) src1->ne[1] * bctx.src1_table_elem_size;
+            ((compute_scalar_t) compute_func)(sr_d_spad, sr_s0_spad, scalar_table, i11, src1->ne[1], 1u,
+                                              dst_row_size_aligned, src0_row_size_aligned, src0->ne[0]);
+        }
+        dma_queue_push(dma_q, dma_make_data(sr_dst_addr, sr_d_spad), dst->nb[1], dst_row_size_aligned, dst_row_size, 1);
+        dma_queue_flush(dma_q);
+        return HTP_STATUS_OK;
     }
 
     work_queue_run(octx->ctx->hvx_queue, worker_func, &bctx, n_hvx);
