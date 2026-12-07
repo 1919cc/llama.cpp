@@ -173,13 +173,39 @@ DEFINE_COMPUTE_SAME_SHAPE_FLAT(mul_f16, sizeof(_Float16), hvx_mul_f16_aaa)
 DEFINE_COMPUTE_SAME_SHAPE_FLAT(div_f32, sizeof(float),    hvx_div_f32_aaa)
 DEFINE_COMPUTE_SAME_SHAPE_FLAT(div_f16, sizeof(_Float16), hvx_div_f16_aaa)
 
-static void chunked_add_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_add_f32_aaa(dst, src0, src1, n); }
-static void chunked_sub_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_sub_f32_aaa(dst, src0, src1, n); }
-static void chunked_mul_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_mul_f32_aaa(dst, src0, src1, n); }
+#define DEFINE_CHUNKED_ARITH_AA(NAME, ELEM_TYPE, OP_MACRO, FALLBACK_FN)                                            \
+static inline void NAME##_noalias(                                                                                 \
+    uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {            \
+    HVX_Vector * restrict vdst        = (HVX_Vector *) dst;                                                        \
+    const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;                                                 \
+    const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;                                                 \
+    const uint32_t epv  = 128u / sizeof(ELEM_TYPE);                                                                \
+    const uint32_t nvec = n / epv;                                                                                 \
+    const uint32_t nloe = n % epv;                                                                                 \
+    _Pragma("unroll(4)")                                                                                           \
+    for (uint32_t i = 0; i < nvec; i++) {                                                                          \
+        vdst[i] = OP_MACRO(vsrc0[i], vsrc1[i]);                                                                    \
+    }                                                                                                              \
+    if (nloe) {                                                                                                    \
+        HVX_Vector v = OP_MACRO(vsrc0[nvec], vsrc1[nvec]);                                                         \
+        hvx_vec_store_a((void *) &vdst[nvec], nloe * sizeof(ELEM_TYPE), v);                                        \
+    }                                                                                                              \
+}                                                                                                                  \
+static void NAME(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) {                          \
+    if (dst != src0 && dst != src1) {                                                                              \
+        NAME##_noalias(dst, src0, src1, n);                                                                        \
+        return;                                                                                                    \
+    }                                                                                                              \
+    FALLBACK_FN(dst, src0, src1, n);                                                                               \
+}
+
+DEFINE_CHUNKED_ARITH_AA(chunked_add_f32_aa, float,    hvx_vec_add_f32_f32, hvx_add_f32_aaa)
+DEFINE_CHUNKED_ARITH_AA(chunked_sub_f32_aa, float,    hvx_vec_sub_f32_f32, hvx_sub_f32_aaa)
+DEFINE_CHUNKED_ARITH_AA(chunked_mul_f32_aa, float,    hvx_vec_mul_f32_f32, hvx_mul_f32_aaa)
 static void chunked_div_f32_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_div_f32_aaa(dst, src0, src1, n); }
-static void chunked_add_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_add_f16_aaa(dst, src0, src1, n); }
-static void chunked_sub_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_sub_f16_aaa(dst, src0, src1, n); }
-static void chunked_mul_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_mul_f16_aaa(dst, src0, src1, n); }
+DEFINE_CHUNKED_ARITH_AA(chunked_add_f16_aa, _Float16, hvx_vec_add_f16_f16, hvx_add_f16_aaa)
+DEFINE_CHUNKED_ARITH_AA(chunked_sub_f16_aa, _Float16, hvx_vec_sub_f16_f16, hvx_sub_f16_aaa)
+DEFINE_CHUNKED_ARITH_AA(chunked_mul_f16_aa, _Float16, hvx_vec_mul_f16_f16, hvx_mul_f16_aaa)
 static void chunked_div_f16_aa(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) { hvx_div_f16_aaa(dst, src0, src1, n); }
 
 static void chunked_add_scalar_f32_aa(uint8_t * dst, const uint8_t * src, float val, uint32_t n)    { hvx_add_scalar_f32_aa(dst, src, val, n); }
@@ -280,11 +306,31 @@ static void compute_row_bcast_##NAME(                                           
     }                                                                                        \
 }
 
-DEFINE_COMPUTE_ROW_BCAST(add_f32, hvx_add_f32_aaa)
+// Fast path for single-vector aligned VTCM rows (e.g. ne00 <= 32 f32): hoist src1 and write full 128B VTCM lines.
+#define DEFINE_COMPUTE_ROW_BCAST_F32(NAME, OP_MACRO, HVX_FN)                                     \
+static void compute_row_bcast_##NAME(                                                            \
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1,                                   \
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                     \
+    if (ne00 <= 32u && dst_stride == 128u && src0_stride == 128u) {                              \
+        const HVX_Vector v1               = *(const HVX_Vector *) src1;                          \
+        HVX_Vector * restrict vd          = (HVX_Vector *) dst;                                  \
+        const HVX_Vector * restrict vs0   = (const HVX_Vector *) src0;                           \
+        _Pragma("unroll(4)")                                                                     \
+        for (uint32_t r = 0; r < n_rows; r++) {                                                  \
+            vd[r] = OP_MACRO(vs0[r], v1);                                                        \
+        }                                                                                        \
+        return;                                                                                  \
+    }                                                                                            \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                      \
+        HVX_FN(dst + r * dst_stride, src0 + r * src0_stride, src1, ne00);                        \
+    }                                                                                            \
+}
+
+DEFINE_COMPUTE_ROW_BCAST_F32(add_f32, hvx_vec_add_f32_f32, hvx_add_f32_aaa)
 DEFINE_COMPUTE_ROW_BCAST(add_f16, hvx_add_f16_aaa)
-DEFINE_COMPUTE_ROW_BCAST(sub_f32, hvx_sub_f32_aaa)
+DEFINE_COMPUTE_ROW_BCAST_F32(sub_f32, hvx_vec_sub_f32_f32, hvx_sub_f32_aaa)
 DEFINE_COMPUTE_ROW_BCAST(sub_f16, hvx_sub_f16_aaa)
-DEFINE_COMPUTE_ROW_BCAST(mul_f32, hvx_mul_f32_aaa)
+DEFINE_COMPUTE_ROW_BCAST_F32(mul_f32, hvx_vec_mul_f32_f32, hvx_mul_f32_aaa)
 DEFINE_COMPUTE_ROW_BCAST(mul_f16, hvx_mul_f16_aaa)
 DEFINE_COMPUTE_ROW_BCAST(div_f32, hvx_div_f32_aaa)
 DEFINE_COMPUTE_ROW_BCAST(div_f16, hvx_div_f16_aaa)
@@ -608,6 +654,45 @@ static void compute_repeat_##OP_NAME##_##TYPES(                                 
     }                                                                                                  \
 }
 
+#define DEFINE_COMPUTE_ROW_BCAST_F16_F32_F32(OP_NAME, OP_MACRO)                                  \
+static void compute_row_bcast_##OP_NAME##_f16_f32_f32(                                           \
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1,                                   \
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                     \
+    if (ne00 <= 32u && dst_stride == 128u && src0_stride == 128u) {                              \
+        const HVX_Vector v1               = *(const HVX_Vector *) src1;                          \
+        HVX_Vector * restrict vd          = (HVX_Vector *) dst;                                  \
+        const HVX_Vector * restrict vs0   = (const HVX_Vector *) src0;                           \
+        _Pragma("unroll(2)")                                                                     \
+        for (uint32_t r = 0; r < n_rows; r++) {                                                  \
+            HVX_VectorPair p = hvx_vec_f16_to_f32(vs0[r]);                                       \
+            vd[r] = OP_MACRO(Q6_V_lo_W(p), v1);                                                  \
+        }                                                                                        \
+        return;                                                                                  \
+    }                                                                                            \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                      \
+        binary_##OP_NAME##_f16_f32_f32(dst + r * dst_stride, src0 + r * src0_stride, src1, ne00);\
+    }                                                                                            \
+}
+
+#define DEFINE_COMPUTE_MIXED_SHAPES_NO_BCAST(OP_NAME, TYPES)                                            \
+    DEFINE_COMPUTE_SAME_SHAPE(OP_NAME##_##TYPES, binary_##OP_NAME##_##TYPES)                            \
+    DEFINE_COMPUTE_COMPLEX(OP_NAME##_##TYPES, binary_##OP_NAME##_##TYPES)
+
+#define DEFINE_COMPUTE_MIXED_ALL_ARITH(OP_NAME, OP_MACRO)                 \
+    DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, f16_f32_f16)                     \
+    DEFINE_COMPUTE_MIXED_SHAPES_NO_BCAST(OP_NAME, f16_f32_f32)            \
+    DEFINE_COMPUTE_ROW_BCAST_F16_F32_F32(OP_NAME, OP_MACRO)               \
+    DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, f32_f16_f16)                     \
+    DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, f32_f16_f32)                     \
+    DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, f16_f16_f32)                     \
+    DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, f32_f32_f16)                     \
+    DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f16_f32_f16, _Float16, _Float16) \
+    DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f16_f32_f32, float, _Float16)    \
+    DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f32_f16_f16, _Float16, float)    \
+    DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f32_f16_f32, float, float)       \
+    DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f16_f16_f32, float, _Float16)    \
+    DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f32_f32_f16, _Float16, float)
+
 #define DEFINE_COMPUTE_MIXED_ALL(OP_NAME)                                 \
     DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, f16_f32_f16)                     \
     DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, f16_f32_f32)                     \
@@ -622,9 +707,9 @@ static void compute_repeat_##OP_NAME##_##TYPES(                                 
     DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f16_f16_f32, float, _Float16)    \
     DEFINE_COMPUTE_MIXED_REPEAT(OP_NAME, f32_f32_f16, _Float16, float)
 
-DEFINE_COMPUTE_MIXED_ALL(add)
-DEFINE_COMPUTE_MIXED_ALL(sub)
-DEFINE_COMPUTE_MIXED_ALL(mul)
+DEFINE_COMPUTE_MIXED_ALL_ARITH(add, hvx_vec_add_f32_f32)
+DEFINE_COMPUTE_MIXED_ALL_ARITH(sub, hvx_vec_sub_f32_f32)
+DEFINE_COMPUTE_MIXED_ALL_ARITH(mul, hvx_vec_mul_f32_f32)
 DEFINE_COMPUTE_MIXED_ALL(div)
 
 #define DEFINE_BINARY_MIXED_SCALAR_F16_F16(NAME, OP)                                  \
@@ -1374,9 +1459,9 @@ static void binary_expand_f16_to_f32(uint8_t * data, uint32_t n) {
     } while (0)
 
 typedef void (*compute_binary_chunked_t)(
-    uint8_t * restrict dst,
-    const uint8_t * restrict src0,
-    const uint8_t * restrict src1,
+    uint8_t * dst,
+    const uint8_t * src0,
+    const uint8_t * src1,
     const uint32_t num_elems
 );
 
@@ -1415,6 +1500,32 @@ struct binary_chunked_context {
     compute_binary_scalar_chunked_f16_t compute_scalar_f16;
 };
 
+// Ramp-up/ramp-down chunk sizes (chunk/4 -> chunk/2 -> chunk* -> chunk/4, chunk/4) to cut DMA fill/drain latency.
+static inline uint32_t binary_chunked_next_elems(uint32_t rem, uint32_t step, uint32_t chunk_size, bool ramp) {
+    if (!ramp) {
+        return MIN(rem, chunk_size);
+    }
+    const uint32_t q_chunk = (chunk_size >> 2) & ~63u;
+    const uint32_t h_chunk = (chunk_size >> 1) & ~63u;
+    if (step == 0u) {
+        return MIN(rem, q_chunk);
+    }
+    if (step == 1u) {
+        return MIN(rem, h_chunk);
+    }
+    if (rem <= q_chunk) {
+        return rem;
+    }
+    if (rem <= 2u * q_chunk) {
+        return q_chunk;
+    }
+    if (rem <= chunk_size + 2u * q_chunk) {
+        const uint32_t cur = (rem - 2u * q_chunk) & ~63u;
+        return cur < q_chunk ? q_chunk : cur;
+    }
+    return chunk_size;
+}
+
 static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
     struct binary_chunked_context * ctx = (struct binary_chunked_context *) data;
@@ -1428,7 +1539,12 @@ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, uns
         return;
     }
 
-    const uint32_t chunk_size  = ctx->chunk_size;
+    const uint32_t chunk_size = ctx->chunk_size;
+    const uint32_t t_start    = ctx->elem_start + start_chunk * chunk_size;
+    const uint32_t t_end      = MIN(ctx->elem_start + end_chunk * chunk_size, ctx->elem_start + ctx->nelem);
+    const uint32_t t_elems    = t_end - t_start;
+    const bool     ramp       = (chunk_size >= 2048u) && (t_elems >= 3u * chunk_size);
+
     const size_t src0_chunk_bytes = ctx->vtcm_layout.src0_spad_half_size;
     const size_t src1_chunk_bytes = ctx->vtcm_layout.src1_spad_half_size;
     const size_t dst_chunk_bytes  = ctx->vtcm_layout.dst_spad_half_size;
@@ -1443,19 +1559,18 @@ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, uns
 
     dma_queue * dma_q = th->dma_q;
     const uint32_t n_srcs = ctx->n_srcs;
-    uint32_t prefetch_chunk = start_chunk;
+    uint32_t p_pos  = t_start;
+    uint32_t p_step = 0u;
     int spad_idx = 0;
 
-    for (int k = 0; k < 2 && prefetch_chunk < end_chunk; k++) {
-        const uint32_t c_start   = ctx->elem_start + prefetch_chunk * chunk_size;
-        const uint32_t c_end     = MIN(c_start + chunk_size, ctx->elem_start + ctx->nelem);
-        const uint32_t cur_elems = c_end - c_start;
+    for (int k = 0; k < 2 && p_pos < t_end; k++) {
+        const uint32_t cur_elems  = binary_chunked_next_elems(t_end - p_pos, p_step, chunk_size, ramp);
         const uint32_t src0_bytes = cur_elems * ctx->src0_elem_size;
         const uint32_t src1_bytes = cur_elems * ctx->src1_elem_size;
         const uint32_t dst_bytes  = cur_elems * ctx->dst_elem_size;
 
-        dma_addr_t s0_curr = src0->data + (size_t) c_start * ctx->src0_elem_size;
-        dma_addr_t d_curr  = dst->data  + (size_t) c_start * ctx->dst_elem_size;
+        dma_addr_t s0_curr = src0->data + (size_t) p_pos * ctx->src0_elem_size;
+        dma_addr_t d_curr  = dst->data  + (size_t) p_pos * ctx->dst_elem_size;
 
         uint8_t * s0_spad = src0_spad_base + spad_idx * src0_chunk_bytes;
         uint8_t * d_spad  = dst_spad_base  + spad_idx * dst_chunk_bytes;
@@ -1465,29 +1580,30 @@ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, uns
         if (!ctx->is_scalar) {
             uint8_t * s1_spad = src1_spad_base + spad_idx * src1_chunk_bytes;
             for (uint32_t s = 1; s < n_srcs; s++) {
-                dma_addr_t s_curr = octx->src[s]->data + (size_t) c_start * ctx->src1_elem_size;
+                dma_addr_t s_curr = octx->src[s]->data + (size_t) p_pos * ctx->src1_elem_size;
                 uint8_t * s_spad  = s1_spad + (s - 1) * 2 * src1_chunk_bytes;
                 dma_queue_push(dma_q, dma_make_data(s_spad, s_curr), src1_chunk_bytes, src1_chunk_bytes, src1_bytes, 1);
             }
         }
 
-        prefetch_chunk++;
+        p_pos += cur_elems;
+        p_step++;
         spad_idx ^= 1;
     }
 
     struct htp_thread_trace * tr = th->trace;
+    uint32_t c_pos  = t_start;
+    uint32_t c_step = 0u;
 
-    for (uint32_t c = start_chunk; c < end_chunk; c++) {
-        const uint32_t c_start   = ctx->elem_start + c * chunk_size;
-        const uint32_t c_end     = MIN(c_start + chunk_size, ctx->elem_start + ctx->nelem);
-        const uint32_t cur_elems = c_end - c_start;
+    while (c_pos < t_end) {
+        const uint32_t cur_elems = binary_chunked_next_elems(t_end - c_pos, c_step, chunk_size, ramp);
         const uint32_t dst_bytes = cur_elems * ctx->dst_elem_size;
 
         uint8_t * d_spad  = (uint8_t *) dma_queue_pop(dma_q).src;
         uint8_t * s0_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
         uint8_t * s1_spad = ctx->is_scalar ? NULL : (uint8_t *) dma_queue_pop(dma_q).dst;
 
-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c_step);
         if (ctx->is_scalar) {
             if (ctx->compute_scalar_f32) {
                 ctx->compute_scalar_f32(d_spad, s0_spad, ctx->scalar_f32, cur_elems);
@@ -1513,33 +1629,104 @@ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, uns
                 ctx->compute(d_spad, d_spad, s_spad, cur_elems);
             }
         }
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c_step);
 
-        dma_addr_t dst_curr = dst->data + (size_t) c_start * ctx->dst_elem_size;
+        dma_addr_t dst_curr = dst->data + (size_t) c_pos * ctx->dst_elem_size;
         dma_queue_push(dma_q, dma_make_data(dst_curr, d_spad), dst_chunk_bytes, dst_chunk_bytes, dst_bytes, 1);
 
-        if (prefetch_chunk < end_chunk) {
-            const uint32_t pc_start  = ctx->elem_start + prefetch_chunk * chunk_size;
-            const uint32_t pc_end    = MIN(pc_start + chunk_size, ctx->elem_start + ctx->nelem);
-            const uint32_t p_elems   = pc_end - pc_start;
+        if (p_pos < t_end) {
+            const uint32_t p_elems      = binary_chunked_next_elems(t_end - p_pos, p_step, chunk_size, ramp);
             const uint32_t p_src0_bytes = p_elems * ctx->src0_elem_size;
             const uint32_t p_src1_bytes = p_elems * ctx->src1_elem_size;
 
-            dma_addr_t s0_next = src0->data + (size_t) pc_start * ctx->src0_elem_size;
+            dma_addr_t s0_next = src0->data + (size_t) p_pos * ctx->src0_elem_size;
             dma_queue_push(dma_q, dma_make_data(s0_spad, s0_next), src0_chunk_bytes, src0_chunk_bytes, p_src0_bytes, 1);
             if (!ctx->is_scalar) {
                 for (uint32_t s = 1; s < n_srcs; s++) {
-                    dma_addr_t s_next = octx->src[s]->data + (size_t) pc_start * ctx->src1_elem_size;
+                    dma_addr_t s_next = octx->src[s]->data + (size_t) p_pos * ctx->src1_elem_size;
                     uint8_t * s_spad  = s1_spad + (s - 1) * 2 * src1_chunk_bytes;
                     dma_queue_push(dma_q, dma_make_data(s_spad, s_next), src1_chunk_bytes, src1_chunk_bytes, p_src1_bytes, 1);
                 }
             }
 
-            prefetch_chunk++;
+            p_pos += p_elems;
+            p_step++;
         }
+
+        c_pos += cur_elems;
+        c_step++;
     }
 
     dma_queue_flush(dma_q);
+}
+
+// Stagger per-thread VTCM strides (+512B) and inter-buffer offsets (+256B/+128B) to avoid bank collisions.
+static inline void binary_stagger_chunked_layout(
+    struct htp_binary_vtcm_layout * L, uint32_t n_hvx, bool is_scalar, size_t vtcm_size) {
+    if (n_hvx <= 1u) {
+        return;
+    }
+    const size_t s0_stride = ((L->src0_bytes_per_hvx & 1023u) == 0u) ? (L->src0_bytes_per_hvx + 512u) : L->src0_bytes_per_hvx;
+    const size_t s1_stride = (!is_scalar && (L->src1_bytes_per_hvx & 1023u) == 0u) ? (L->src1_bytes_per_hvx + 512u) : L->src1_bytes_per_hvx;
+    const size_t d_stride  = ((L->dst_bytes_per_hvx & 1023u) == 0u) ? (L->dst_bytes_per_hvx + 512u) : L->dst_bytes_per_hvx;
+
+    const size_t off_src0 = 0u;
+    size_t off = n_hvx * s0_stride;
+    if (!is_scalar && ((off - off_src0) & 511u) == 0u) {
+        off += 256u;
+    }
+    const size_t off_src1 = off;
+    off += is_scalar ? 128u : (n_hvx * s1_stride);
+    if (((off - off_src0) & 511u) == 0u || (!is_scalar && ((off - off_src1) & 511u) == 0u)) {
+        off += 128u;
+    }
+    const size_t off_dst = off;
+    off += n_hvx * d_stride;
+    if (off <= vtcm_size) {
+        L->src0_bytes_per_hvx = s0_stride;
+        L->src1_bytes_per_hvx = s1_stride;
+        L->dst_bytes_per_hvx  = d_stride;
+        L->off_src0           = off_src0;
+        L->off_src1           = off_src1;
+        L->off_dst            = off_dst;
+        L->total_bytes        = off;
+    }
+}
+
+static inline void binary_stagger_row_layout(
+    struct htp_binary_vtcm_layout * L, const struct htp_binary_kernel_params * kparams, uint32_t n_hvx, size_t vtcm_size) {
+    if (n_hvx <= 1u) {
+        return;
+    }
+    const bool s1_per_hvx = (kparams->src1_size == 0u && L->src1_bytes_per_hvx > 0u);
+    const size_t s0_stride = ((L->src0_bytes_per_hvx & 1023u) == 0u) ? (L->src0_bytes_per_hvx + 512u) : L->src0_bytes_per_hvx;
+    const size_t s1_stride = (s1_per_hvx && (L->src1_bytes_per_hvx & 1023u) == 0u) ? (L->src1_bytes_per_hvx + 512u) : L->src1_bytes_per_hvx;
+    const size_t d_stride  = ((L->dst_bytes_per_hvx & 1023u) == 0u) ? (L->dst_bytes_per_hvx + 512u) : L->dst_bytes_per_hvx;
+
+    const size_t off_src0 = 0u;
+    size_t off = n_hvx * s0_stride;
+    if (s1_per_hvx && ((off - off_src0) & 511u) == 0u) {
+        off += 256u;
+    }
+    const size_t off_src1 = off;
+    off += (kparams->src1_size > 0u) ? kparams->src1_size : (n_hvx * s1_stride);
+    const size_t off_src2 = off;
+    off += kparams->src2_size;
+    if (((off - off_src0) & 511u) == 0u || (s1_per_hvx && ((off - off_src1) & 511u) == 0u)) {
+        off += 128u;
+    }
+    const size_t off_dst = off;
+    off += n_hvx * d_stride;
+    if (off <= vtcm_size) {
+        L->src0_bytes_per_hvx = s0_stride;
+        L->src1_bytes_per_hvx = s1_stride;
+        L->dst_bytes_per_hvx  = d_stride;
+        L->off_src0           = off_src0;
+        L->off_src1           = off_src1;
+        L->off_src2           = off_src2;
+        L->off_dst            = off_dst;
+        L->total_bytes        = off;
+    }
 }
 
 static int execute_op_binary(struct htp_ops_context * octx) {
@@ -1765,6 +1952,8 @@ static int execute_op_binary(struct htp_ops_context * octx) {
         const uint32_t n_hvx = (total_chunks >= 2) ? MIN(octx->n_hvx, total_chunks) : 1;
         const uint32_t chunks_per_hvx = (total_chunks + n_hvx - 1) / n_hvx;
 
+        binary_stagger_chunked_layout(&vtcm_layout, n_hvx, is_scalar, octx->ctx->vtcm_size);
+
         float scalar_f32 = 0.0f;
         _Float16 scalar_f16 = 0;
         if (is_scalar) {
@@ -1837,6 +2026,8 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     if (bctx.vtcm_layout.rows_per_buffer == 0 || bctx.vtcm_layout.total_bytes > octx->ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
+
+    binary_stagger_row_layout(&bctx.vtcm_layout, kparams, n_hvx, octx->ctx->vtcm_size);
 
     work_queue_func_t worker_func = NULL;
     void * compute_func = NULL;
