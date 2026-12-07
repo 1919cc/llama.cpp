@@ -1465,6 +1465,38 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
          dst->ne[2], dst->ne[3]);
 }
 
+// Compute [t0, t0 + cur_t) for block tb in token-major prefill.
+// When split_ends is enabled, ramp 16 -> 32 -> n_t_tile* -> 16 so startup fetch and final writeback bursts shrink 4x.
+static inline void ssm_conv_t_block_bounds(uint32_t   n_t,
+                                           uint32_t   n_t_tile,
+                                           uint32_t   n_t_blocks,
+                                           bool       split_ends,
+                                           uint32_t   tb,
+                                           uint32_t * t0_out,
+                                           uint32_t * cur_t_out) {
+    if (!split_ends) {
+        const uint32_t t0 = tb * n_t_tile;
+        *t0_out    = t0;
+        *cur_t_out = MIN(n_t_tile, n_t - t0);
+        return;
+    }
+    const uint32_t mid_end = n_t - 16u;
+    if (tb == 0u) {
+        *t0_out    = 0u;
+        *cur_t_out = 16u;
+    } else if (tb == 1u) {
+        *t0_out    = 16u;
+        *cur_t_out = 32u;
+    } else if (tb + 1u == n_t_blocks) {
+        *t0_out    = mid_end;
+        *cur_t_out = 16u;
+    } else {
+        const uint32_t t0 = 48u + (tb - 2u) * n_t_tile;
+        *t0_out    = t0;
+        *cur_t_out = MIN(n_t_tile, mid_end - t0);
+    }
+}
+
 // Fused token-major worker (n_t == 1 decode and n_t > 1 prefill)
 static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_ssm_conv_context *             scctx   = (struct htp_ssm_conv_context *) data;
@@ -1544,10 +1576,39 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
 
     struct htp_thread_trace * tr = th->trace;
 
+    const bool     split_ends = (n_t_tile >= 48u && n_t >= n_t_tile + 64u);
+    const uint32_t n_t_blocks = split_ends ? (((n_t - 64u) + n_t_tile - 1u) / n_t_tile + 3u) : kparams->n_t_blocks;
+
+    // Chain first tile's state + x_tile[0..1] behind weights so DDR reads overlap W_PREP.
     const dma_addr_t src1_ddr      = weight->data + (size_t) ir0 * d_conv * weight_elem_size;
     uint8_t *        src1_dma_dest = weight_f16 ? (uint8_t *) src1_T : (uint8_t *) src1_raw;
     dma_queue_push(dma_q, dma_make_data(src1_dma_dest, src1_ddr), weight_dma_bytes, weight_dma_bytes, weight_dma_bytes, 1);
-    dma_queue_pop(dma_q);
+
+    const bool prequeued_first = (n_s > 0u);
+    if (prequeued_first) {
+        const uint32_t   cur_c0    = MIN(d_inner_tile, d_inner_per_hvx);
+        const size_t     st_in_sz0 = (size_t) cur_c0 * s_taps * state_elem_size;
+        const dma_addr_t st_in_ddr0 = state->data + (size_t) ir0 * s_taps * state_elem_size;
+        const size_t     x_width0  = (size_t) cur_c0 * x_elem_size;
+        const dma_addr_t x_base0   = x->data + (size_t) ir0 * x_elem_size;
+        uint8_t *        st_vtcm0  = state_f16 ? (uint8_t *) hist : (uint8_t *) state_raw;
+
+        dma_queue_push(dma_q, dma_make_data(st_vtcm0, st_in_ddr0), st_in_sz0, st_in_sz0, st_in_sz0, 1);
+
+        uint32_t b0_t0, b0_nt;
+        ssm_conv_t_block_bounds(n_t, n_t_tile, n_t_blocks, split_ends, 0u, &b0_t0, &b0_nt);
+        dma_queue_push(dma_q, dma_make_data(dst->data, d_tile[0]), 0, 0, 0, 0);
+        dma_queue_push(dma_q, dma_make_data(x_tile[0], x_base0), x_row_stride, x_stride_token_bytes, x_width0, b0_nt);
+        if (n_t_blocks > 1u) {
+            uint32_t b1_t0, b1_nt;
+            ssm_conv_t_block_bounds(n_t, n_t_tile, n_t_blocks, split_ends, 1u, &b1_t0, &b1_nt);
+            dma_queue_push(dma_q, dma_make_data(dst->data, d_tile[1]), 0, 0, 0, 0);
+            dma_queue_push(dma_q, dma_make_data(x_tile[1], x_base0 + (size_t) b1_t0 * x_stride_token_bytes),
+                           x_row_stride, x_stride_token_bytes, x_width0, b1_nt);
+        }
+    }
+
+    dma_queue_pop(dma_q); // weights
 
     const bool f16_d4_fast = (d_conv == 4 && x_f16 && dst_f16);
 
@@ -1569,8 +1630,6 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) ir0);
 
-    const uint32_t n_t_blocks = kparams->n_t_blocks;
-
     for (uint32_t seq = 0; seq < n_s; ++seq) {
         for (uint32_t tile_off = 0; tile_off < d_inner_per_hvx; tile_off += d_inner_tile) {
             const uint32_t cur_c      = MIN(d_inner_tile, d_inner_per_hvx - tile_off);
@@ -1581,17 +1640,21 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
             const dma_addr_t x_base   = x->data + seq * x_stride_seq_bytes + (size_t) (ir0 + tile_off) * x_elem_size;
             const dma_addr_t d_base   = dst->data + seq * dst_stride_seq_bytes + (size_t) (ir0 + tile_off) * dst_elem_size;
 
-            uint8_t * st_in_vtcm = state_f16 ? (uint8_t *) hist : (uint8_t *) state_raw;
-            dma_queue_push(dma_q, dma_make_data(st_in_vtcm, st_in_ddr), st_in_sz, st_in_sz, st_in_sz, 1);
+            if (!prequeued_first || seq != 0u || tile_off != 0u) {
+                uint8_t * st_in_vtcm = state_f16 ? (uint8_t *) hist : (uint8_t *) state_raw;
+                dma_queue_push(dma_q, dma_make_data(st_in_vtcm, st_in_ddr), st_in_sz, st_in_sz, st_in_sz, 1);
 
-            const uint32_t cur_t0 = MIN(n_t_tile, n_t);
-            dma_queue_push(dma_q, dma_make_data(dst->data, d_tile[0]), 0, 0, 0, 0);
-            dma_queue_push(dma_q, dma_make_data(x_tile[0], x_base), x_row_stride, x_stride_token_bytes, x_width, cur_t0);
-            if (n_t_blocks > 1) {
-                const uint32_t cur_t1 = MIN(n_t_tile, n_t - n_t_tile);
-                dma_queue_push(dma_q, dma_make_data(dst->data, d_tile[1]), 0, 0, 0, 0);
-                dma_queue_push(dma_q, dma_make_data(x_tile[1], x_base + (size_t) n_t_tile * x_stride_token_bytes),
-                               x_row_stride, x_stride_token_bytes, x_width, cur_t1);
+                uint32_t b0_t0, b0_nt;
+                ssm_conv_t_block_bounds(n_t, n_t_tile, n_t_blocks, split_ends, 0u, &b0_t0, &b0_nt);
+                dma_queue_push(dma_q, dma_make_data(dst->data, d_tile[0]), 0, 0, 0, 0);
+                dma_queue_push(dma_q, dma_make_data(x_tile[0], x_base), x_row_stride, x_stride_token_bytes, x_width, b0_nt);
+                if (n_t_blocks > 1u) {
+                    uint32_t b1_t0, b1_nt;
+                    ssm_conv_t_block_bounds(n_t, n_t_tile, n_t_blocks, split_ends, 1u, &b1_t0, &b1_nt);
+                    dma_queue_push(dma_q, dma_make_data(dst->data, d_tile[1]), 0, 0, 0, 0);
+                    dma_queue_push(dma_q, dma_make_data(x_tile[1], x_base + (size_t) b1_t0 * x_stride_token_bytes),
+                                   x_row_stride, x_stride_token_bytes, x_width, b1_nt);
+                }
             }
 
             dma_queue_pop(dma_q);  // state
@@ -1616,8 +1679,8 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
                                              : (src1_T + tile_off);
 
             for (uint32_t tb = 0; tb < n_t_blocks; ++tb) {
-                const uint32_t t0    = tb * n_t_tile;
-                const uint32_t cur_t = MIN(n_t_tile, n_t - t0);
+                uint32_t t0, cur_t;
+                ssm_conv_t_block_bounds(n_t, n_t_tile, n_t_blocks, split_ends, tb, &t0, &cur_t);
 
                 dma_queue_pop(dma_q);  // writeback of block tb-2
                 dma_queue_pop(dma_q);  // fetch of block tb
@@ -1630,9 +1693,9 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
                 dma_queue_push(dma_q, dma_make_data(d_base + (size_t) t0 * dst_stride_token_bytes, d_tile[tb & 1]),
                                dst_stride_token_bytes, d_row_stride, d_width, cur_t);
 
-                if (tb + 2 < n_t_blocks) {
-                    const uint32_t next_t0 = (tb + 2) * n_t_tile;
-                    const uint32_t next_t  = MIN(n_t_tile, n_t - next_t0);
+                if (tb + 2u < n_t_blocks) {
+                    uint32_t next_t0, next_t;
+                    ssm_conv_t_block_bounds(n_t, n_t_tile, n_t_blocks, split_ends, tb + 2u, &next_t0, &next_t);
                     dma_queue_push(dma_q, dma_make_data(x_tile[tb & 1], x_base + (size_t) next_t0 * x_stride_token_bytes),
                                    x_row_stride, x_stride_token_bytes, x_width, next_t);
                 }
@@ -1717,6 +1780,23 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
         const size_t x_elem_size = (src2->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
         htp_ssm_conv_token_vtcm_layout_build(&L, d_inner_per_hvx, kparams->d_conv, kparams->n_t_tile,
                                              kparams->d_inner_tile, n_hvx, x_elem_size, dst_elem_size);
+        // Stagger per-thread VTCM strides to odd multiples of 512B (4 banks) so paired vector accesses never collide.
+        if (n_hvx > 1u) {
+            struct htp_ssm_conv_vtcm_layout Ls = L;
+            Ls.src0_bytes_per_hvx = hex_round_up(L.src0_bytes_per_hvx, 1024u) + 512u;
+            Ls.src1_bytes_per_hvx = hex_round_up(L.src1_bytes_per_hvx, 1024u) + 512u;
+            Ls.dst_bytes_per_hvx  = hex_round_up(L.dst_bytes_per_hvx,  1024u) + 512u;
+            Ls.src0_bytes         = Ls.src0_bytes_per_hvx * n_hvx;
+            Ls.src1_bytes         = Ls.src1_bytes_per_hvx * n_hvx;
+            Ls.dst_bytes          = Ls.dst_bytes_per_hvx  * n_hvx;
+            Ls.off_src0           = 0u;
+            Ls.off_src1           = Ls.src0_bytes;
+            Ls.off_dst            = Ls.off_src1 + Ls.src1_bytes;
+            Ls.total_bytes        = Ls.off_dst + Ls.dst_bytes;
+            if (Ls.total_bytes <= octx->ctx->vtcm_size) {
+                L = Ls;
+            }
+        }
     } else {
         htp_ssm_conv_vtcm_layout_build(&L, d_inner_per_hvx, kparams->d_conv, kparams->n_t,
                                        kparams->d_inner_tile, n_hvx, src0_elem_size);
