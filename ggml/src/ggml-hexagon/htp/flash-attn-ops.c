@@ -1991,11 +1991,61 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
     }
 }
 
+static inline bool fa_k_use_flat_dispatch(const struct hmx_fa_context * factx,
+                                          uint32_t                      kv_rows,
+                                          size_t                        src_stride,
+                                          const void *                  curr_k) {
+    if (factx->k->type == HTP_TYPE_Q8_0 || factx->k->type == HTP_TYPE_Q4_0) {
+        return false;
+    }
+    const uint32_t n_k_tiles = factx->DK_pad / HMX_FP16_TILE_N_COLS;
+    if (((n_k_tiles & 1u) != 0u) || n_k_tiles < 4u || !hex_is_aligned(curr_k, 128) || ((src_stride & 63u) != 0u)) {
+        return false;
+    }
+    const uint32_t n_col_tiles    = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_ROWS);
+    const uint32_t n_c_iters      = n_k_tiles >> 1;
+    const uint32_t total_pairs    = n_col_tiles * n_c_iters;
+    const uint32_t row_max_pairs  = hmx_ceil_div(n_col_tiles, (uint32_t) hex_smin(factx->n_hvx, n_col_tiles)) * n_c_iters;
+    const uint32_t flat_max_pairs = hmx_ceil_div(total_pairs, (uint32_t) hex_smin(factx->n_hvx, total_pairs));
+    return flat_max_pairs < row_max_pairs;
+}
+
 static void fa_k_interleave_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
     fa_k_int_args_t *       args  = (fa_k_int_args_t *) data;
     struct hmx_fa_context * factx = args->factx;
 
     const uint32_t total_rows = args->kv_rows;
+    if (fa_k_use_flat_dispatch(factx, total_rows, args->src_stride, args->curr_k)) {
+        const uint32_t n_col_tiles = hmx_ceil_div(total_rows, HMX_FP16_TILE_N_ROWS);
+        const uint32_t n_k_tiles   = factx->DK_pad / HMX_FP16_TILE_N_COLS;
+        const uint32_t n_c_iters   = n_k_tiles >> 1;
+        const uint32_t total_pairs = n_col_tiles * n_c_iters;
+        if (i >= total_pairs) {
+            return;
+        }
+        struct htp_thread_trace * tr = th->trace;
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (args->kv_start + i * HMX_FP16_TILE_N_ROWS));
+        const size_t row_byte_stride = args->src_stride * sizeof(__fp16);
+        const size_t tile_pair_vecs  = 2u * (HMX_FP16_TILE_SIZE / sizeof(HVX_Vector));
+        uint32_t     ct              = i / n_c_iters;
+        uint32_t     ci              = i - ct * n_c_iters;
+        for (uint32_t idx = i; idx < total_pairs; idx += n) {
+            const uint32_t  r_base     = ct * HMX_FP16_TILE_N_ROWS;
+            const uint32_t  valid_rows = (r_base < total_rows) ? (total_rows - r_base) : 0u;
+            HVX_Vector *    tile_row   = (HVX_Vector *) (factx->vtcm_k_tiles[args->buf_idx] + (size_t) ct * n_k_tiles * HMX_FP16_TILE_N_ELMS);
+            const uint8_t * row_src    = (const uint8_t *) ((const __fp16 *) args->curr_k + (size_t) r_base * args->src_stride);
+            HVX_Vector *    tb         = tile_row + (size_t) ci * tile_pair_vecs;
+            hmx_transpose_k_pair_tiles_vshuff(tb, tb + 16, row_src + (size_t) ci * 128u, row_byte_stride, valid_rows);
+            ci += n;
+            while (ci >= n_c_iters) {
+                ci -= n_c_iters;
+                ++ct;
+            }
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (args->kv_start + i * HMX_FP16_TILE_N_ROWS));
+        return;
+    }
+
     const uint32_t rows_per_t = args->rows_per_t;
     const uint32_t start      = i * rows_per_t;
 
@@ -2102,7 +2152,11 @@ static void fa_phase_k_interleave(struct hmx_fa_context * factx, uint32_t kv_row
         return;
     }
     const uint32_t n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_ROWS);
-    const uint32_t n           = (uint32_t) hex_smin(factx->n_hvx, n_col_tiles);
+    const uint32_t n_k_tiles   = factx->DK_pad / HMX_FP16_TILE_N_COLS;
+    const uint32_t n_work      = fa_k_use_flat_dispatch(factx, kv_rows, src_stride, curr_k)
+                               ? (n_col_tiles * (n_k_tiles >> 1))
+                               : n_col_tiles;
+    const uint32_t n           = (uint32_t) hex_smin(factx->n_hvx, n_work);
     const uint32_t rows_per_t  = hmx_ceil_div(n_col_tiles, n) * HMX_FP16_TILE_N_ROWS;
     fa_k_int_args_t args = { factx, kv_rows, src_stride, curr_k, kv_start, rows_per_t, buf_idx };
     work_queue_run(wp, fa_k_interleave_thread, &args, n);
@@ -2903,6 +2957,8 @@ typedef struct {
     const uint32_t *          tile_cmask;
     struct fastdiv_values     thread_div;
     bool                      can_skip_block;
+    uint32_t                  n_active_tiles;
+    uint8_t                   active_tiles[FA_MAX_ROW_TILES];
     uint8_t                   thread_active[HTP_MAX_NHVX];
     uint64_t                  thread_active_mask[HTP_MAX_NHVX];
 } fa_softmax_args_t;
@@ -3905,18 +3961,23 @@ static __attribute__((noinline)) HVX_Vector fa_softmax_quad_exp_sum_pair(
     return hvx_vec_reduce_sum_f32x4(sums);
 }
 
+static inline void fa_softmax_write_d_identity_tile(__fp16 * restrict d_tiles_out, size_t t) {
+    const HVX_Vector     v_offsets = *(const HVX_Vector *) d_tile_scatter_offsets;
+    const HVX_VectorPred q_32_m    = Q6_Q_vsetq_R(32 * sizeof(__fp16));
+    const HVX_Vector     v_one_f16 = Q6_Vh_vsplat_R(0x3c00);
+    Q6_vscatter_QRMVhV(q_32_m, (size_t) (d_tiles_out + t * HMX_FP16_TILE_N_ELMS), HMX_FP16_TILE_SIZE - 1, v_offsets, v_one_f16);
+}
+
 static __attribute__((noinline)) void fa_softmax_update_mld(
         HVX_Vector * restrict     vtcm_m_vec,
         HVX_Vector * restrict     vtcm_l_vec,
         __fp16 * restrict         d_tiles_out,
         const uint16_t * restrict m_new_l1,
         const float * restrict    rsum_l1,
-        size_t                    r_vec_idx,
-        size_t                    n_row_tiles) {
-    const size_t         t0              = r_vec_idx * 2u;
-    const size_t         t1              = t0 + 1u;
+        size_t                    t0,
+        size_t                    t1) {
     const HVX_Vector     m_prev_v0       = vtcm_m_vec[t0];
-    const HVX_Vector     m_prev_v1       = vtcm_m_vec[t1];
+    const HVX_Vector     m_prev_v1       = (t1 != SIZE_MAX) ? vtcm_m_vec[t1] : m_prev_v0;
     const HVX_Vector     rowmax_acc_v    = *(const HVX_Vector *) m_new_l1;
     const HVX_VectorPair rowmax_acc_pair = hvx_vec_f16_to_f32(rowmax_acc_v);
     const HVX_Vector     v_m_curr0       = Q6_Vsf_vmax_VsfVsf(m_prev_v0, Q6_V_lo_W(rowmax_acc_pair));
@@ -3926,21 +3987,19 @@ static __attribute__((noinline)) void fa_softmax_update_mld(
     const HVX_Vector     exp_m_diff_f16  = fa_exp2_neg_f16(hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1));
     const HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
     const HVX_Vector     l_prev_v0       = vtcm_l_vec[t0];
-    const HVX_Vector     l_prev_v1       = vtcm_l_vec[t1];
     const HVX_Vector     v_l_curr0       = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v0, Q6_V_lo_W(exp_m_diff_pair)), *(const HVX_Vector *) &rsum_l1[0]);
-    const HVX_Vector     v_l_curr1       = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v1, Q6_V_hi_W(exp_m_diff_pair)), *(const HVX_Vector *) &rsum_l1[32]);
 
     vtcm_m_vec[t0] = v_m_curr0;
-    vtcm_m_vec[t1] = v_m_curr1;
     vtcm_l_vec[t0] = v_l_curr0;
-    vtcm_l_vec[t1] = v_l_curr1;
 
     const HVX_Vector     v_offsets = *(const HVX_Vector *) d_tile_scatter_offsets;
     const HVX_VectorPred q_32_m    = Q6_Q_vsetq_R(32 * sizeof(__fp16));
-    if (t0 < n_row_tiles) {
-        Q6_vscatter_QRMVhV(q_32_m, (size_t) (d_tiles_out + t0 * HMX_FP16_TILE_N_ELMS), HMX_FP16_TILE_SIZE - 1, v_offsets, exp_m_diff_f16);
-    }
-    if (t1 < n_row_tiles) {
+    Q6_vscatter_QRMVhV(q_32_m, (size_t) (d_tiles_out + t0 * HMX_FP16_TILE_N_ELMS), HMX_FP16_TILE_SIZE - 1, v_offsets, exp_m_diff_f16);
+    if (t1 != SIZE_MAX) {
+        const HVX_Vector l_prev_v1 = vtcm_l_vec[t1];
+        const HVX_Vector v_l_curr1 = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v1, Q6_V_hi_W(exp_m_diff_pair)), *(const HVX_Vector *) &rsum_l1[32]);
+        vtcm_m_vec[t1] = v_m_curr1;
+        vtcm_l_vec[t1] = v_l_curr1;
         const HVX_Vector v_content = Q6_V_vror_VR(exp_m_diff_f16, 64);
         Q6_vscatter_QRMVhV(q_32_m, (size_t) (d_tiles_out + t1 * HMX_FP16_TILE_N_ELMS), HMX_FP16_TILE_SIZE - 1, v_offsets, v_content);
     }
@@ -3950,18 +4009,18 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
     fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
     struct hmx_fa_context * factx = args->factx;
 
-    const size_t n_rows_g      = args->n_rows_g;
-    const size_t kv_rows       = args->kv_rows;
-    const size_t Bc            = args->Bc;
-    const size_t G             = args->G;
-    const size_t n_row_vec_cnt = hmx_ceil_div(n_rows_g, 64);
-
-    if (i >= n_row_vec_cnt) {
+    const uint32_t n_active_tiles = args->n_active_tiles;
+    if (i >= n_active_tiles) {
         return;
     }
 
+    const size_t n_rows_g = args->n_rows_g;
+    const size_t kv_rows  = args->kv_rows;
+    const size_t Bc       = args->Bc;
+    const size_t G        = args->G;
+
     struct htp_thread_trace * tr = th->trace;
-    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 64));
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 32u));
 
     HVX_Vector     rb_l1[4][10] __attribute__((aligned(128)));
     const bool     use_l1    = (Bc <= 640u);
@@ -3972,30 +4031,29 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
     HVX_Vector *   rb2       = use_l1 ? rb_l1[2] : (rb_vtcm + 2 * rb_stride);
     HVX_Vector *   rb3       = use_l1 ? rb_l1[3] : (rb_vtcm + 3 * rb_stride);
 
-    const uint32_t * tile_cmask  = args->tile_cmask;
-    const size_t     n_col_tiles = (kv_rows + 31u) >> 5;
-    const uint32_t   full_mask   = (n_col_tiles < 32u) ? ((1u << n_col_tiles) - 1u) : ~0u;
-    __fp16 * const   d_tiles_out = factx->vtcm_d_tiles[args->buf_idx];
-    const bool       is_bin      = args->mask_is_binary;
+    const uint32_t * tile_cmask   = args->tile_cmask;
+    const size_t     n_col_tiles  = (kv_rows + 31u) >> 5;
+    const uint32_t   full_mask    = (n_col_tiles < 32u) ? ((1u << n_col_tiles) - 1u) : ~0u;
+    __fp16 * const   d_tiles_out  = factx->vtcm_d_tiles[args->buf_idx];
+    const bool       is_bin       = args->mask_is_binary;
+    const bool       use_bin_pair = is_bin && (kv_rows & 63u) == 0u;
 
-    uint16_t m_new_l1[64]  __attribute__((aligned(128)));
-    float    rsum_l1[64]   __attribute__((aligned(128)));
+    uint16_t m_new_l1[64] __attribute__((aligned(128)));
+    float    rsum_l1[64]  __attribute__((aligned(128)));
 
-    const bool       can_skip      = args->can_skip_block;
-    bool             thread_active = false;
-    uint64_t         active_mask   = 0ULL;
+    const bool     can_skip      = args->can_skip_block;
+    const uint32_t bank_off      = (i * 4u) & 28u;
+    bool           thread_active = false;
+    uint64_t       active_mask   = 0ULL;
 
-    // Cyclic striping balances causal diagonal tiles where low row-vecs are masked out.
-    for (size_t r_vec_idx = i; r_vec_idx < n_row_vec_cnt; r_vec_idx += n) {
-        const size_t t0     = r_vec_idx * 2u;
-        const size_t t1     = t0 + 1u;
-        uint32_t     cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
-        uint32_t     cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
+    // Pair two compacted active tiles per mld update so full blocks keep 64-row mld efficiency while sparse/small blocks use all threads.
+    for (uint32_t idx = i; idx < n_active_tiles; idx += 2u * n) {
+        const size_t   t0       = args->active_tiles[idx];
+        const size_t   t1       = (idx + n < n_active_tiles) ? (size_t) args->active_tiles[idx + n] : SIZE_MAX;
+        const uint32_t step_end = (t1 != SIZE_MAX) ? 64u : 32u;
 
-        if (cmask0 == 0u && cmask1 == 0u) {
-            continue;
-        }
-        // Normalize full-active tile masks to ~0u so softmax helpers take the branch-free counted loop
+        uint32_t cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
+        uint32_t cmask1 = (t1 != SIZE_MAX) ? (tile_cmask ? (tile_cmask[t1] & full_mask) : ~0u) : 0u;
         if (cmask0 == full_mask) {
             cmask0 = ~0u;
         }
@@ -4003,41 +4061,35 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
             cmask1 = ~0u;
         }
 
-        const HVX_Vector v_m_prev    = hvx_vec_f32_to_f16(factx->vtcm_m_vec[t0], factx->vtcm_m_vec[t1]);
+        const HVX_Vector v_m_prev    = hvx_vec_f32_to_f16(factx->vtcm_m_vec[t0], (t1 != SIZE_MAX) ? factx->vtcm_m_vec[t1] : factx->vtcm_m_vec[t0]);
         *(HVX_Vector *) m_new_l1     = v_m_prev;
         *(HVX_Vector *) &rsum_l1[0]  = Q6_V_vzero();
         *(HVX_Vector *) &rsum_l1[32] = Q6_V_vzero();
         bool t0_active               = false;
         bool t1_active               = false;
 
-        // Stagger r1_half across threads within each 32-row tile so S loads and P stores hit disjoint VTCM banks.
-        const uint32_t bank_off = (i * 4u) & 28u;
-        for (uint32_t step = 0u; step < 64u; step += 4u) {
-            const uint32_t cmask = (step < 32u) ? cmask0 : cmask1;
-            if (cmask == 0u) {
-                step += 28u;
-                continue;
-            }
-            const uint32_t r_vec_off = (step & 32u) | ((step + bank_off) & 28u);
-            const uint32_t r         = (uint32_t) (r_vec_idx * 64u) + r_vec_off;
+        for (uint32_t step = 0u; step < step_end; step += 4u) {
+            const size_t   t_cur     = (step < 32u) ? t0 : t1;
+            const uint32_t cmask     = (step < 32u) ? cmask0 : cmask1;
+            const uint32_t r_in_tile = (step + bank_off) & 28u;
+            const uint32_t r_vec_off = (step & 32u) | r_in_tile;
+            const uint32_t r         = (uint32_t) (t_cur * 32u) + r_in_tile;
             if (r >= n_rows_g) {
                 continue;
             }
 
-            const uint32_t r0        = r >> 5;
-            const uint32_t r1_half   = (r & 31u) >> 1;
-            const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
-            __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
+            const uint32_t r1_half   = r_in_tile >> 1;
+            const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + t_cur * HMX_FP16_TILE_N_ROWS * Bc;
+            __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + t_cur * HMX_FP16_TILE_N_ROWS * Bc;
             const size_t   qi        = fastdiv(r, &factx->div_G);
             const __fp16 * mask_row  = args->mask_vtcm + qi * args->mask_vtcm_row_stride;
 
-            const bool       use_bin_pair = is_bin && (kv_rows & 63u) == 0u;
-            const HVX_Vector m4_s_hf      = use_bin_pair
+            const HVX_Vector m4_s_hf = use_bin_pair
                 ? fa_softmax_quad_s_max_bin_pair(s_ld_base, mask_row, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask)
                 : (is_bin
                     ? fa_softmax_quad_s_max_bin(s_ld_base, mask_row, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask)
                     : fa_softmax_quad_s_max_add(s_ld_base, mask_row, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask));
-            const HVX_Vector m4_prev      = Q6_V_vror_VR(v_m_prev, r_vec_off * 2u);
+            const HVX_Vector m4_prev = Q6_V_vror_VR(v_m_prev, r_vec_off * 2u);
 
             if (can_skip) {
                 const HVX_Vector     m4_plus25 = hvx_vec_add_f16_f16(m4_s_hf, Q6_Vh_vsplat_R(0x4E40));
@@ -4065,7 +4117,7 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
             const HVX_Vector     rsum4_sf = use_bin_pair
                 ? fa_softmax_quad_exp_sum_pair(rb0, rb1, rb2, rb3, p_st_base, r1_half, kv_rows, cmask, m4_new_hf)
                 : fa_softmax_quad_exp_sum(rb0, rb1, rb2, rb3, p_st_base, r1_half, kv_rows, cmask, m4_new_hf);
-            const uint32_t       rsum_off = (r_vec_off & 31u) * (uint32_t) sizeof(float);
+            const uint32_t       rsum_off = r_in_tile * (uint32_t) sizeof(float);
             const HVX_VectorPred q_rsum   = Q6_Q_and_QQ(Q6_Q_not_Q(Q6_Q_vsetq_R(rsum_off)), Q6_Q_vsetq2_R(rsum_off + 16u));
             Q6_vmem_QRIV(q_rsum, &rsum_l1[r_vec_off & ~31u], Q6_V_vlalign_VVR(rsum4_sf, rsum4_sf, rsum_off));
         }
@@ -4078,34 +4130,39 @@ static void fa_softmax_thread_mask_broadcast_g4(const htp_thread_t * th, unsigne
             if (t1_active && t1 < 64u) {
                 active_mask |= (1ULL << t1);
             }
-            fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1, r_vec_idx, args->n_row_tiles);
-        } else if (t1 >= 64u && (n_row_vec_cnt > 1u || !can_skip)) {
-            fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
+            fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1, t0, t1);
+        } else if (args->n_row_tiles > 1u || !can_skip) {
+            if (t0 >= 64u) {
+                fa_softmax_write_d_identity_tile(d_tiles_out, t0);
+            }
+            if (t1 != SIZE_MAX && t1 >= 64u) {
+                fa_softmax_write_d_identity_tile(d_tiles_out, t1);
+            }
         }
     }
     if (thread_active) {
         args->thread_active[i] = 1u;
     }
     args->thread_active_mask[i] = active_mask;
-    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 64));
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 32u));
 }
 
 static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
     fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
     struct hmx_fa_context * factx = args->factx;
 
-    const size_t n_rows_g      = args->n_rows_g;
-    const size_t kv_rows       = args->kv_rows;
-    const size_t Bc            = args->Bc;
-    const size_t G             = args->G;
-    const size_t n_row_vec_cnt = hmx_ceil_div(n_rows_g, 64);
-
-    if (i >= n_row_vec_cnt) {
+    const uint32_t n_active_tiles = args->n_active_tiles;
+    if (i >= n_active_tiles) {
         return;
     }
 
+    const size_t n_rows_g = args->n_rows_g;
+    const size_t kv_rows  = args->kv_rows;
+    const size_t Bc       = args->Bc;
+    const size_t G        = args->G;
+
     struct htp_thread_trace * tr = th->trace;
-    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 64));
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 32u));
 
     HVX_Vector     rb_l1[4][10] __attribute__((aligned(128)));
     const bool     use_l1    = (Bc <= 640u);
@@ -4128,20 +4185,18 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
     uint16_t m_new_l1[64] __attribute__((aligned(128)));
     float    rsum_l1[64]  __attribute__((aligned(128)));
 
-    const bool       can_skip      = args->can_skip_block;
-    bool             thread_active = false;
-    uint64_t         active_mask   = 0ULL;
+    const bool     can_skip      = args->can_skip_block;
+    const uint32_t bank_off      = (i * 4u) & 28u;
+    bool           thread_active = false;
+    uint64_t       active_mask   = 0ULL;
 
-    for (size_t r_vec_idx = i; r_vec_idx < n_row_vec_cnt; r_vec_idx += n) {
-        const size_t t0     = r_vec_idx * 2u;
-        const size_t t1     = t0 + 1u;
-        uint32_t     cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
-        uint32_t     cmask1 = tile_cmask ? ((t1 < args->n_row_tiles) ? (tile_cmask[t1] & full_mask) : 0u) : ~0u;
+    for (uint32_t idx = i; idx < n_active_tiles; idx += 2u * n) {
+        const size_t   t0       = args->active_tiles[idx];
+        const size_t   t1       = (idx + n < n_active_tiles) ? (size_t) args->active_tiles[idx + n] : SIZE_MAX;
+        const uint32_t step_end = (t1 != SIZE_MAX) ? 64u : 32u;
 
-        if (cmask0 == 0u && cmask1 == 0u) {
-            continue;
-        }
-        // Normalize full-active tile masks to ~0u so softmax helpers take the branch-free counted loop
+        uint32_t cmask0 = tile_cmask ? (tile_cmask[t0] & full_mask) : ~0u;
+        uint32_t cmask1 = (t1 != SIZE_MAX) ? (tile_cmask ? (tile_cmask[t1] & full_mask) : ~0u) : 0u;
         if (cmask0 == full_mask) {
             cmask0 = ~0u;
         }
@@ -4149,30 +4204,26 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
             cmask1 = ~0u;
         }
 
-        const HVX_Vector v_m_prev    = hvx_vec_f32_to_f16(factx->vtcm_m_vec[t0], factx->vtcm_m_vec[t1]);
+        const HVX_Vector v_m_prev    = hvx_vec_f32_to_f16(factx->vtcm_m_vec[t0], (t1 != SIZE_MAX) ? factx->vtcm_m_vec[t1] : factx->vtcm_m_vec[t0]);
         *(HVX_Vector *) m_new_l1     = v_m_prev;
         *(HVX_Vector *) &rsum_l1[0]  = Q6_V_vzero();
         *(HVX_Vector *) &rsum_l1[32] = Q6_V_vzero();
         bool t0_active               = false;
         bool t1_active               = false;
 
-        const uint32_t bank_off = (i * 4u) & 28u;
-        for (uint32_t step = 0u; step < 64u; step += 4u) {
-            const uint32_t cmask = (step < 32u) ? cmask0 : cmask1;
-            if (cmask == 0u) {
-                step += 28u;
-                continue;
-            }
-            const uint32_t r_vec_off = (step & 32u) | ((step + bank_off) & 28u);
-            const uint32_t r         = (uint32_t) (r_vec_idx * 64u) + r_vec_off;
+        for (uint32_t step = 0u; step < step_end; step += 4u) {
+            const size_t   t_cur     = (step < 32u) ? t0 : t1;
+            const uint32_t cmask     = (step < 32u) ? cmask0 : cmask1;
+            const uint32_t r_in_tile = (step + bank_off) & 28u;
+            const uint32_t r_vec_off = (step & 32u) | r_in_tile;
+            const uint32_t r         = (uint32_t) (t_cur * 32u) + r_in_tile;
             if (r >= n_rows_g) {
                 continue;
             }
 
-            const uint32_t r0        = r >> 5;
-            const uint32_t r1_half   = (r & 31u) >> 1;
-            const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
-            __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
+            const uint32_t r1_half   = r_in_tile >> 1;
+            const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + t_cur * HMX_FP16_TILE_N_ROWS * Bc;
+            __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + t_cur * HMX_FP16_TILE_N_ROWS * Bc;
 
             const bool       is_partial = (r + 3u >= n_rows_g);
             const HVX_Vector m4_prev    = Q6_V_vror_VR(v_m_prev, r_vec_off * 2u);
@@ -4271,7 +4322,7 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
             const HVX_VectorPred q_m   = Q6_Q_and_QQ(Q6_Q_not_Q(Q6_Q_vsetq_R(m_off)), Q6_Q_vsetq2_R(m_off + 8u));
             Q6_vmem_QRIV(q_m, m_new_l1, Q6_V_vlalign_VVR(m4_new_hf, m4_new_hf, m_off));
 
-            const uint32_t       rsum_off = (r_vec_off & 31u) * (uint32_t) sizeof(float);
+            const uint32_t       rsum_off = r_in_tile * (uint32_t) sizeof(float);
             const HVX_VectorPred q_rsum   = Q6_Q_and_QQ(Q6_Q_not_Q(Q6_Q_vsetq_R(rsum_off)), Q6_Q_vsetq2_R(rsum_off + 16u));
             Q6_vmem_QRIV(q_rsum, &rsum_l1[r_vec_off & ~31u], Q6_V_vlalign_VVR(rsum4_sf, rsum4_sf, rsum_off));
         }
@@ -4284,16 +4335,21 @@ static void fa_softmax_thread_quad(const htp_thread_t * th, unsigned int n, unsi
             if (t1_active && t1 < 64u) {
                 active_mask |= (1ULL << t1);
             }
-            fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1, r_vec_idx, args->n_row_tiles);
-        } else if (t1 >= 64u && (n_row_vec_cnt > 1u || !can_skip)) {
-            fa_softmax_write_d_identity(d_tiles_out, t0, t1, args->n_row_tiles);
+            fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1, t0, t1);
+        } else if (args->n_row_tiles > 1u || !can_skip) {
+            if (t0 >= 64u) {
+                fa_softmax_write_d_identity_tile(d_tiles_out, t0);
+            }
+            if (t1 != SIZE_MAX && t1 >= 64u) {
+                fa_softmax_write_d_identity_tile(d_tiles_out, t1);
+            }
         }
     }
     if (thread_active) {
         args->thread_active[i] = 1u;
     }
     args->thread_active_mask[i] = active_mask;
-    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 64));
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + i * 32u));
 }
 
 static inline void fa_softmax_impl(
@@ -5099,6 +5155,7 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
     const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
 
     work_queue_func_t softmax_fn;
+    size_t            n_work = n_row_vec_cnt;
     if (factx->is_w8a8) {
         softmax_fn = fa_w8a8_softmax_thread;
         if (sargs->mask == NULL && !factx->has_softcap && !sargs->has_alibi) {
@@ -5107,7 +5164,30 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
             softmax_fn = (sargs->G == 1) ? fa_w8a8_softmax_thread_mask_broadcast_g1 : fa_w8a8_softmax_thread_mask_broadcast_gn;
         }
     } else {
-        if (!factx->has_softcap && !sargs->has_alibi) {
+        if (!factx->has_softcap && !sargs->has_alibi && n_row_tiles <= FA_MAX_ROW_TILES) {
+            const uint32_t * tile_cmask  = sargs->tile_cmask;
+            const size_t     n_col_tiles = (sargs->kv_rows + 31u) >> 5;
+            const uint32_t   full_mask   = (n_col_tiles < 32u) ? ((1u << n_col_tiles) - 1u) : ~0u;
+            uint32_t         n_act       = 0u;
+            if (tile_cmask) {
+                __fp16 * const d_tiles_out = factx->vtcm_d_tiles[sargs->buf_idx];
+                for (uint32_t t = 0u; t < (uint32_t) n_row_tiles; ++t) {
+                    if ((tile_cmask[t] & full_mask) != 0u) {
+                        sargs->active_tiles[n_act++] = (uint8_t) t;
+                    } else if (t >= 64u && (n_row_tiles > 1u || !sargs->can_skip_block)) {
+                        fa_softmax_write_d_identity_tile(d_tiles_out, t);
+                    }
+                }
+            } else {
+                for (uint32_t t = 0u; t < (uint32_t) n_row_tiles; ++t) {
+                    sargs->active_tiles[n_act++] = (uint8_t) t;
+                }
+            }
+            sargs->n_active_tiles = n_act;
+            if (n_act == 0u) {
+                return;
+            }
+            n_work = n_act;
             if (sargs->mask != NULL && factx->mask_broadcast && (sargs->G & 3u) == 0u) {
                 softmax_fn = fa_softmax_thread_mask_broadcast_g4;
             } else {
@@ -5119,8 +5199,8 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
     }
 
     uint32_t n_use = 1;
-    if (factx->n_hvx > 1 && n_row_vec_cnt >= 2) {
-        n_use = (uint32_t) hex_smin((size_t) factx->n_hvx, n_row_vec_cnt);
+    if (factx->n_hvx > 1 && n_work >= 2) {
+        n_use = (uint32_t) hex_smin((size_t) factx->n_hvx, n_work);
         sargs->thread_div = init_fastdiv_values(n_use);
     }
     work_queue_run(wp, softmax_fn, sargs, n_use);
