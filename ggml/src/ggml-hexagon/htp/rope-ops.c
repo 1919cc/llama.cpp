@@ -1859,12 +1859,26 @@ static int execute_op_rope(struct htp_ops_context * octx) {
     rctx.spad_block            = spad_block;
     rctx.pos_data              = (const int32_t *) pos_buf;
 
+    const uint32_t ne1       = dst->ne[1];
+    const bool     is_contig = (src0->nb[2] == ne1 * src0->nb[1]) &&
+                               (dst->nb[2] == ne1 * dst->nb[1]);
+    const bool     single_tok_inline = (dst->ne[2] == 1u) && (dst->ne[3] == 1u) &&
+                                       (nrows <= HTP_ROPE_SPAD_NROWS) && (nrows * src0_row_size <= 4096u) &&
+                                       use_vtcm_pos && is_contig;
+    uint8_t *      st_spad   = rctx.vtcm_base + rctx.theta_cache_offset;
+
     if (src2) {
         const size_t ff_size = src2->ne[0] * sizeof(float);
         float * vtcm_freq_factors = VTCM_LAYOUT_PTR(float, octx->ctx->vtcm_base, off_ff);
         dma_queue_push(main_dma_q, dma_make_data(vtcm_freq_factors, src2->data),
                        layout.freq_factors_size_aligned, 0, ff_size, 1);
         rctx.freq_factors = vtcm_freq_factors;
+    }
+    if (single_tok_inline) {
+        // Overlap all single-token head rows with pos/freq_factors DMA and table init.
+        const dma_addr_t st_src0 = src0->data + (size_t) row_start * src0_row_stride;
+        dma_queue_push(main_dma_q, dma_make_data(st_spad, st_src0),
+                       layout.src0_row_size_aligned, src0_row_stride, src0_row_size, nrows);
     }
 
     const int32_t * op_params = &octx->op_params[0];
@@ -1955,7 +1969,6 @@ static int execute_op_rope(struct htp_ops_context * octx) {
         dma_queue_pop(main_dma_q);
     }
 
-    const uint32_t ne1 = dst->ne[1];
     const bool fuse_base = rctx.has_precomp_freq && dst->ne[2] > 1u &&
                            is_f16 && !is_vision && rctx.n_offs == 0 && ne1 <= 2u;
     rctx.can_fuse_rec_neox  = fuse_base && is_neox && (rctx.ne_rot == 64u || (rctx.ne_rot & 127u) == 0u);
@@ -1971,8 +1984,20 @@ static int execute_op_rope(struct htp_ops_context * octx) {
         rctx.compute_block = (is_neox || is_vision) ? rope_neox_f32_inplace : rope_basic_f32_inplace;
     }
 
-    const bool is_contig = (src0->nb[2] == ne1 * src0->nb[1]) &&
-                           (dst->nb[2] == ne1 * dst->nb[1]);
+    if (single_tok_inline) {
+        float * theta_cache = (float *) rctx.vtcm_base;
+        if (rctx.ne_rot > 0u) {
+            struct rope_cache_state cst = { 0, 0, false };
+            rope_init_token_cache(&rctx, 0u, &cst, theta_cache);
+        }
+        dma_queue_pop(main_dma_q); // st_spad
+        rctx.compute_block(&rctx, st_spad, nrows, theta_cache);
+        const dma_addr_t st_dst = dst->data + (size_t) row_start * dst_row_stride;
+        dma_queue_push(main_dma_q, dma_make_data(st_dst, st_spad),
+                       dst_row_stride, rctx.src0_row_size_aligned, dst_row_size, nrows);
+        dma_queue_flush(main_dma_q);
+        return err;
+    }
 
     FARF(HIGH, "rope-%s n-rows %u n-dims %d ne0 %u ext-factor %.6f theta-scale %.6f attn-factor %.6f\n",
          is_f16 ? "f16" : "f32", rctx.nrows, rctx.n_dims, ne0,

@@ -433,9 +433,13 @@ int op_set_rows(struct htp_ops_context * octx) {
             batch--;
         }
         if (batch >= 1) {
+            size_t slot_bytes = hex_round_up((size_t) batch * src0_row_size, 256);
+            if ((slot_bytes & 1023u) == 0u && 3u * (size_t) n_hvx * (slot_bytes + 256u) <= vtcm_avail) {
+                slot_bytes += 256u;
+            }
             srctx.zero_copy     = true;
             srctx.max_batch     = batch;
-            srctx.zc_slot_bytes = hex_round_up((size_t) batch * src0_row_size, 256);
+            srctx.zc_slot_bytes = slot_bytes;
         }
     }
 
@@ -472,6 +476,33 @@ int op_set_rows(struct htp_ops_context * octx) {
     } else {
         if (use_vtcm_src1) { dma_queue_pop(main_dma_q); }
         return HTP_STATUS_NO_SUPPORT;
+    }
+
+    // Single-row fast path: overlap src0 DMA with src1 index DMA on main_dma_q and skip worker wakeup.
+    if (tasks == 1u && ne02 == 1u && ne03 == 1u && use_vtcm_src1 && src0_row_size > 0u) {
+        const dma_addr_t src0_addr = octx->src[0]->data + (size_t) task_start * nb01;
+        uint8_t *        src0_vtcm = srctx.vtcm_base;
+        const size_t     in_stride = srctx.zero_copy ? (size_t) src0_row_size : srctx.in_half_bytes;
+        dma_queue_push(main_dma_q, dma_make_data(src0_vtcm, src0_addr), in_stride, src0_row_size, src0_row_size, 1);
+        dma_queue_pop(main_dma_q); // src1
+        const uint64_t idx0 = srctx.is_i32 ? (uint64_t) ((const int32_t *) src1_buf)[task_start]
+                                           : (uint64_t) ((const int64_t *) src1_buf)[task_start];
+        dma_queue_pop(main_dma_q); // src0
+        if (idx0 < (uint64_t) ne1) {
+            const dma_addr_t dst_addr = octx->dst->data + (size_t) idx0 * nb1;
+            if (srctx.zero_copy) {
+                dma_queue_push(main_dma_q, dma_make_data(dst_addr, src0_vtcm),
+                               src0_row_size, src0_row_size, src0_row_size, 1);
+            } else {
+                uint8_t *      dst_vtcm     = src0_vtcm + srctx.in_half_bytes;
+                const uint32_t dst_row_size = htp_tensor_get_row_size(octx->dst->type, ne00);
+                srctx.compute(dst_vtcm, src0_vtcm, ne00);
+                dma_queue_push(main_dma_q, dma_make_data(dst_addr, dst_vtcm),
+                               dst_row_size, srctx.out_half_bytes, dst_row_size, 1);
+            }
+            dma_queue_flush(main_dma_q);
+        }
+        return HTP_STATUS_OK;
     }
 
     if (use_vtcm_src1) {
