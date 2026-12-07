@@ -59,6 +59,8 @@ struct htp_rope_context {
     const float * precomp_freq;
     const float * step_cs;
     bool          has_precomp_freq;
+    bool          can_fuse_rec_neox;
+    bool          can_fuse_rec_basic;
 
     uint32_t src0_nrows_per_hvx;
 
@@ -889,7 +891,25 @@ static __attribute__((noinline)) void rope_basic_f16_aa_inplace(const struct htp
         const HVX_Vector vsin0  = hvx_vec_f32_to_qf32(vt[1]);
         const HVX_Vector vcos1  = hvx_vec_f32_to_qf32(vt[2]);
         const HVX_Vector vsin1  = hvx_vec_f32_to_qf32(vt[3]);
-        for (uint32_t i = 0; i < nr; i++) {
+        uint32_t i = 0;
+        for (; i + 1u < nr; i += 2u) {
+            HVX_Vector * vp_a = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
+            HVX_Vector * vp_b = (HVX_Vector *) ((_Float16 *) (src + (i + 1u) * stride) + n_offs);
+            HVX_VectorPair va0 = Q6_Wqf32_vmpy_VhfVhf(vp_a[0], one_hf);
+            HVX_VectorPair va1 = Q6_Wqf32_vmpy_VhfVhf(vp_a[1], one_hf);
+            HVX_VectorPair vb0 = Q6_Wqf32_vmpy_VhfVhf(vp_b[0], one_hf);
+            HVX_VectorPair vb1 = Q6_Wqf32_vmpy_VhfVhf(vp_b[1], one_hf);
+            HVX_Vector qa0, qa1, qa2, qa3, qb0, qb1, qb2, qb3;
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va0), Q6_V_hi_W(va0), vcos0, vsin0, &qa0, &qa1);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb0), Q6_V_hi_W(vb0), vcos0, vsin0, &qb0, &qb1);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va1), Q6_V_hi_W(va1), vcos1, vsin1, &qa2, &qa3);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb1), Q6_V_hi_W(vb1), vcos1, vsin1, &qb2, &qb3);
+            vp_a[0] = rope_clamp_pack_qf32_shuff(qa0, qa1, hf_min, hf_max);
+            vp_a[1] = rope_clamp_pack_qf32_shuff(qa2, qa3, hf_min, hf_max);
+            vp_b[0] = rope_clamp_pack_qf32_shuff(qb0, qb1, hf_min, hf_max);
+            vp_b[1] = rope_clamp_pack_qf32_shuff(qb2, qb3, hf_min, hf_max);
+        }
+        if (i < nr) {
             HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
             HVX_VectorPair vx0 = Q6_Wqf32_vmpy_VhfVhf(vp[0], one_hf);
             HVX_VectorPair vx1 = Q6_Wqf32_vmpy_VhfVhf(vp[1], one_hf);
@@ -956,7 +976,28 @@ static __attribute__((noinline)) void rope_neox_f16_aa_inplace(const struct htp_
         const HVX_Vector vcos_o = hvx_vec_f32_to_qf32(Q6_V_hi_W(vcos_eo));
         const HVX_Vector vsin_e = hvx_vec_f32_to_qf32(Q6_V_lo_W(vsin_eo));
         const HVX_Vector vsin_o = hvx_vec_f32_to_qf32(Q6_V_hi_W(vsin_eo));
-        for (uint32_t i = 0; i < nr; i++) {
+        uint32_t i = 0;
+        for (; i + 1u < nr; i += 2u) {
+            HVX_Vector * vp_a = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
+            HVX_Vector * vp_b = (HVX_Vector *) ((_Float16 *) (src + (i + 1u) * stride) + n_offs);
+            HVX_Vector a0 = vp_a[0], a1 = vp_a[1];
+            HVX_Vector b0 = vp_b[0], b1 = vp_b[1];
+            HVX_VectorPair va0 = Q6_Wqf32_vmpy_VhfVhf(a0, one_hf);
+            HVX_VectorPair va1 = Q6_Wqf32_vmpy_VhfVhf(a1, one_hf);
+            HVX_VectorPair vb0 = Q6_Wqf32_vmpy_VhfVhf(b0, one_hf);
+            HVX_VectorPair vb1 = Q6_Wqf32_vmpy_VhfVhf(b1, one_hf);
+            HVX_Vector qa0_e, qa1_e, qa0_o, qa1_o;
+            HVX_Vector qb0_e, qb1_e, qb0_o, qb1_o;
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va0), Q6_V_lo_W(va1), vcos_e, vsin_e, &qa0_e, &qa1_e);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb0), Q6_V_lo_W(vb1), vcos_e, vsin_e, &qb0_e, &qb1_e);
+            hvx_rope_neox_mul_qf32_q(Q6_V_hi_W(va0), Q6_V_hi_W(va1), vcos_o, vsin_o, &qa0_o, &qa1_o);
+            hvx_rope_neox_mul_qf32_q(Q6_V_hi_W(vb0), Q6_V_hi_W(vb1), vcos_o, vsin_o, &qb0_o, &qb1_o);
+            vp_a[0] = rope_clamp_pack_qf32_shuff(qa0_e, qa0_o, hf_min, hf_max);
+            vp_a[1] = rope_clamp_pack_qf32_shuff(qa1_e, qa1_o, hf_min, hf_max);
+            vp_b[0] = rope_clamp_pack_qf32_shuff(qb0_e, qb0_o, hf_min, hf_max);
+            vp_b[1] = rope_clamp_pack_qf32_shuff(qb1_e, qb1_o, hf_min, hf_max);
+        }
+        if (i < nr) {
             HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
             HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(vp[0], one_hf);
             HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(vp[1], one_hf);
@@ -975,6 +1016,27 @@ static __attribute__((noinline)) void rope_neox_f16_aa_inplace(const struct htp_
         const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
         const HVX_Vector vcos0  = hvx_vec_f32_to_qf32(vt[0]);
         const HVX_Vector vsin0  = hvx_vec_f32_to_qf32(vt[1]);
+#if __HVX_ARCH__ < 85
+        uint32_t i = 0;
+        for (; i + 1u < nr; i += 2u) {
+            HVX_Vector * vp_a = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
+            HVX_Vector * vp_b = (HVX_Vector *) ((_Float16 *) (src + (i + 1u) * stride) + n_offs);
+            HVX_VectorPair va = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(*vp_a), one_hf);
+            HVX_VectorPair vb = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(*vp_b), one_hf);
+            HVX_Vector qa0, qa1, qb0, qb1;
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va), Q6_V_hi_W(va), vcos0, vsin0, &qa0, &qa1);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb), Q6_V_hi_W(vb), vcos0, vsin0, &qb0, &qb1);
+            *vp_a = rope_clamp_pack_qf32(qa0, qa1, hf_min, hf_max);
+            *vp_b = rope_clamp_pack_qf32(qb0, qb1, hf_min, hf_max);
+        }
+        if (i < nr) {
+            HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
+            HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(*vp), one_hf);
+            HVX_Vector q0, q1;
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vp0), Q6_V_hi_W(vp0), vcos0, vsin0, &q0, &q1);
+            *vp = rope_clamp_pack_qf32(q0, q1, hf_min, hf_max);
+        }
+#else
         for (uint32_t i = 0; i < nr; i++) {
             HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
             HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(*vp), one_hf);
@@ -982,11 +1044,17 @@ static __attribute__((noinline)) void rope_neox_f16_aa_inplace(const struct htp_
             hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vp0), Q6_V_hi_W(vp0), vcos0, vsin0, &q0, &q1);
             *vp = rope_clamp_pack_qf32(q0, q1, hf_min, hf_max);
         }
+#endif
         return;
     }
 
     if ((ne & 127u) == 0 && ne > 0) {
+        if (nr == 0) {
+            return;
+        }
         const uint32_t nvec     = ne / 128;
+        const size_t   half_off = (size_t) nvec * 128u;
+        const size_t   off_b    = (size_t) n_offs * sizeof(_Float16);
         const HVX_Vector hf_max = Q6_Vh_vsplat_R(0x7bff);
         const HVX_Vector hf_min = Q6_Vh_vsplat_R(0xfbff);
         const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
@@ -998,16 +1066,32 @@ static __attribute__((noinline)) void rope_neox_f16_aa_inplace(const struct htp_
             const HVX_Vector vcos_o = hvx_vec_f32_to_qf32(Q6_V_hi_W(vcos_eo));
             const HVX_Vector vsin_e = hvx_vec_f32_to_qf32(Q6_V_lo_W(vsin_eo));
             const HVX_Vector vsin_o = hvx_vec_f32_to_qf32(Q6_V_hi_W(vsin_eo));
-            for (uint32_t i = 0; i < nr; i++) {
-                HVX_Vector * vp = (HVX_Vector *) ((_Float16 *) (src + i * stride) + n_offs);
-                HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(vp[b], one_hf);
-                HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(vp[nvec + b], one_hf);
+            uint8_t * p0 = src + off_b + (size_t) b * 128u;
+            uint8_t * p1 = p0 + half_off;
+            HVX_Vector a0 = *(const HVX_Vector *) p0;
+            HVX_Vector a1 = *(const HVX_Vector *) p1;
+            for (uint32_t i = 0; i + 1u < nr; i++) {
+                HVX_Vector n0 = *(const HVX_Vector *) (p0 + stride);
+                HVX_Vector n1 = *(const HVX_Vector *) (p1 + stride);
+                HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(a0, one_hf);
+                HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(a1, one_hf);
                 HVX_Vector q0_e, q1_e, q0_o, q1_o;
                 hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vp0), Q6_V_lo_W(vp1), vcos_e, vsin_e, &q0_e, &q1_e);
                 hvx_rope_neox_mul_qf32_q(Q6_V_hi_W(vp0), Q6_V_hi_W(vp1), vcos_o, vsin_o, &q0_o, &q1_o);
-                vp[b]        = rope_clamp_pack_qf32_shuff(q0_e, q0_o, hf_min, hf_max);
-                vp[nvec + b] = rope_clamp_pack_qf32_shuff(q1_e, q1_o, hf_min, hf_max);
+                *(HVX_Vector *) p0 = rope_clamp_pack_qf32_shuff(q0_e, q0_o, hf_min, hf_max);
+                *(HVX_Vector *) p1 = rope_clamp_pack_qf32_shuff(q1_e, q1_o, hf_min, hf_max);
+                p0 += stride;
+                p1 += stride;
+                a0 = n0;
+                a1 = n1;
             }
+            HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(a0, one_hf);
+            HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(a1, one_hf);
+            HVX_Vector q0_e, q1_e, q0_o, q1_o;
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vp0), Q6_V_lo_W(vp1), vcos_e, vsin_e, &q0_e, &q1_e);
+            hvx_rope_neox_mul_qf32_q(Q6_V_hi_W(vp0), Q6_V_hi_W(vp1), vcos_o, vsin_o, &q0_o, &q1_o);
+            *(HVX_Vector *) p0 = rope_clamp_pack_qf32_shuff(q0_e, q0_o, hf_min, hf_max);
+            *(HVX_Vector *) p1 = rope_clamp_pack_qf32_shuff(q1_e, q1_o, hf_min, hf_max);
         }
         return;
     }
@@ -1027,6 +1111,237 @@ static __attribute__((noinline)) void rope_neox_f16_ua_inplace(const struct htp_
         _Float16 * s = (_Float16 *) (src + i * rctx->src0_row_size_aligned);
         hvx_rope_neox_f16(s + n_offs, s + n_offs, ne, theta_cache);
     }
+}
+
+// Fuse register-resident trig recurrence across consecutive tokens for low-head-count F16 NEOX (e.g. GQA K).
+static __attribute__((noinline)) void rope_neox_f16_aa_run_rec(const struct htp_rope_context * rctx, uint8_t * restrict src,
+                                                               uint32_t ntok, uint32_t ne1, float * restrict theta_cache) {
+    const uint32_t     ne     = rctx->ne_rot;
+    const size_t       stride = rctx->src0_row_size_aligned;
+    const size_t       tstep  = (size_t) ne1 * stride;
+    HVX_Vector *       vt     = (HVX_Vector *) theta_cache;
+    const HVX_Vector * vs     = (const HVX_Vector *) rctx->step_cs;
+    const HVX_Vector   hf_max = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector   hf_min = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector   one_hf = Q6_Vh_vsplat_R(0x3c00);
+
+    if (ne == 64u) {
+        HVX_Vector       c_sf  = vt[0];
+        HVX_Vector       s_sf  = vt[1];
+        const HVX_Vector dc_sf = vs[0];
+        const HVX_Vector ds_sf = vs[1];
+        uint8_t * row_p = src;
+        for (uint32_t t = 0; t < ntok; t++) {
+            const HVX_Vector vc   = hvx_vec_f32_to_qf32(c_sf);
+            const HVX_Vector vs_v = hvx_vec_f32_to_qf32(s_sf);
+            if (ne1 == 2u) {
+                HVX_Vector * vp_a = (HVX_Vector *) row_p;
+                HVX_Vector * vp_b = (HVX_Vector *) (row_p + stride);
+                HVX_VectorPair va = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(*vp_a), one_hf);
+                HVX_VectorPair vb = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(*vp_b), one_hf);
+                HVX_Vector qa0, qa1, qb0, qb1;
+                hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va), Q6_V_hi_W(va), vc, vs_v, &qa0, &qa1);
+                hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb), Q6_V_hi_W(vb), vc, vs_v, &qb0, &qb1);
+                *vp_a = rope_clamp_pack_qf32(qa0, qa1, hf_min, hf_max);
+                *vp_b = rope_clamp_pack_qf32(qb0, qb1, hf_min, hf_max);
+            } else {
+                for (uint32_t h = 0; h < ne1; h++) {
+                    HVX_Vector * vp = (HVX_Vector *) (row_p + h * stride);
+                    HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(*vp), one_hf);
+                    HVX_Vector q0, q1;
+                    hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vp0), Q6_V_hi_W(vp0), vc, vs_v, &q0, &q1);
+                    *vp = rope_clamp_pack_qf32(q0, q1, hf_min, hf_max);
+                }
+            }
+            row_p += tstep;
+            if (t + 1u < ntok) {
+                HVX_Vector nc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(c_sf, dc_sf), Q6_Vqf32_vmpy_VsfVsf(s_sf, ds_sf)));
+                HVX_Vector ns = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(s_sf, dc_sf), Q6_Vqf32_vmpy_VsfVsf(c_sf, ds_sf)));
+                c_sf = nc;
+                s_sf = ns;
+            }
+        }
+        vt[0] = c_sf;
+        vt[1] = s_sf;
+        return;
+    }
+
+    const uint32_t nvec     = ne / 128u;
+    const size_t   half_off = (size_t) nvec * 128u;
+    for (uint32_t b = 0; b < nvec; b++) {
+        HVX_VectorPair c_eo  = Q6_W_vdeal_VVR(vt[b * 4 + 2], vt[b * 4 + 0], -4);
+        HVX_VectorPair s_eo  = Q6_W_vdeal_VVR(vt[b * 4 + 3], vt[b * 4 + 1], -4);
+        HVX_VectorPair dc_eo = Q6_W_vdeal_VVR(vs[b * 4 + 2], vs[b * 4 + 0], -4);
+        HVX_VectorPair ds_eo = Q6_W_vdeal_VVR(vs[b * 4 + 3], vs[b * 4 + 1], -4);
+        HVX_Vector c_e = Q6_V_lo_W(c_eo);
+        HVX_Vector c_o = Q6_V_hi_W(c_eo);
+        HVX_Vector s_e = Q6_V_lo_W(s_eo);
+        HVX_Vector s_o = Q6_V_hi_W(s_eo);
+        const HVX_Vector dc_e = Q6_V_lo_W(dc_eo);
+        const HVX_Vector dc_o = Q6_V_hi_W(dc_eo);
+        const HVX_Vector ds_e = Q6_V_lo_W(ds_eo);
+        const HVX_Vector ds_o = Q6_V_hi_W(ds_eo);
+        uint8_t * p0 = src + (size_t) b * 128u;
+        uint8_t * p1 = p0 + half_off;
+        for (uint32_t t = 0; t < ntok; t++) {
+            const HVX_Vector vc_e = hvx_vec_f32_to_qf32(c_e);
+            const HVX_Vector vc_o = hvx_vec_f32_to_qf32(c_o);
+            const HVX_Vector vs_e = hvx_vec_f32_to_qf32(s_e);
+            const HVX_Vector vs_o = hvx_vec_f32_to_qf32(s_o);
+            if (ne1 == 2u) {
+                HVX_VectorPair va0 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) p0, one_hf);
+                HVX_VectorPair va1 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) p1, one_hf);
+                HVX_VectorPair vb0 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (p0 + stride), one_hf);
+                HVX_VectorPair vb1 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (p1 + stride), one_hf);
+                HVX_Vector qa0_e, qa1_e, qa0_o, qa1_o;
+                HVX_Vector qb0_e, qb1_e, qb0_o, qb1_o;
+                hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va0), Q6_V_lo_W(va1), vc_e, vs_e, &qa0_e, &qa1_e);
+                hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb0), Q6_V_lo_W(vb1), vc_e, vs_e, &qb0_e, &qb1_e);
+                hvx_rope_neox_mul_qf32_q(Q6_V_hi_W(va0), Q6_V_hi_W(va1), vc_o, vs_o, &qa0_o, &qa1_o);
+                hvx_rope_neox_mul_qf32_q(Q6_V_hi_W(vb0), Q6_V_hi_W(vb1), vc_o, vs_o, &qb0_o, &qb1_o);
+                *(HVX_Vector *) p0            = rope_clamp_pack_qf32_shuff(qa0_e, qa0_o, hf_min, hf_max);
+                *(HVX_Vector *) p1            = rope_clamp_pack_qf32_shuff(qa1_e, qa1_o, hf_min, hf_max);
+                *(HVX_Vector *) (p0 + stride) = rope_clamp_pack_qf32_shuff(qb0_e, qb0_o, hf_min, hf_max);
+                *(HVX_Vector *) (p1 + stride) = rope_clamp_pack_qf32_shuff(qb1_e, qb1_o, hf_min, hf_max);
+            } else {
+                for (uint32_t h = 0; h < ne1; h++) {
+                    HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (p0 + h * stride), one_hf);
+                    HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (p1 + h * stride), one_hf);
+                    HVX_Vector q0_e, q1_e, q0_o, q1_o;
+                    hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vp0), Q6_V_lo_W(vp1), vc_e, vs_e, &q0_e, &q1_e);
+                    hvx_rope_neox_mul_qf32_q(Q6_V_hi_W(vp0), Q6_V_hi_W(vp1), vc_o, vs_o, &q0_o, &q1_o);
+                    *(HVX_Vector *) (p0 + h * stride) = rope_clamp_pack_qf32_shuff(q0_e, q0_o, hf_min, hf_max);
+                    *(HVX_Vector *) (p1 + h * stride) = rope_clamp_pack_qf32_shuff(q1_e, q1_o, hf_min, hf_max);
+                }
+            }
+            p0 += tstep;
+            p1 += tstep;
+            if (t + 1u < ntok) {
+                HVX_Vector nc_e = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(c_e, dc_e), Q6_Vqf32_vmpy_VsfVsf(s_e, ds_e)));
+                HVX_Vector ns_e = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(s_e, dc_e), Q6_Vqf32_vmpy_VsfVsf(c_e, ds_e)));
+                HVX_Vector nc_o = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(c_o, dc_o), Q6_Vqf32_vmpy_VsfVsf(s_o, ds_o)));
+                HVX_Vector ns_o = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(s_o, dc_o), Q6_Vqf32_vmpy_VsfVsf(c_o, ds_o)));
+                c_e = nc_e;
+                s_e = ns_e;
+                c_o = nc_o;
+                s_o = ns_o;
+            }
+        }
+        HVX_VectorPair c_out = Q6_W_vshuff_VVR(c_o, c_e, -4);
+        HVX_VectorPair s_out = Q6_W_vshuff_VVR(s_o, s_e, -4);
+        vt[b * 4 + 0] = Q6_V_lo_W(c_out);
+        vt[b * 4 + 2] = Q6_V_hi_W(c_out);
+        vt[b * 4 + 1] = Q6_V_lo_W(s_out);
+        vt[b * 4 + 3] = Q6_V_hi_W(s_out);
+    }
+}
+
+// Fuse register-resident trig recurrence across consecutive tokens for low-head-count F16 NORMAL (ne=128).
+static __attribute__((noinline)) void rope_basic_f16_aa_run_rec_128(const struct htp_rope_context * rctx, uint8_t * restrict src,
+                                                                    uint32_t ntok, uint32_t ne1, float * restrict theta_cache) {
+    const size_t       stride = rctx->src0_row_size_aligned;
+    const size_t       tstep  = (size_t) ne1 * stride;
+    HVX_Vector *       vt     = (HVX_Vector *) theta_cache;
+    const HVX_Vector * vs     = (const HVX_Vector *) rctx->step_cs;
+    const HVX_Vector   hf_max = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector   hf_min = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector   one_hf = Q6_Vh_vsplat_R(0x3c00);
+
+    HVX_Vector       c0 = vt[0], s0 = vt[1], c1 = vt[2], s1 = vt[3];
+    const HVX_Vector dc0 = vs[0], ds0 = vs[1], dc1 = vs[2], ds1 = vs[3];
+    uint8_t * row_p = src;
+    for (uint32_t t = 0; t < ntok; t++) {
+        const HVX_Vector vc0 = hvx_vec_f32_to_qf32(c0);
+        const HVX_Vector vs0 = hvx_vec_f32_to_qf32(s0);
+        const HVX_Vector vc1 = hvx_vec_f32_to_qf32(c1);
+        const HVX_Vector vs1 = hvx_vec_f32_to_qf32(s1);
+        if (ne1 == 2u) {
+            HVX_Vector * vp_a = (HVX_Vector *) row_p;
+            HVX_Vector * vp_b = (HVX_Vector *) (row_p + stride);
+            HVX_VectorPair va0 = Q6_Wqf32_vmpy_VhfVhf(vp_a[0], one_hf);
+            HVX_VectorPair va1 = Q6_Wqf32_vmpy_VhfVhf(vp_a[1], one_hf);
+            HVX_VectorPair vb0 = Q6_Wqf32_vmpy_VhfVhf(vp_b[0], one_hf);
+            HVX_VectorPair vb1 = Q6_Wqf32_vmpy_VhfVhf(vp_b[1], one_hf);
+            HVX_Vector qa0, qa1, qa2, qa3, qb0, qb1, qb2, qb3;
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va0), Q6_V_hi_W(va0), vc0, vs0, &qa0, &qa1);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb0), Q6_V_hi_W(vb0), vc0, vs0, &qb0, &qb1);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(va1), Q6_V_hi_W(va1), vc1, vs1, &qa2, &qa3);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vb1), Q6_V_hi_W(vb1), vc1, vs1, &qb2, &qb3);
+            vp_a[0] = rope_clamp_pack_qf32_shuff(qa0, qa1, hf_min, hf_max);
+            vp_a[1] = rope_clamp_pack_qf32_shuff(qa2, qa3, hf_min, hf_max);
+            vp_b[0] = rope_clamp_pack_qf32_shuff(qb0, qb1, hf_min, hf_max);
+            vp_b[1] = rope_clamp_pack_qf32_shuff(qb2, qb3, hf_min, hf_max);
+        } else {
+            HVX_Vector * vp = (HVX_Vector *) row_p;
+            HVX_VectorPair vx0 = Q6_Wqf32_vmpy_VhfVhf(vp[0], one_hf);
+            HVX_VectorPair vx1 = Q6_Wqf32_vmpy_VhfVhf(vp[1], one_hf);
+            HVX_Vector q0, q1, q2, q3;
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vx0), Q6_V_hi_W(vx0), vc0, vs0, &q0, &q1);
+            hvx_rope_neox_mul_qf32_q(Q6_V_lo_W(vx1), Q6_V_hi_W(vx1), vc1, vs1, &q2, &q3);
+            vp[0] = rope_clamp_pack_qf32_shuff(q0, q1, hf_min, hf_max);
+            vp[1] = rope_clamp_pack_qf32_shuff(q2, q3, hf_min, hf_max);
+        }
+        row_p += tstep;
+        if (t + 1u < ntok) {
+            HVX_Vector nc0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(c0, dc0), Q6_Vqf32_vmpy_VsfVsf(s0, ds0)));
+            HVX_Vector ns0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(s0, dc0), Q6_Vqf32_vmpy_VsfVsf(c0, ds0)));
+            HVX_Vector nc1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(c1, dc1), Q6_Vqf32_vmpy_VsfVsf(s1, ds1)));
+            HVX_Vector ns1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(s1, dc1), Q6_Vqf32_vmpy_VsfVsf(c1, ds1)));
+            c0 = nc0; s0 = ns0; c1 = nc1; s1 = ns1;
+        }
+    }
+    vt[0] = c0; vt[1] = s0; vt[2] = c1; vt[3] = s1;
+}
+
+static inline bool rope_pos_matches_uniform(const struct htp_rope_context * rctx, uint32_t i2, int32_t expected_pos) {
+    const int32_t * pos = rctx->pos_data;
+    if ((rctx->mode & HTP_ROPE_TYPE_MROPE) == 0) {
+        return pos[i2] == expected_pos;
+    }
+    const uint32_t ne2    = rctx->octx->dst->ne[2];
+    const int32_t  ipos_t = pos[i2];
+    if (ipos_t != expected_pos || ipos_t != pos[i2 + ne2] || ipos_t != pos[i2 + ne2 * 2]) {
+        return false;
+    }
+    const int32_t ipos_e    = pos[i2 + ne2 * 3];
+    const bool    is_imrope = (rctx->mode == HTP_ROPE_TYPE_IMROPE);
+    const int32_t sec_e     = rctx->sections[0] + rctx->sections[1] + rctx->sections[2];
+    return (ipos_t == ipos_e) ||
+           (rctx->sections[3] == 0 && (uint32_t) sec_e >= (rctx->ne_rot >> 1) &&
+            (!is_imrope || (rctx->sections[0] > 0 && rctx->sections[1] > 0 && rctx->sections[2] > 0 &&
+                            (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[0]) &&
+                            (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[1] + 1) &&
+                            (rctx->ne_rot >> 1) <= (uint32_t) (3 * rctx->sections[2] + 2))));
+}
+
+static inline uint32_t rope_contig_next_blk(uint32_t row, uint32_t nrows, uint32_t max_blk) {
+    const uint32_t rem = nrows - row;
+    if (max_blk < 32u || nrows <= 2u * max_blk) {
+        return MIN(rem, max_blk);
+    }
+    if (row == 0u) {
+        return 16u;
+    }
+    if (row == 16u && max_blk >= 48u && rem > 48u) {
+        return 32u;
+    }
+    if (rem <= 16u) {
+        return rem;
+    }
+    if (rem <= max_blk + 16u) {
+        return rem - 16u;
+    }
+    return max_blk;
 }
 
 struct rope_cache_state {
@@ -1164,16 +1479,18 @@ static void rope_task_contig(const htp_thread_t * th, unsigned int nth, unsigned
         const dma_addr_t dst_b_base  = dst->data  + (size_t) i3 * nb3;
         const uint32_t   dma_depth   = dma_queue_depth(dma_q);
 
-        const uint32_t p_nrows = MIN(nrows, 2 * spad_block);
-        for (uint32_t pr = 0; pr < p_nrows; pr += spad_block) {
-            const uint32_t   pnr       = MIN(nrows - pr, spad_block);
-            const uint32_t   slot      = (cur_slot + pr / spad_block) % HTP_ROPE_SPAD_NSLOTS;
-            uint8_t *        spad_slot = rope_spad_slot_n(src0_spad_base, slot, spad_block, rctx->src0_row_size_aligned);
-            const dma_addr_t src0_data = src0_b_base + (size_t) (b_row0 + pr) * nb01;
+        uint32_t p_row  = 0;
+        uint32_t p_slot = cur_slot;
+        for (int k = 0; k < 2 && p_row < nrows; k++) {
+            const uint32_t   pnr       = rope_contig_next_blk(p_row, nrows, spad_block);
+            uint8_t *        spad_slot = rope_spad_slot_n(src0_spad_base, p_slot, spad_block, rctx->src0_row_size_aligned);
+            const dma_addr_t src0_data = src0_b_base + (size_t) (b_row0 + p_row) * nb01;
 
             dma_queue_push(dma_q, dma_make_data(dst->data, spad_slot), 0, 0, 0, 0);
             dma_queue_push(dma_q, dma_make_data(spad_slot, src0_data),
                 rctx->src0_row_size_aligned, rctx->src0_row_stride, rctx->src0_row_size, pnr);
+            p_row += pnr;
+            p_slot = (p_slot + 1u) % HTP_ROPE_SPAD_NSLOTS;
         }
 
         if (rctx->ne_rot > 0 && cur_i2 != prev_i2) {
@@ -1183,8 +1500,8 @@ static void rope_task_contig(const htp_thread_t * th, unsigned int nth, unsigned
 
         for (uint32_t d = 0; d < dma_depth; d++) { dma_queue_pop_nowait(dma_q); }
 
-        for (uint32_t cnr = 0, cr = 0; cr < nrows; cr += cnr) {
-            cnr = MIN(nrows - cr, spad_block);
+        for (uint32_t cr = 0; cr < nrows; ) {
+            const uint32_t cnr = rope_contig_next_blk(cr, nrows, spad_block);
 
             dma_queue_pop(dma_q);
             uint8_t * cur_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
@@ -1193,6 +1510,34 @@ static void rope_task_contig(const htp_thread_t * th, unsigned int nth, unsigned
             uint32_t  rem_c = cnr;
             uint8_t * p     = cur_spad;
             while (rem_c > 0) {
+                if ((rctx->can_fuse_rec_neox || rctx->can_fuse_rec_basic) && cur_i1 == 0 && rem_c >= 2u * ne1) {
+                    if (cur_i2 != prev_i2) {
+                        prev_i2 = cur_i2;
+                        rope_init_token_cache(rctx, cur_i2, &cst, theta_cache);
+                    }
+                    if (cst.prev_uniform && cst.rec_steps < 32u) {
+                        const uint32_t max_tok = MIN(rem_c / ne1, 33u - cst.rec_steps);
+                        uint32_t       ntok    = 1u;
+                        while (ntok < max_tok && rope_pos_matches_uniform(rctx, cur_i2 + ntok, cst.prev_pos + (int32_t) ntok)) {
+                            ntok++;
+                        }
+                        if (ntok >= 2u) {
+                            if (rctx->can_fuse_rec_neox) {
+                                rope_neox_f16_aa_run_rec(rctx, p, ntok, ne1, theta_cache);
+                            } else {
+                                rope_basic_f16_aa_run_rec_128(rctx, p, ntok, ne1, theta_cache);
+                            }
+                            const uint32_t rows_done = ntok * ne1;
+                            cst.prev_pos  += (int32_t) (ntok - 1u);
+                            cst.rec_steps += (ntok - 1u);
+                            prev_i2        = cur_i2 + ntok - 1u;
+                            cur_i2        += ntok;
+                            p             += rows_done * rctx->src0_row_size_aligned;
+                            rem_c         -= rows_done;
+                            continue;
+                        }
+                    }
+                }
                 const uint32_t run = MIN(rem_c, ne1 - cur_i1);
                 if (rctx->ne_rot > 0 && cur_i2 != prev_i2) {
                     prev_i2 = cur_i2;
@@ -1213,20 +1558,20 @@ static void rope_task_contig(const htp_thread_t * th, unsigned int nth, unsigned
             dma_queue_push(dma_q, dma_make_data(dst_data, cur_spad),
                 rctx->dst_row_stride, rctx->src0_row_size_aligned, rctx->dst_row_size, cnr);
 
-            if ((cr + 2 * spad_block) < nrows) {
-                const uint32_t   p_cr        = cr + 2 * spad_block;
-                const uint32_t   pnr         = MIN(nrows - p_cr, spad_block);
-                const uint32_t   p_slot      = (cur_slot + p_cr / spad_block) % HTP_ROPE_SPAD_NSLOTS;
+            if (p_row < nrows) {
+                const uint32_t   pnr         = rope_contig_next_blk(p_row, nrows, spad_block);
                 uint8_t *        p_spad      = rope_spad_slot_n(src0_spad_base, p_slot, spad_block, rctx->src0_row_size_aligned);
-                const dma_addr_t p_src0_data = src0_b_base + (size_t) (b_row0 + p_cr) * nb01;
+                const dma_addr_t p_src0_data = src0_b_base + (size_t) (b_row0 + p_row) * nb01;
 
                 dma_queue_push(dma_q, dma_make_data(p_spad, p_src0_data),
                     rctx->src0_row_size_aligned, rctx->src0_row_stride, rctx->src0_row_size, pnr);
+                p_row += pnr;
+                p_slot = (p_slot + 1u) % HTP_ROPE_SPAD_NSLOTS;
             }
+            cr += cnr;
         }
 
-        const uint32_t n_chunks = (nrows + spad_block - 1) / spad_block;
-        cur_slot = (cur_slot + n_chunks) % HTP_ROPE_SPAD_NSLOTS;
+        cur_slot = p_slot;
         ir += nrows;
     }
 
@@ -1501,6 +1846,12 @@ static int execute_op_rope(struct htp_ops_context * octx) {
         }
     }
 
+    // Stagger per-thread VTCM strides to an odd multiple of 512 B (4 banks) to eliminate multi-thread bank collisions.
+    if (n_hvx > 1u && ((spad_per_hvx & 1023u) == 0u) &&
+        octx->ctx->vtcm_size >= off_spad + (size_t) n_hvx * (spad_per_hvx + 512u)) {
+        spad_per_hvx += 512u;
+    }
+
     rctx.octx                  = octx;
     rctx.vtcm_base             = VTCM_LAYOUT_PTR(uint8_t, octx->ctx->vtcm_base, off_spad);
     rctx.spad_per_hvx          = spad_per_hvx;
@@ -1577,7 +1928,7 @@ static int execute_op_rope(struct htp_ops_context * octx) {
         dma_queue_pop(main_dma_q);
     }
 
-    // Precompute per-dim frequency table and unit rotation step (cos(w), sin(w)) once per op in VTCM.
+    // Precompute per-dim frequency table and unit rotation step (or single-token cos/sin on decode) once per op in VTCM.
     if (use_vtcm_tables && rctx.ext_factor == 0.0f && rctx.ne_rot >= 64u && rctx.ne_rot <= 512u && (rctx.ne_rot & 63u) == 0u) {
         const uint32_t   nb   = rctx.ne_rot >> 6;
         const HVX_Vector v_tp = hvx_vmem(rctx.theta_powers);
@@ -1594,13 +1945,22 @@ static int execute_op_rope(struct htp_ops_context * octx) {
             hvx_vmem(vtcm_precomp_freq + b * 32u) = vf;
             tb *= rctx.theta_scale_32;
         }
-        rope_cache_init_precomp(1.0f, vtcm_precomp_freq, nb, 1.0f, vtcm_step_cs);
+        if (dst->ne[2] > 1u) {
+            rope_cache_init_precomp(1.0f, vtcm_precomp_freq, nb, 1.0f, vtcm_step_cs);
+        }
         rctx.has_precomp_freq = true;
     }
 
     if (use_vtcm_pos && !src2) {
         dma_queue_pop(main_dma_q);
     }
+
+    const uint32_t ne1 = dst->ne[1];
+    const bool fuse_base = rctx.has_precomp_freq && dst->ne[2] > 1u &&
+                           is_f16 && !is_vision && rctx.n_offs == 0 && ne1 <= 2u;
+    rctx.can_fuse_rec_neox  = fuse_base && is_neox && (rctx.ne_rot == 64u || (rctx.ne_rot & 127u) == 0u);
+    rctx.can_fuse_rec_basic = fuse_base && !is_neox && rctx.ne_rot == 128u;
+
     if (is_f16) {
         if (is_neox || is_vision) {
             rctx.compute_block = f16_aa ? rope_neox_f16_aa_inplace : rope_neox_f16_ua_inplace;
@@ -1611,7 +1971,6 @@ static int execute_op_rope(struct htp_ops_context * octx) {
         rctx.compute_block = (is_neox || is_vision) ? rope_neox_f32_inplace : rope_basic_f32_inplace;
     }
 
-    const uint32_t ne1 = dst->ne[1];
     const bool is_contig = (src0->nb[2] == ne1 * src0->nb[1]) &&
                            (dst->nb[2] == ne1 * dst->nb[1]);
 
