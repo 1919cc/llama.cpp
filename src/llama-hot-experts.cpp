@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1229,6 +1231,13 @@ private:
             bufs.emplace_back(buf_dev);
             bufs.emplace_back(buf_host);
 
+            const int64_t t_fill = ggml_time_us();
+            size_t n_fill = 0;
+            for (hot_group * g : gs) {
+                prefetch_expert_slices(*g, g->hot);
+                n_fill += g->hot.size()*g->expert_bytes;
+            }
+            fill_banks(gs);
             for (hot_group * g : gs) {
                 g->recent.assign(g->count.size(), 0);
                 g->slot_of.assign(g->count.size(), -1);
@@ -1243,16 +1252,13 @@ private:
                 for (size_t k = 0; k < g->ws.size(); ++k) {
                     const ggml_tensor * w = g->ws[k];
                     for (size_t s = 0; s < g->hot.size(); ++s) {
-                        ggml_backend_tensor_set(g->banks[k], (const char *) w->data + (size_t) g->hot[s]*w->nb[2],
-                                s*g->banks[k]->nb[2], w->nb[2]);
-                    }
-                    for (size_t s = 0; s < g->hot.size(); ++s) {
                         upload_scales(*g, k, (int32_t) s, g->hot[s]);
                     }
                     by_tensor[w] = g->banks[k];
                     group_by_tensor[w] = g;
                 }
             }
+            LLAMA_LOG_INFO("%s: filled %.1f MiB of hot experts in %.1f ms\n", __func__, n_fill/1048576.0, (ggml_time_us() - t_fill)/1000.0);
         }
 
         // issue non-blocking OS page-cache prefetch for next-tier context-predicted experts
@@ -1403,6 +1409,46 @@ private:
         g.hot[s]         = e_in;
         g.slot_of[e_in]  = s;
         g.slot_of[e_out] = -1;
+    }
+
+    // uploads the hot experts of every bank, each bank in one write: a whole-tensor write lets the backend lay the
+    // weight out for its kernels as it uploads it (instead of rewriting each bank before the first graph), and that
+    // single-threaded layout pass, not the read from the file, is most of the time, so banks are filled in parallel
+    static void fill_banks(const std::vector<hot_group *> & gs) {
+        std::vector<std::pair<hot_group *, size_t>> jobs;
+        for (hot_group * g : gs) {
+            for (size_t k = 0; k < g->ws.size(); ++k) {
+                jobs.emplace_back(g, k);
+            }
+        }
+        // the largest banks first, so that none is started last and runs alone
+        std::stable_sort(jobs.begin(), jobs.end(), [](const auto & a, const auto & b) {
+            return ggml_nbytes(a.first->banks[a.second]) > ggml_nbytes(b.first->banks[b.second]);
+        });
+        const int n_threads = (int) std::min<size_t>(jobs.size(), std::max(1u, std::min(6u, std::thread::hardware_concurrency())));
+        std::atomic<size_t> next{0};
+        auto work = [&]() {
+            std::vector<uint8_t> stage;
+            for (size_t i; (i = next++) < jobs.size(); ) {
+                hot_group & g = *jobs[i].first;
+                const ggml_tensor * w = g.ws[jobs[i].second];
+                ggml_tensor * b = g.banks[jobs[i].second];
+                const size_t eb = w->nb[2];
+                stage.resize(g.hot.size()*eb);
+                for (size_t s = 0; s < g.hot.size(); ++s) {
+                    memcpy(stage.data() + s*eb, (const char *) w->data + (size_t) g.hot[s]*eb, eb);
+                }
+                ggml_backend_tensor_set(b, stage.data(), 0, stage.size());
+            }
+        };
+        std::vector<std::thread> threads;
+        for (int t = 1; t < n_threads; ++t) {
+            threads.emplace_back(work);
+        }
+        work();
+        for (auto & t : threads) {
+            t.join();
+        }
     }
 
     // copy the per-expert scales of expert e of ws[k] into bank slot s
