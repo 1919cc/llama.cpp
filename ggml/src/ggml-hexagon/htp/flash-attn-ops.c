@@ -1991,6 +1991,98 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
     }
 }
 
+static __attribute__((noinline)) void fa_k_dequant_group_q8_0(
+        HVX_Vector * restrict    tb,
+        const uint8_t * restrict s_grp,
+        size_t                   row_byte_stride,
+        uint32_t                 valid_rows) {
+    const HVX_Vector     c_qs   = hvx_vmem(hvx_q8_0_qs_vrdelta);
+    const HVX_Vector     c_s01  = hvx_vmem(hvx_q8_0_s01_vdelta);
+    const HVX_Vector     c_s23  = hvx_vmem(hvx_q8_0_s23_vdelta);
+    const HVX_VectorPred q120   = Q6_Q_vsetq_R(120);
+    const HVX_Vector     vzero  = Q6_V_vzero();
+    HVX_Vector           lo_buf[32];
+    HVX_Vector           hi_buf[32];
+    const uint8_t *      p      = s_grp;
+
+    if (valid_rows == HMX_FP16_TILE_N_ROWS) {
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < HMX_FP16_TILE_N_ROWS; ++r) {
+            const HVX_VectorPair pa = hvx_dequant_q8_0_x4_f16(*(const HVX_UVector *) p, *(const HVX_UVector *) (p + VLEN), c_qs, c_s01, c_s23, q120);
+            lo_buf[r] = Q6_V_lo_W(pa);
+            hi_buf[r] = Q6_V_hi_W(pa);
+            p += row_byte_stride;
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < valid_rows; ++r) {
+            const HVX_VectorPair pa = hvx_dequant_q8_0_x4_f16(*(const HVX_UVector *) p, *(const HVX_UVector *) (p + VLEN), c_qs, c_s01, c_s23, q120);
+            lo_buf[r] = Q6_V_lo_W(pa);
+            hi_buf[r] = Q6_V_hi_W(pa);
+            p += row_byte_stride;
+        }
+        for (uint32_t r = valid_rows; r < HMX_FP16_TILE_N_ROWS; ++r) {
+            lo_buf[r] = vzero;
+            hi_buf[r] = vzero;
+        }
+    }
+    fa_k_transpose_32x64_l1d(tb +  0, tb + 16, lo_buf);
+    fa_k_transpose_32x64_l1d(tb + 32, tb + 48, hi_buf);
+}
+
+static __attribute__((noinline)) void fa_k_dequant_group_q4_0(
+        HVX_Vector * restrict    tb,
+        const uint8_t * restrict s_grp,
+        size_t                   row_byte_stride,
+        uint32_t                 valid_rows) {
+    const HVX_Vector c_qs    = hvx_vmem(hvx_q4_0_qs_vrdelta);
+    const HVX_Vector c_s0123 = hvx_vmem(hvx_q4_0_s0123_vdelta);
+    const HVX_Vector v_lut   = hvx_vmem(hvx_q4_0_to_fp16_lut);
+    const HVX_Vector vzero   = Q6_V_vzero();
+    HVX_Vector       lo_buf[32];
+    HVX_Vector       hi_buf[32];
+    const uint8_t *  p       = s_grp;
+
+    if (valid_rows == HMX_FP16_TILE_N_ROWS) {
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < HMX_FP16_TILE_N_ROWS; ++r) {
+            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut);
+            lo_buf[r] = Q6_V_lo_W(pa);
+            hi_buf[r] = Q6_V_hi_W(pa);
+            p += row_byte_stride;
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < valid_rows; ++r) {
+            const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut);
+            lo_buf[r] = Q6_V_lo_W(pa);
+            hi_buf[r] = Q6_V_hi_W(pa);
+            p += row_byte_stride;
+        }
+        for (uint32_t r = valid_rows; r < HMX_FP16_TILE_N_ROWS; ++r) {
+            lo_buf[r] = vzero;
+            hi_buf[r] = vzero;
+        }
+    }
+    fa_k_transpose_32x64_l1d(tb +  0, tb + 16, lo_buf);
+    fa_k_transpose_32x64_l1d(tb + 32, tb + 48, hi_buf);
+}
+
+static inline bool fa_k_use_flat_quant_dispatch(const struct hmx_fa_context * factx, uint32_t kv_rows) {
+    if (factx->k->type != HTP_TYPE_Q8_0 && factx->k->type != HTP_TYPE_Q4_0) {
+        return false;
+    }
+    if ((factx->DK & 127u) != 0u || factx->DK != factx->DK_pad || factx->DK < 256u) {
+        return false;
+    }
+    const uint32_t n_col_tiles   = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_ROWS);
+    const uint32_t n_groups      = factx->DK >> 7;
+    const uint32_t total_groups  = n_col_tiles * n_groups;
+    const uint32_t row_max       = hmx_ceil_div(n_col_tiles, (uint32_t) hex_smin(factx->n_hvx, n_col_tiles)) * n_groups;
+    const uint32_t flat_max      = hmx_ceil_div(total_groups, (uint32_t) hex_smin(factx->n_hvx, total_groups));
+    return flat_max < row_max;
+}
+
 static inline bool fa_k_use_flat_dispatch(const struct hmx_fa_context * factx,
                                           uint32_t                      kv_rows,
                                           size_t                        src_stride,
@@ -2039,6 +2131,41 @@ static void fa_k_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
             ci += n;
             while (ci >= n_c_iters) {
                 ci -= n_c_iters;
+                ++ct;
+            }
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (args->kv_start + i * HMX_FP16_TILE_N_ROWS));
+        return;
+    }
+
+    if (fa_k_use_flat_quant_dispatch(factx, total_rows)) {
+        const uint32_t n_col_tiles  = hmx_ceil_div(total_rows, HMX_FP16_TILE_N_ROWS);
+        const uint32_t n_k_tiles    = factx->DK >> 5;
+        const uint32_t n_groups     = factx->DK >> 7;
+        const uint32_t total_groups = n_col_tiles * n_groups;
+        if (i >= total_groups) {
+            return;
+        }
+        struct htp_thread_trace * tr = th->trace;
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (args->kv_start + i * HMX_FP16_TILE_N_ROWS));
+        const size_t row_byte_stride = args->src_stride * sizeof(__fp16);
+        const bool   is_q8           = (factx->k->type == HTP_TYPE_Q8_0);
+        const size_t grp_bytes       = is_q8 ? (4u * sizeof(block_q8_0)) : (4u * sizeof(block_q4_0));
+        uint32_t     ct              = i / n_groups;
+        uint32_t     g               = i - ct * n_groups;
+        for (uint32_t idx = i; idx < total_groups; idx += n) {
+            const uint32_t  r_base     = ct * HMX_FP16_TILE_N_ROWS;
+            const uint32_t  valid_rows = (r_base < total_rows) ? (uint32_t) hex_smin(total_rows - r_base, HMX_FP16_TILE_N_ROWS) : 0u;
+            HVX_Vector *    tb         = (HVX_Vector *) (factx->vtcm_k_tiles[args->buf_idx] + (size_t) ct * n_k_tiles * HMX_FP16_TILE_N_ELMS) + (size_t) g * 64u;
+            const uint8_t * s_grp      = (const uint8_t *) args->curr_k + (size_t) r_base * row_byte_stride + (size_t) g * grp_bytes;
+            if (is_q8) {
+                fa_k_dequant_group_q8_0(tb, s_grp, row_byte_stride, valid_rows);
+            } else {
+                fa_k_dequant_group_q4_0(tb, s_grp, row_byte_stride, valid_rows);
+            }
+            g += n;
+            while (g >= n_groups) {
+                g -= n_groups;
                 ++ct;
             }
         }
@@ -2155,7 +2282,9 @@ static void fa_phase_k_interleave(struct hmx_fa_context * factx, uint32_t kv_row
     const uint32_t n_k_tiles   = factx->DK_pad / HMX_FP16_TILE_N_COLS;
     const uint32_t n_work      = fa_k_use_flat_dispatch(factx, kv_rows, src_stride, curr_k)
                                ? (n_col_tiles * (n_k_tiles >> 1))
-                               : n_col_tiles;
+                               : (fa_k_use_flat_quant_dispatch(factx, kv_rows)
+                                   ? (n_col_tiles * (factx->DK >> 7))
+                                   : n_col_tiles);
     const uint32_t n           = (uint32_t) hex_smin(factx->n_hvx, n_work);
     const uint32_t rows_per_t  = hmx_ceil_div(n_col_tiles, n) * HMX_FP16_TILE_N_ROWS;
     fa_k_int_args_t args = { factx, kv_rows, src_stride, curr_k, kv_start, rows_per_t, buf_idx };
@@ -2347,9 +2476,20 @@ static void fa_v_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, (uint16_t) (args->kv_start + start));
     if (factx->v->type == HTP_TYPE_Q8_0) {
         if ((factx->DV & 127u) == 0u && factx->DV == factx->DV_pad) {
-            fa_v_dequant_interleave_q8_0(v_tiles_dst, (const uint8_t *) args->v_src,
-                                         args->src_stride * sizeof(__fp16), total_rows, factx->DV,
-                                         (uint32_t) args->n_col_tiles, start, end);
+            const uint32_t span  = end - start;
+            const uint32_t shift = (span >= 32u) ? ((i * 4u) & 30u) : 0u;
+            if (shift > 0u) {
+                fa_v_dequant_interleave_q8_0(v_tiles_dst, (const uint8_t *) args->v_src,
+                                             args->src_stride * sizeof(__fp16), total_rows, factx->DV,
+                                             (uint32_t) args->n_col_tiles, start + shift, end);
+                fa_v_dequant_interleave_q8_0(v_tiles_dst, (const uint8_t *) args->v_src,
+                                             args->src_stride * sizeof(__fp16), total_rows, factx->DV,
+                                             (uint32_t) args->n_col_tiles, start, start + shift);
+            } else {
+                fa_v_dequant_interleave_q8_0(v_tiles_dst, (const uint8_t *) args->v_src,
+                                             args->src_stride * sizeof(__fp16), total_rows, factx->DV,
+                                             (uint32_t) args->n_col_tiles, start, end);
+            }
         } else {
             for (uint32_t r = start; r < end; ++r) {
                 __fp16 * row_v = (__fp16 *)((char *)args->v_src + r * args->src_stride * sizeof(__fp16));
@@ -2360,9 +2500,20 @@ static void fa_v_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
         }
     } else if (factx->v->type == HTP_TYPE_Q4_0) {
         if (((factx->DV & 127u) == 0u || factx->DV == 64u) && factx->DV == factx->DV_pad) {
-            fa_v_dequant_interleave_q4_0(v_tiles_dst, (const uint8_t *) args->v_src,
-                                         args->src_stride * sizeof(__fp16), total_rows, factx->DV,
-                                         (uint32_t) args->n_col_tiles, start, end);
+            const uint32_t span  = end - start;
+            const uint32_t shift = (span >= 32u) ? ((i * 4u) & 30u) : 0u;
+            if (shift > 0u) {
+                fa_v_dequant_interleave_q4_0(v_tiles_dst, (const uint8_t *) args->v_src,
+                                             args->src_stride * sizeof(__fp16), total_rows, factx->DV,
+                                             (uint32_t) args->n_col_tiles, start + shift, end);
+                fa_v_dequant_interleave_q4_0(v_tiles_dst, (const uint8_t *) args->v_src,
+                                             args->src_stride * sizeof(__fp16), total_rows, factx->DV,
+                                             (uint32_t) args->n_col_tiles, start, start + shift);
+            } else {
+                fa_v_dequant_interleave_q4_0(v_tiles_dst, (const uint8_t *) args->v_src,
+                                             args->src_stride * sizeof(__fp16), total_rows, factx->DV,
+                                             (uint32_t) args->n_col_tiles, start, end);
+            }
         } else {
             for (uint32_t r = start; r < end; ++r) {
                 __fp16 * row_v = (__fp16 *)((char *)args->v_src + r * args->src_stride * sizeof(__fp16));
