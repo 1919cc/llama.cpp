@@ -1863,7 +1863,7 @@ static int execute_op_rope(struct htp_ops_context * octx) {
     const bool     is_contig = (src0->nb[2] == ne1 * src0->nb[1]) &&
                                (dst->nb[2] == ne1 * dst->nb[1]);
     const bool     single_tok_inline = (dst->ne[2] == 1u) && (dst->ne[3] == 1u) &&
-                                       (nrows <= HTP_ROPE_SPAD_NROWS) && (nrows * src0_row_size <= 4096u) &&
+                                       (nrows <= HTP_ROPE_SPAD_NROWS) && (nrows * src0_row_size <= 8192u) &&
                                        use_vtcm_pos && is_contig;
     uint8_t *      st_spad   = rctx.vtcm_base + rctx.theta_cache_offset;
 
