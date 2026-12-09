@@ -295,29 +295,108 @@ static inline void hmx_pack_hf_quad_shuff_to_u8_cm_pair(
     ((HVX_Vector *) (tile_base + (size_t) (kt + 1) * HMX_W8A8_ACT_TILE_SIZE))[rg] =
         Q6_Vub_vmax_VubVub(Q6_V_vxor_VV(Q6_V_hi_W(w_u8), v_zp_u8), v_min_u8b);
 }
+#endif
 
-static inline bool hmx_w8a8_f16_inv_scales_quad(
+// Pack 4 row max vectors into FP32 lanes 0..3 of one vector and zero lanes >= valid_rows.
+static inline HVX_Vector hmx_w8a8_reduce_max_quad_f32(
         HVX_Vector vmax0,
         HVX_Vector vmax1,
         HVX_Vector vmax2,
         HVX_Vector vmax3,
+        uint32_t valid_rows) {
+    HVX_VectorPair d01 = Q6_W_vdeal_VVR(vmax1, vmax0, -4);
+    HVX_Vector     m01 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d01), Q6_V_hi_W(d01));
+    HVX_VectorPair d23 = Q6_W_vdeal_VVR(vmax3, vmax2, -4);
+    HVX_Vector     m23 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d23), Q6_V_hi_W(d23));
+    HVX_VectorPair d03 = Q6_W_vdeal_VVR(m23, m01, -4);
+    HVX_Vector     m03 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d03), Q6_V_hi_W(d03));
+    m03 = Q6_Vsf_vmax_VsfVsf(m03, Q6_V_vror_VR(m03, 16));
+    m03 = Q6_Vsf_vmax_VsfVsf(m03, Q6_V_vror_VR(m03, 8));
+    m03 = Q6_Vsf_vmax_VsfVsf(m03, Q6_V_vror_VR(m03, 4));
+    HVX_VectorPair p01  = Q6_W_vshuff_VVR(Q6_V_vror_VR(m03, 32), m03, -4);
+    HVX_Vector     v_m4 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(p01), Q6_V_lo_W(p01), -8));
+    return Q6_V_vmux_QVV(Q6_Q_vsetq2_R(valid_rows * sizeof(float)), v_m4, Q6_V_vzero());
+}
+
+static inline HVX_Vector hmx_w8a8_reduce_max_quad_f16(
+        HVX_Vector vmax_hf0,
+        HVX_Vector vmax_hf1,
+        HVX_Vector vmax_hf2,
+        HVX_Vector vmax_hf3,
+        HVX_Vector v_one_f16,
+        uint32_t valid_rows) {
+    HVX_VectorPair d01 = Q6_W_vdeal_VVR(vmax_hf1, vmax_hf0, -2);
+    HVX_Vector     m01 = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(d01), Q6_V_hi_W(d01));
+    HVX_VectorPair d23 = Q6_W_vdeal_VVR(vmax_hf3, vmax_hf2, -2);
+    HVX_Vector     m23 = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(d23), Q6_V_hi_W(d23));
+    HVX_VectorPair d03 = Q6_W_vdeal_VVR(m23, m01, -2);
+    HVX_Vector     m03 = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(d03), Q6_V_hi_W(d03));
+    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 16));
+    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 8));
+    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 4));
+    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 2));
+#if __HVX_ARCH__ >= 81
+    HVX_Vector m_sf = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(m03, v_one_f16));
+#else
+    HVX_Vector m_sf = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(m03, v_one_f16)));
+#endif
+    HVX_VectorPair p01  = Q6_W_vshuff_VVR(Q6_V_vror_VR(m_sf, 32), m_sf, -4);
+    HVX_Vector     v_m4 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(p01), Q6_V_lo_W(p01), -8));
+    return Q6_V_vmux_QVV(Q6_Q_vsetq2_R(valid_rows * sizeof(float)), v_m4, Q6_V_vzero());
+}
+
+// Broadcast 32-bit lanes 0..3 of v4 into 4 full HVX vectors without scalar extracts.
+static inline void hmx_w8a8_splat_quad_w(
+        HVX_Vector v4,
+        HVX_Vector * restrict v0,
+        HVX_Vector * restrict v1,
+        HVX_Vector * restrict v2,
+        HVX_Vector * restrict v3) {
+    HVX_Vector     b1  = Q6_V_lo_W(Q6_W_vshuff_VVR(v4, v4, -4));
+    HVX_Vector     b2  = Q6_V_lo_W(Q6_W_vshuff_VVR(b1, b1, -8));
+    HVX_Vector     b3  = Q6_V_lo_W(Q6_W_vshuff_VVR(b2, b2, -16));
+    HVX_VectorPair b4  = Q6_W_vshuff_VVR(b3, b3, -32);
+    HVX_VectorPair b5a = Q6_W_vshuff_VVR(Q6_V_lo_W(b4), Q6_V_lo_W(b4), -64);
+    HVX_VectorPair b5b = Q6_W_vshuff_VVR(Q6_V_hi_W(b4), Q6_V_hi_W(b4), -64);
+    *v0 = Q6_V_lo_W(b5a);
+    *v1 = Q6_V_hi_W(b5a);
+    *v2 = Q6_V_lo_W(b5b);
+    *v3 = Q6_V_hi_W(b5b);
+}
+
+static inline void hmx_w8a8_f32_inv_scales_quad(
+        HVX_Vector v_m4,
+        float * restrict d_a_out,
+        HVX_Vector * restrict v_inv0,
+        HVX_Vector * restrict v_inv1,
+        HVX_Vector * restrict v_inv2,
+        HVX_Vector * restrict v_inv3) {
+    const HVX_Vector v_inv_127 = hvx_vec_splat_f32(1.0f / 127.0f);
+    const HVX_Vector v_127     = hvx_vec_splat_f32(127.0f);
+    const HVX_Vector v_eps     = hvx_vec_splat_f32(1e-30f);
+
+    hvx_vec_store_u(d_a_out, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_m4, v_inv_127));
+
+    HVX_Vector v_inv4 = Q6_V_vmux_QVV(
+        Q6_Q_vcmp_gt_VsfVsf(v_m4, v_eps),
+        hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(v_m4), v_127),
+        Q6_V_vzero());
+    hmx_w8a8_splat_quad_w(v_inv4, v_inv0, v_inv1, v_inv2, v_inv3);
+}
+
+#if __HVX_ARCH__ >= 81
+static inline bool hmx_w8a8_f16_inv_scales_quad(
+        HVX_Vector v_m4,
         float scale_out,
         float * restrict d_a_out,
-        HVX_Vector * restrict v_inv0_hf,
-        HVX_Vector * restrict v_inv1_hf,
-        HVX_Vector * restrict v_inv2_hf,
-        HVX_Vector * restrict v_inv3_hf,
-        HVX_Vector * restrict v_inv0_sf,
-        HVX_Vector * restrict v_inv1_sf,
-        HVX_Vector * restrict v_inv2_sf,
-        HVX_Vector * restrict v_inv3_sf) {
+        HVX_Vector * restrict v_inv0,
+        HVX_Vector * restrict v_inv1,
+        HVX_Vector * restrict v_inv2,
+        HVX_Vector * restrict v_inv3) {
     const HVX_Vector v_scale_out = hvx_vec_splat_f32(scale_out);
     const HVX_Vector v_127       = hvx_vec_splat_f32(127.0f);
     const HVX_Vector v_eps       = hvx_vec_splat_f32(1e-30f);
 
-    HVX_Vector v_m02 = Q6_V_lo_W(Q6_W_vshuff_VVR(vmax2, vmax0, -4));
-    HVX_Vector v_m13 = Q6_V_lo_W(Q6_W_vshuff_VVR(vmax3, vmax1, -4));
-    HVX_Vector v_m4  = Q6_V_lo_W(Q6_W_vshuff_VVR(v_m13, v_m02, -4));
     hvx_vec_store_u(d_a_out, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_m4, v_scale_out));
 
     HVX_Vector v_inv4 = Q6_V_vmux_QVV(
@@ -325,23 +404,17 @@ static inline bool hmx_w8a8_f16_inv_scales_quad(
         hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(v_m4), v_127),
         Q6_V_vzero());
 
-    uint32_t u0 = (uint32_t) Q6_R_vextract_VR(v_inv4, 0);
-    uint32_t u1 = (uint32_t) Q6_R_vextract_VR(v_inv4, 4);
-    uint32_t u2 = (uint32_t) Q6_R_vextract_VR(v_inv4, 8);
-    uint32_t u3 = (uint32_t) Q6_R_vextract_VR(v_inv4, 12);
     // Use native Vhf multiply when all 4 scales fit in FP16 normal range (<= 32768.0f).
-    if ((u0 <= 0x47000000u) & (u1 <= 0x47000000u) & (u2 <= 0x47000000u) & (u3 <= 0x47000000u)) {
-        HVX_Vector inv_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_vzero(), hvx_vec_f32_to_qf32(v_inv4)));
-        *v_inv0_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 0)  & 0xffffu);
-        *v_inv1_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 4)  & 0xffffu);
-        *v_inv2_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 8)  & 0xffffu);
-        *v_inv3_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 12) & 0xffffu);
+    HVX_Vector v_inv_max = Q6_Vsf_vmax_VsfVsf(v_inv4, Q6_V_vror_VR(v_inv4, 8));
+    v_inv_max = Q6_Vsf_vmax_VsfVsf(v_inv_max, Q6_V_vror_VR(v_inv_max, 4));
+    if ((uint32_t) Q6_R_vextract_VR(v_inv_max, 0) <= 0x47000000u) {
+        HVX_Vector v_inv4_qf = hvx_vec_f32_to_qf32(v_inv4);
+        // Duplicate v_inv4_qf into lo and hi so each 32-bit lane holds {h_i, h_i}.
+        HVX_Vector inv_hf    = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(v_inv4_qf, v_inv4_qf));
+        hmx_w8a8_splat_quad_w(inv_hf, v_inv0, v_inv1, v_inv2, v_inv3);
         return true;
     }
-    *v_inv0_sf = Q6_V_vsplat_R(u0);
-    *v_inv1_sf = Q6_V_vsplat_R(u1);
-    *v_inv2_sf = Q6_V_vsplat_R(u2);
-    *v_inv3_sf = Q6_V_vsplat_R(u3);
+    hmx_w8a8_splat_quad_w(v_inv4, v_inv0, v_inv1, v_inv2, v_inv3);
     return false;
 }
 #endif
