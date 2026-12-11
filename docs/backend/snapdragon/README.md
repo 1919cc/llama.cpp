@@ -448,7 +448,7 @@ Notes:
 
   - `0`: Blocking wait (lowest host CPU usage)
   - `1`: Full polling (keeps the host CPU awake for minimum wakeup latency; best for peak benchmarking and profiling)
-  - `> 1`: Hybrid polling budget in milliseconds - polls for up to `N` ms per opbatch before falling back to a blocking wait (default: `50` when supported by the FastRPC driver, `0` otherwise)
+  - `> 1`: Hybrid polling budget in milliseconds - polls for up to `N` ms per opbatch before falling back to a blocking wait (default: `2` when supported by the FastRPC driver, `0` otherwise)
 
-  The default (`50`) is tuned for general performance and thermal/power balance (covers decode batches while letting the CPU sleep during longer prefills).
-  For benchmarking, consider more aggressive settings like `10`-`20` or `1` for full polling.
+  The default (`2`) catches most opbatch completions with low latency and then lets the host CPU sleep. Longer budgets keep a
+  CPU core spinning for most of a session, which costs power for little extra throughput. Use `1` or a larger budget only for peak benchmarking.
