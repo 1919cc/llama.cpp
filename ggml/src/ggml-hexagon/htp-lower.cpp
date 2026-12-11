@@ -1113,6 +1113,81 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
 
     std::vector<int> touched_pos(nodes.size(), -1);
 
+    // Rolled-back transactions re-solve the same nodes under the same lowering state many times.
+    // A solve depends only on the node, the flags of the tensors it can observe and its current
+    // kernel params, so memoize on those. The first solve of a node skips the memo entirely.
+    struct solve_memo_entry {
+        std::vector<uint32_t> flags;
+        int32_t               kp_in[HTP_OP_MAX_KERN_PARAMS];
+        int32_t               kp_out[HTP_OP_MAX_KERN_PARAMS];
+        bool                  ok;
+    };
+
+    std::vector<std::vector<const ggml_tensor *>> memo_deps(nodes.size());
+    std::vector<std::vector<solve_memo_entry>>    memo(nodes.size());
+    std::vector<uint8_t>                          memo_state(nodes.size(), 0); // 0: unsolved, 1: solved once, 2: memo active
+    std::vector<uint32_t>                         memo_key;
+
+    auto solve_node = [&](size_t idx) -> bool {
+        htp_opnode & node = nodes[idx];
+        if (memo_state[idx] == 0) {
+            memo_state[idx] = 1;
+            return htp_lower_inplace_types_ok(node) && htp_kparams_solve(sess, node);
+        }
+        auto & deps = memo_deps[idx];
+        if (memo_state[idx] == 1) {
+            auto add_dep = [&](const ggml_tensor * t) {
+                if (t) {
+                    deps.push_back(t);
+                    deps.push_back(htp_tensor_root(t));
+                }
+            };
+            auto add_op = [&](const ggml_tensor * t) {
+                if (t) {
+                    add_dep(t);
+                    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                        add_dep(t->src[j]);
+                    }
+                }
+            };
+            for (const ggml_tensor * t : node.inputs) {
+                add_dep(t);
+            }
+            for (const ggml_tensor * t : node.outputs) {
+                add_dep(t);
+            }
+            add_op(node.node);
+            for (const ggml_tensor * t : node.fused) {
+                add_op(t);
+            }
+            std::sort(deps.begin(), deps.end());
+            deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+            memo_state[idx] = 2;
+        }
+
+        memo_key.clear();
+        for (const ggml_tensor * t : deps) {
+            memo_key.push_back(ggml_hexagon_tensor_get_flags(t));
+        }
+        for (const solve_memo_entry & e : memo[idx]) {
+            if (e.flags == memo_key && memcmp(e.kp_in, node.kernel_params, sizeof(e.kp_in)) == 0) {
+                if (e.ok) {
+                    memcpy(node.kernel_params, e.kp_out, sizeof(e.kp_out));
+                }
+                return e.ok;
+            }
+        }
+
+        solve_memo_entry e;
+        e.flags = memo_key;
+        memcpy(e.kp_in, node.kernel_params, sizeof(e.kp_in));
+        e.ok = htp_lower_inplace_types_ok(node) && htp_kparams_solve(sess, node);
+        memcpy(e.kp_out, node.kernel_params, sizeof(e.kp_out));
+        const bool ok = e.ok;
+        memo[idx].push_back(std::move(e));
+        return ok;
+    };
+
     auto try_lower_root = [&](const ggml_tensor * root) {
         std::vector<const ggml_tensor *> tx_roots;
         std::vector<saved_node>          touched;
@@ -1157,7 +1232,7 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
                     continue;
                 }
                 htp_opnode * tnode = touched[i].node;
-                if (htp_lower_inplace_types_ok(*tnode) && htp_kparams_solve(sess, *tnode)) {
+                if (solve_node(touched[i].idx)) {
                     touched[i].dirty = false;
                     continue;
                 }
