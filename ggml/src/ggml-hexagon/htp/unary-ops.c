@@ -109,6 +109,8 @@ struct htp_unary_context {
     bool                      src1_f16;
     bool                      src2_f16;
     bool                      dst_f16;
+    bool                      has_out_scale;
+    float                     out_scale;
 
     uint8_t *                 vtcm_src0;
     uint8_t *                 vtcm_src1;
@@ -4123,12 +4125,51 @@ static void unary_rms_norm_mul_add_push_in(dma_queue * dma_q, void * ctx, const 
                        s->nb21, s->nb22, s->nb23, uctx->src2_row_size_aligned, uctx->src2_data_row_size);
 }
 
+static __attribute__((noinline)) void unary_apply_out_scale_rows(
+        void * dst, uint32_t num_rows, uint32_t ne0, size_t row_stride, bool dst_f16, float out_scale) {
+    uint8_t * row_ptr = (uint8_t *) dst;
+    if (!dst_f16) {
+        const HVX_Vector vs   = hvx_vec_splat_f32(out_scale);
+        const uint32_t   nvec = ne0 >> 5;
+        const uint32_t   nloe = ne0 & 31u;
+        for (uint32_t r = 0; r < num_rows; ++r) {
+            HVX_Vector * vp = (HVX_Vector *) row_ptr;
+            for (uint32_t i = 0; i < nvec; ++i) {
+                vp[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vp[i], vs));
+            }
+            if (nloe) {
+                HVX_Vector v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vp[nvec], vs));
+                hvx_vec_store_a((void *) &vp[nvec], nloe * sizeof(float), v);
+            }
+            row_ptr += row_stride;
+        }
+    } else {
+        const HVX_Vector vs   = hvx_vec_splat_f16((_Float16) out_scale);
+        const uint32_t   nvec = ne0 >> 6;
+        const uint32_t   nloe = ne0 & 63u;
+        for (uint32_t r = 0; r < num_rows; ++r) {
+            HVX_Vector * vp = (HVX_Vector *) row_ptr;
+            for (uint32_t i = 0; i < nvec; ++i) {
+                vp[i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vp[i], vs));
+            }
+            if (nloe) {
+                HVX_Vector v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vp[nvec], vs));
+                hvx_vec_store_a((void *) &vp[nvec], nloe * sizeof(_Float16), v);
+            }
+            row_ptr += row_stride;
+        }
+    }
+}
+
 static void unary_rms_norm_mul_add_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in0_spad, void * in2_spad) {
     struct unary_row_pipe_state * s = (struct unary_row_pipe_state *) ctx;
     const struct htp_unary_context * uctx = s->uctx;
     const uint32_t src1_row_start = (uctx->src1_nrows <= 1) ? 0 : fastmodulo(task->row, uctx->src1_nrows, &uctx->kparams->div_ne01);
     unary_rms_norm_mul_add_compute_fn_t compute = (unary_rms_norm_mul_add_compute_fn_t) uctx->compute;
     compute(in0_spad, s->src1_vtcm_bc, in2_spad, out_spad, task->len, src1_row_start, uctx);
+    if (uctx->has_out_scale) {
+        unary_apply_out_scale_rows(out_spad, task->len, uctx->nc, uctx->dst_row_size_aligned, uctx->dst_f16, uctx->out_scale);
+    }
 }
 
 // 1. Standard row-block unary task (F32 and F16).
@@ -4474,6 +4515,9 @@ static void unary_thread_tiled_rms_norm(const htp_thread_t * th, unsigned int nt
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, row);
             rms_norm_apply_tile(s0_vtcm, s1_vtcm, s2_vtcm, d_vtcm, tw, ne0, sum_sq, epsilon, scale, uctx);
+            if (uctx->has_out_scale) {
+                unary_apply_out_scale_rows(d_vtcm, 1, tw, 0, uctx->dst_f16, uctx->out_scale);
+            }
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, row);
 
             const size_t tb_dst = (size_t) tw * nb0;
@@ -4816,6 +4860,17 @@ static int execute_op_unary(struct htp_ops_context * octx) {
          L.src0_bytes * n_hvx, L.src1_bytes * n_hvx, L.dst_bytes * n_hvx);
 
     uint8_t * const base = (uint8_t *) octx->ctx->vtcm_base;
+    float out_scale = 1.0f;
+    const bool has_out_scale = (octx->op == HTP_OP_RMS_NORM_MUL_ADD) &&
+                               ((kparams->flags & HTP_UNARY_FLAG_OUT_SCALE) != 0) &&
+                               (octx->src[3] != NULL);
+    if (has_out_scale) {
+        dma_queue * dma0 = octx->ctx->dma[0];
+        dma_queue_push(dma0, dma_make_data(base, octx->src[3]->data), 128, 0, sizeof(float), 1);
+        dma_queue_pop(dma0);
+        out_scale = *(const float *) base;
+    }
+
     struct htp_unary_context uctx = {
         .octx                  = octx,
         .kparams               = kparams,
@@ -4853,6 +4908,8 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         .src1_f16              = has_src1_mul && (src1->type == HTP_TYPE_F16),
         .src2_f16              = has_src2 && (src2->type == HTP_TYPE_F16),
         .dst_f16               = (dst->type == HTP_TYPE_F16),
+        .has_out_scale         = has_out_scale,
+        .out_scale             = out_scale,
 
         .vtcm_src0             = VTCM_LAYOUT_PTR(uint8_t, base, L.off_src0),
         .vtcm_src1             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_src1, L.src1_bytes > 0),

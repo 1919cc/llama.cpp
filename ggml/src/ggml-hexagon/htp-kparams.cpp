@@ -6271,6 +6271,14 @@ static bool htp_kparams_solve_unary_node(
     const ggml_tensor * src0 = tmp.inputs.empty() ? nullptr : tmp.inputs[0];
     const ggml_tensor * src1 = tmp.inputs.size() > 1 ? tmp.inputs[1] : nullptr;
     const ggml_tensor * src2 = tmp.inputs.size() > 2 ? tmp.inputs[2] : nullptr;
+    const bool has_out_scale = (tmp.opcode == HTP_OP_RMS_NORM_MUL_ADD && tmp.inputs.size() == 4);
+    if (has_out_scale) {
+        // the kernel reads the scale as a single F32, so it must not be lowered to F16
+        const ggml_tensor * src3 = tmp.inputs[3];
+        if (!src3 || htp_effective_type(src3) != GGML_TYPE_F32 || ggml_nelements(src3) != 1 || !ggml_is_contiguous(src3)) {
+            return false;
+        }
+    }
     const bool ok = htp_kparams_solve_unary_impl(sess, tmp.opcode, src0, src1, src2, tmp.dst(), kp);
     if (has_scale_bias) {
         kp->flags    |= HTP_UNARY_FLAG_SCALE_BIAS;
@@ -6281,6 +6289,9 @@ static bool htp_kparams_solve_unary_node(
     }
     if (tmp.opcode == HTP_OP_RMS_NORM_MUL_GLU) {
         kp->glu_op = glu_op;
+    }
+    if (has_out_scale) {
+        kp->flags |= HTP_UNARY_FLAG_OUT_SCALE;
     }
     return ok;
 }

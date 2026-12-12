@@ -14,6 +14,7 @@ enum htp_unary_flags {
     HTP_UNARY_FLAG_SCALE_BIAS     = (1u << 4),
     HTP_UNARY_FLAG_SRC2_CONTIG    = (1u << 5),
     HTP_UNARY_FLAG_SRC2_SLICE_DMA = (1u << 6),
+    HTP_UNARY_FLAG_OUT_SCALE      = (1u << 7),
 };
 
 // Op-specific struct for precomputed unary params

@@ -188,6 +188,28 @@ static bool fuse_rms_norm_mul_add(const ggml_hexagon_session * sess, htp_opnode 
     return true;
 }
 
+// post-norm residual with scalar output scale: dst = (rms_norm(x) * w + r) * s
+static bool fuse_rms_norm_mul_add_mul_scalar(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_RMS_NORM_MUL_ADD || prev.inputs.size() != 3) return false;
+
+    const ggml_tensor * s = nullptr;
+    if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &s)) return false;
+
+    const ggml_tensor * dst = cur.dst();
+    if (!s || s->type != GGML_TYPE_F32 || ggml_nelements(s) != 1 || !ggml_is_contiguous(s)) return false;
+    if (dst->type != prev.dst()->type || !htp_same_shape_and_contiguity(prev.dst(), dst)) return false;
+    if (htp_inputs_overlap_unsafe(prev, dst, s)) return false;
+
+    htp_opnode cand = prev;
+    cand.inputs.push_back(s);
+    cand.outputs[0] = dst;
+    cand.fused.push_back(cur.node);
+    if (!htp_kparams_solve(sess, cand)) return false;
+
+    prev = std::move(cand);
+    return true;
+}
+
 static bool fuse_rms_norm_scale(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     GGML_UNUSED(sess);
     if (prev.opcode != HTP_OP_RMS_NORM && prev.opcode != HTP_OP_RMS_NORM_MUL) return false;
@@ -918,10 +940,11 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                    (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_ADD) && fuse_rms_norm_mul_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)     && fuse_binary_nx(sess, prev, cur));
         case HTP_OP_MUL:
-            return (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)   && fuse_rms_norm_mul(sess, prev, cur))   ||
-                   (htp_fusion_enabled(HTP_FUSE_UNARY_MUL_GLU)  && fuse_unary_mul_glu(sess, prev, cur))  ||
-                   (htp_fusion_enabled(HTP_FUSE_MUL_MUL_SCALAR) && fuse_mul_mul_scalar(sess, prev, cur)) ||
-                   (htp_fusion_enabled(HTP_FUSE_BINARY_NX)      && fuse_binary_nx(sess, prev, cur));
+            return (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)     && fuse_rms_norm_mul(sess, prev, cur))                ||
+                   (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_ADD) && fuse_rms_norm_mul_add_mul_scalar(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_UNARY_MUL_GLU)    && fuse_unary_mul_glu(sess, prev, cur))               ||
+                   (htp_fusion_enabled(HTP_FUSE_MUL_MUL_SCALAR)   && fuse_mul_mul_scalar(sess, prev, cur))              ||
+                   (htp_fusion_enabled(HTP_FUSE_BINARY_NX)        && fuse_binary_nx(sess, prev, cur));
         case HTP_OP_SUB:
         case HTP_OP_DIV:
             return htp_fusion_enabled(HTP_FUSE_BINARY_NX) && fuse_binary_nx(sess, prev, cur);
