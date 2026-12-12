@@ -6,10 +6,14 @@
 #include "ggml-quants.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -239,40 +243,136 @@ static void repack_neon_f16_tile(uint16_t * tile_dst, const SrcT * src_slice, in
 
 // --- Generic 32x32 tile grid walkers for block-32 and float types ---
 
-// A matrix over 32 MB (the token embedding of a tied output, 330 MB in q6_K for Gemma 4 E2B) is tiled on all the
-// cores, since it takes a large part of the load time on its own.
-template <typename Fn>
-static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
-    int n_threads = 1;
-    if (slice_bytes > (32u << 20)) {
+// Persistent worker pool avoids per-tensor OS thread spawn/join during model load.
+class repack_thread_pool {
+public:
+    static repack_thread_pool & instance() {
+        static repack_thread_pool pool;
+        return pool;
+    }
+
+    int max_threads() const { return max_threads_; }
+
+    template <typename Fn>
+    void run(int n_threads, int n_col_tiles, Fn && fn) {
+        n_threads = (std::min)({ n_threads, max_threads_, n_col_tiles });
+        if (n_threads <= 1) {
+            fn(0, n_col_tiles);
+            return;
+        }
+
+        std::unique_lock<std::mutex> run_lk(run_mtx_);
+        ensure_workers_locked(n_threads - 1);
+
+        using FnT = typename std::remove_reference<Fn>::type;
+        auto thunk = [](void * ctx, int tid, int nt, int nct) {
+            const int ct0 = (tid * nct) / nt;
+            const int ct1 = ((tid + 1) * nct) / nt;
+            (*static_cast<FnT *>(ctx))(ct0, ct1);
+        };
+
+        {
+            std::lock_guard<std::mutex> ql(mtx_);
+            job_fn_  = thunk;
+            job_ctx_ = &fn;
+            job_nt_  = n_threads;
+            job_nct_ = n_col_tiles;
+            remaining_.store(n_threads - 1, std::memory_order_release);
+            ++gen_;
+        }
+        cv_start_.notify_all();
+
+        const int main_ct0 = ((n_threads - 1) * n_col_tiles) / n_threads;
+        fn(main_ct0, n_col_tiles);
+
+        if (remaining_.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> dl(mtx_);
+            cv_done_.wait(dl, [this]() { return remaining_.load(std::memory_order_acquire) == 0; });
+        }
+    }
+
+private:
+    repack_thread_pool() {
         const int n_cores = (int) std::thread::hardware_concurrency();
-        n_threads = (std::max)(1, (std::min)({ n_cores, 8, n_col_tiles }));
-    } else if (slice_bytes > 128 * 1024) {
-        for (int nt : { 4, 3, 2 }) {
-            if (n_col_tiles % nt == 0) {
-                n_threads = nt;
-                break;
+        max_threads_ = (std::max)(1, (std::min)(n_cores, 8));
+    }
+
+    ~repack_thread_pool() {
+        {
+            std::lock_guard<std::mutex> ql(mtx_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        for (auto & w : workers_) {
+            if (w.joinable()) {
+                w.join();
             }
         }
     }
 
-    if (n_threads <= 1) {
+    void ensure_workers_locked(int needed) {
+        const uint64_t init_gen = gen_;
+        while ((int) workers_.size() < needed) {
+            const int tid = (int) workers_.size();
+            workers_.emplace_back([this, tid, init_gen]() { worker_loop(tid, init_gen); });
+        }
+    }
+
+    void worker_loop(int tid, uint64_t seen_gen) {
+        for (;;) {
+            void (*fn)(void *, int, int, int) = nullptr;
+            void * ctx = nullptr;
+            int nt  = 0;
+            int nct = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_start_.wait(lk, [this, seen_gen]() { return gen_ != seen_gen; });
+                if (stop_) {
+                    return;
+                }
+                seen_gen = gen_;
+                if (tid >= job_nt_ - 1) {
+                    continue;
+                }
+                fn  = job_fn_;
+                ctx = job_ctx_;
+                nt  = job_nt_;
+                nct = job_nct_;
+            }
+            fn(ctx, tid, nt, nct);
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> dl(mtx_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    int max_threads_ = 1;
+    std::mutex run_mtx_;
+    std::mutex mtx_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+    std::atomic<int> remaining_{0};
+    void (*job_fn_)(void *, int, int, int) = nullptr;
+    void * job_ctx_ = nullptr;
+    int job_nt_  = 0;
+    int job_nct_ = 0;
+};
+
+template <typename Fn>
+static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
+    if (slice_bytes <= 128 * 1024 || n_col_tiles <= 1) {
         fn(0, n_col_tiles);
         return;
     }
 
-    const int chunk = n_col_tiles / n_threads;
-    std::vector<std::thread> workers;
-    workers.reserve(n_threads - 1);
-    for (int i = 0; i < n_threads - 1; ++i) {
-        workers.emplace_back([&fn, i, chunk]() {
-            fn(i * chunk, (i + 1) * chunk);
-        });
-    }
-    fn((n_threads - 1) * chunk, n_col_tiles);
-    for (auto & w : workers) {
-        w.join();
-    }
+    auto & pool = repack_thread_pool::instance();
+    const int n_threads = (slice_bytes >= (2u << 20)) ? pool.max_threads() : (std::min)(4, pool.max_threads());
+    pool.run(n_threads, n_col_tiles, fn);
 }
 
 template <typename SrcElemT, int ELEMS_PER_KTILE, typename PackTileFn>
@@ -647,27 +747,29 @@ static void repack_q2_0_tiled(ggml_tensor * t, const void * data, size_t offset,
         const size_t ct_bytes = (size_t) n_weight_tiles * HTP_TENSOR_TILE_SIZE_Q2_0;
 
         repack_parallel_for_ct(matrix_size, (int) n_col_tiles, [&](int ct0, int ct1) {
-            memset(dst_slice + (size_t) ct0 * ct_bytes, 0, (size_t) (ct1 - ct0) * ct_bytes);
-            const int64_t r0 = (int64_t) ct0 * 32;
-            const int64_t r1 = (std::min)((int64_t) ct1 * 32, t->ne[1]);
-            for (int64_t row_index = r0; row_index < r1; ++row_index) {
-                const int64_t ct = row_index / 32;
-                const int row = (int) (row_index % 32);
+            for (int ct = ct0; ct < ct1; ++ct) {
+                const int64_t r0 = (int64_t) ct * 32;
+                const int rows_in_ct = (int) (std::min)((int64_t) 32, t->ne[1] - r0);
+                uint8_t * ct_dst = dst_slice + (size_t) ct * ct_bytes;
+
                 for (int64_t kt = 0; kt < n_weight_tiles; ++kt) {
-                    const block_q2_0 * block = src_slice + row_index * blocks_per_row + kt;
-                    uint8_t * tile = dst_slice + (ct * n_weight_tiles + kt) * HTP_TENSOR_TILE_SIZE_Q2_0;
+                    uint8_t * tile = ct_dst + (size_t) kt * HTP_TENSOR_TILE_SIZE_Q2_0;
+                    memset(tile, 0, HTP_TENSOR_TILE_SIZE_Q2_0);
+                    for (int row = 0; row < rows_in_ct; ++row) {
+                        const block_q2_0 * block = src_slice + (r0 + row) * blocks_per_row + kt;
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                    repack_neon_q2_0_block(block->qs, tile, row);
+                        repack_neon_q2_0_block(block->qs, tile, row);
 #else
-                    for (int group = 0; group < 16; ++group) {
-                        for (int byte = 0; byte < 4; ++byte) {
-                            const int k = 4 * group + byte;
-                            const uint8_t code = (block->qs[k / 4] >> (2 * (k % 4))) & 3;
-                            tile[(group >> 2) * 128 + 4 * row + byte] |= code << (2 * (group & 3));
+                        for (int group = 0; group < 16; ++group) {
+                            for (int byte = 0; byte < 4; ++byte) {
+                                const int k = 4 * group + byte;
+                                const uint8_t code = (block->qs[k / 4] >> (2 * (k % 4))) & 3;
+                                tile[(group >> 2) * 128 + 4 * row + byte] |= code << (2 * (group & 3));
+                            }
                         }
-                    }
 #endif
-                    memcpy(tile + 512 + 2 * row, &block->d, sizeof(block->d));
+                        memcpy(tile + 512 + 2 * row, &block->d, sizeof(block->d));
+                    }
                 }
             }
         });
@@ -783,19 +885,22 @@ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size
         const size_t ct_bytes    = (size_t) n_k_tiles * tile_size;
 
         repack_parallel_for_ct(matrix_size, n_col_tiles, [&](int ct0, int ct1) {
-            // Padding rows and OR-ed bit planes require zeroed tiles
-            memset(matrix_dst + (size_t) ct0 * ct_bytes, 0, (size_t) (ct1 - ct0) * ct_bytes);
+            for (int ct = ct0; ct < ct1; ct++) {
+                const int64_t r0 = (int64_t) ct * 32;
+                const int rows_in_ct = (int) (std::min)((int64_t) 32, ne1 - r0);
+                uint8_t * ct_dst = matrix_dst + (size_t) ct * ct_bytes;
 
-            const int64_t r0 = (int64_t) ct0 * 32;
-            const int64_t r1 = (std::min)((int64_t) ct1 * 32, ne1);
-            for (int64_t r = r0; r < r1; r++) {
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                const BlockT * src_row = src_slice + r * sb_per_row;
+                for (int64_t sb = 0; sb < sb_per_row; sb++) {
+                    uint8_t * sb_tiles = ct_dst + (size_t) (sb * 8) * tile_size;
+                    // Zero one superblock (8 tiles) in L1D right before filling all rows
+                    memset(sb_tiles, 0, 8 * tile_size);
 
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    uint8_t * tile = matrix_dst + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                    pack_kt(tile, &src_row[kt / 8], row, kt % 8);
+                    for (int row = 0; row < rows_in_ct; row++) {
+                        const BlockT * b = &src_slice[(r0 + row) * sb_per_row + sb];
+                        for (int kt_local = 0; kt_local < 8; kt_local++) {
+                            pack_kt(sb_tiles + (size_t) kt_local * tile_size, b, row, kt_local);
+                        }
+                    }
                 }
             }
         });
@@ -1699,35 +1804,37 @@ static void repack_iq_lut3_tiled(ggml_tensor * t, const void * data, size_t size
         uint8_t * matrix_dst = (uint8_t *) t->data + i23 * matrix_size;
 
         repack_parallel_for_ct(matrix_size, n_col_tiles, [&](int ct0, int ct1) {
-            // padding rows and the OR-ed bits below need zeroed tiles
-            memset(matrix_dst + (size_t) ct0 * ct_bytes, 0, (size_t) (ct1 - ct0) * ct_bytes);
-
             std::vector<uint8_t> codes(ne0);
             std::vector<float>   scales(ne0 / 16);
 
-            const int64_t r1 = (std::min)((int64_t) ct1 * 32, ne1);
-            for (int64_t r = (int64_t) ct0 * 32; r < r1; r++) {
-                iq_lut3_decode_row(t->type, (const uint8_t *) data + (i23 * ne1 + r) * row_size, ne0, codes.data(), scales.data());
+            for (int ct = ct0; ct < ct1; ct++) {
+                const int64_t r0 = (int64_t) ct * 32;
+                const int rows_in_ct = (int) (std::min)((int64_t) 32, ne1 - r0);
+                uint8_t * ct_dst = matrix_dst + (size_t) ct * ct_bytes;
+                // padding rows and the OR-ed bits below need zeroed tiles
+                memset(ct_dst, 0, ct_bytes);
 
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    uint8_t   * tile  = matrix_dst + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                    uint8_t   * lo_pl = tile;
-                    uint8_t   * hi_pl = tile + 256;
-                    ggml_half * sc_pl = (ggml_half *) (tile + 384);
+                for (int row = 0; row < rows_in_ct; row++) {
+                    iq_lut3_decode_row(t->type, (const uint8_t *) data + (i23 * ne1 + r0 + row) * row_size, ne0, codes.data(), scales.data());
 
-                    for (int lk = 0; lk < 32; lk++) {
-                        const uint8_t code = codes[kt * 32 + lk];
-                        const int g   = lk >> 2;
-                        const int pos = row * 4 + (lk & 3);
-                        lo_pl[(g >> 2) * 128 + pos] |= (uint8_t) ((code & 3) << ((g & 3) * 2));
-                        if (code & 4) {
-                            hi_pl[pos] |= (uint8_t) (1 << g);
+                    for (int kt = 0; kt < n_k_tiles; kt++) {
+                        uint8_t   * tile  = ct_dst + (size_t) kt * tile_size;
+                        uint8_t   * lo_pl = tile;
+                        uint8_t   * hi_pl = tile + 256;
+                        ggml_half * sc_pl = (ggml_half *) (tile + 384);
+
+                        for (int lk = 0; lk < 32; lk++) {
+                            const uint8_t code = codes[kt * 32 + lk];
+                            const int g   = lk >> 2;
+                            const int pos = row * 4 + (lk & 3);
+                            lo_pl[(g >> 2) * 128 + pos] |= (uint8_t) ((code & 3) << ((g & 3) * 2));
+                            if (code & 4) {
+                                hi_pl[pos] |= (uint8_t) (1 << g);
+                            }
                         }
-                    }
-                    for (int sub = 0; sub < 2; sub++) {
-                        sc_pl[sub * 32 + row] = GGML_FP32_TO_FP16(scales[kt * 2 + sub]);
+                        for (int sub = 0; sub < 2; sub++) {
+                            sc_pl[sub * 32 + row] = GGML_FP32_TO_FP16(scales[kt * 2 + sub]);
+                        }
                     }
                 }
             }
@@ -1813,21 +1920,22 @@ static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset
         uint8_t * dst_slice = (uint8_t *) t->data + slice * matrix_size;
 
         repack_parallel_for_ct(matrix_size, (int) n_col_tiles, [&](int ct0, int ct1) {
-            // Padding rows require zeroed tiles
-            memset(dst_slice + (size_t) ct0 * ct_bytes, 0, (size_t) (ct1 - ct0) * ct_bytes);
+            for (int ct = ct0; ct < ct1; ++ct) {
+                const int64_t r0 = (int64_t) ct * 32;
+                const int rows_in_ct = (int) (std::min)((int64_t) 32, t->ne[1] - r0);
+                uint8_t * ct_dst = dst_slice + (size_t) ct * ct_bytes;
 
-            const int64_t r0 = (int64_t) ct0 * 32;
-            const int64_t r1 = (std::min)((int64_t) ct1 * 32, t->ne[1]);
-            for (int64_t r = r0; r < r1; ++r) {
-                const int64_t ct  = r / 32;
-                const int     row = (int) (r % 32);
                 for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
-                    const block_nvfp4 & b = src_slice[r * blocks_per_row + blk];
-                    for (int h = 0; h < NVFP4_KT_PER_BLOCK; ++h) {
-                        uint8_t * tile = dst_slice + (ct * n_k_tiles + blk * NVFP4_KT_PER_BLOCK + h) * HTP_TENSOR_TILE_SIZE_NVFP4;
-                        repack_nvfp4_wb_row(b.qs + h * 16, tile, row);
-                        for (int u = 0; u < NVFP4_SUB_PER_KT; ++u) {
-                            tile[NVFP4_TILE_NIBBLE_BYTES + u * 32 + row] = b.d[h * NVFP4_SUB_PER_KT + u];
+                    uint8_t * blk_tiles = ct_dst + (size_t) (blk * NVFP4_KT_PER_BLOCK) * HTP_TENSOR_TILE_SIZE_NVFP4;
+                    memset(blk_tiles, 0, (size_t) NVFP4_KT_PER_BLOCK * HTP_TENSOR_TILE_SIZE_NVFP4);
+                    for (int row = 0; row < rows_in_ct; ++row) {
+                        const block_nvfp4 & b = src_slice[(r0 + row) * blocks_per_row + blk];
+                        for (int h = 0; h < NVFP4_KT_PER_BLOCK; ++h) {
+                            uint8_t * tile = blk_tiles + (size_t) h * HTP_TENSOR_TILE_SIZE_NVFP4;
+                            repack_nvfp4_wb_row(b.qs + h * 16, tile, row);
+                            for (int u = 0; u < NVFP4_SUB_PER_KT; ++u) {
+                                tile[NVFP4_TILE_NIBBLE_BYTES + u * 32 + row] = b.d[h * NVFP4_SUB_PER_KT + u];
+                            }
                         }
                     }
                 }
