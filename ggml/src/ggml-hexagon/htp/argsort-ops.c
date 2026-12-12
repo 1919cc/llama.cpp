@@ -155,26 +155,51 @@ static int32_t top_k_argmax_hvx(const float * restrict vals, uint32_t n, uint32_
     const HVX_Vector * restrict vvals = (const HVX_Vector *) vals;
     const uint32_t n_full = n >> 5;
     const uint32_t rem    = n & 31u;
-    const HVX_Vector v_step = Q6_V_vsplat_R(32);
-    const HVX_Vector v_pad  = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector v_step1 = Q6_V_vsplat_R(32);
+    const HVX_Vector v_step2 = Q6_V_vsplat_R(64);
+    const HVX_Vector v_pad   = Q6_V_vsplat_R((int32_t) 0x80000000u);
 
-    HVX_Vector v_idx      = Q6_Vw_vadd_VwVw(*(const HVX_Vector *) argsort_ramp_lut, Q6_V_vsplat_R((int32_t) idx_base));
-    HVX_Vector v_best_key = v_pad;
-    HVX_Vector v_best_idx = v_idx;
+    HVX_Vector v_idx0 = Q6_Vw_vadd_VwVw(*(const HVX_Vector *) argsort_ramp_lut, Q6_V_vsplat_R((int32_t) idx_base));
+    HVX_Vector v_idx1 = Q6_Vw_vadd_VwVw(v_idx0, v_step1);
+    HVX_Vector bk0    = v_pad;
+    HVX_Vector bi0    = v_idx0;
+    HVX_Vector bk1    = v_pad;
+    HVX_Vector bi1    = v_idx1;
 
-    for (uint32_t v = 0; v < n_full; v++) {
-        const HVX_Vector vk = float_to_ord_key_vec(vvals[v]);
+    const uint32_t n2 = n_full >> 1;
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t k = 0; k < n2; k++) {
+        const HVX_Vector vk0 = float_to_ord_key_vec(vvals[2 * k + 0]);
+        const HVX_Vector vk1 = float_to_ord_key_vec(vvals[2 * k + 1]);
+        const HVX_VectorPred q0 = Q6_Q_vcmp_gt_VwVw(vk0, bk0);
+        const HVX_VectorPred q1 = Q6_Q_vcmp_gt_VwVw(vk1, bk1);
+        bk0    = Q6_V_vmux_QVV(q0, vk0, bk0);
+        bi0    = Q6_V_vmux_QVV(q0, v_idx0, bi0);
+        bk1    = Q6_V_vmux_QVV(q1, vk1, bk1);
+        bi1    = Q6_V_vmux_QVV(q1, v_idx1, bi1);
+        v_idx0 = Q6_Vw_vadd_VwVw(v_idx0, v_step2);
+        v_idx1 = Q6_Vw_vadd_VwVw(v_idx1, v_step2);
+    }
+
+    const HVX_VectorPred qm = Q6_Q_or_QQ(
+        Q6_Q_vcmp_gt_VwVw(bk1, bk0),
+        Q6_Q_and_QQ(Q6_Q_vcmp_eq_VwVw(bk1, bk0), Q6_Q_vcmp_gt_VwVw(bi0, bi1)));
+    HVX_Vector v_best_key = Q6_V_vmux_QVV(qm, bk1, bk0);
+    HVX_Vector v_best_idx = Q6_V_vmux_QVV(qm, bi1, bi0);
+
+    if (n_full & 1u) {
+        const HVX_Vector vk = float_to_ord_key_vec(vvals[n_full - 1]);
         const HVX_VectorPred q = Q6_Q_vcmp_gt_VwVw(vk, v_best_key);
         v_best_key = Q6_V_vmux_QVV(q, vk, v_best_key);
-        v_best_idx = Q6_V_vmux_QVV(q, v_idx, v_best_idx);
-        v_idx      = Q6_Vw_vadd_VwVw(v_idx, v_step);
+        v_best_idx = Q6_V_vmux_QVV(q, v_idx0, v_best_idx);
+        v_idx0     = Q6_Vw_vadd_VwVw(v_idx0, v_step1);
     }
     if (rem > 0) {
         const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(int32_t));
         const HVX_Vector vk = Q6_V_vmux_QVV(q_tail, float_to_ord_key_vec(vvals[n_full]), v_pad);
         const HVX_VectorPred q = Q6_Q_vcmp_gt_VwVw(vk, v_best_key);
         v_best_key = Q6_V_vmux_QVV(q, vk, v_best_key);
-        v_best_idx = Q6_V_vmux_QVV(q, v_idx, v_best_idx);
+        v_best_idx = Q6_V_vmux_QVV(q, v_idx0, v_best_idx);
     }
 
     #pragma clang loop unroll(full)
@@ -213,21 +238,34 @@ static inline void vec_cas(HVX_Vector * X_val, HVX_Vector * X_idx, HVX_Vector * 
 }
 
 __attribute__((always_inline))
-static inline void bitonic_cas_32(HVX_Vector * V, HVX_Vector * I, int d, int s, int stage_d, bool asc, HVX_Vector idx_vec, HVX_Vector zero_vec) {
-    HVX_Vector idx = idx_vec;
-    int flip = asc ? 0 : d;
-    asm volatile("" : "+v"(*V), "+v"(*I), "+v"(idx), "+r"(d), "+r"(flip));
+static inline HVX_VectorPred bitonic_want_max_pred(int s, int stage_d, bool asc, HVX_Vector idx, HVX_Vector zero_vec) {
+    const int d = 1 << stage_d;
+    const HVX_Vector v_d = Q6_V_vsplat_R(d);
+    if (s < 5) {
+        const HVX_Vector v_lane_x = Q6_V_vxor_VV(idx, Q6_Vuw_vlsr_VuwR(idx, s - stage_d));
+        return Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(v_lane_x, v_d), zero_vec);
+    }
+    const HVX_VectorPred q_asc = Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(idx, v_d), zero_vec);
+    return asc ? q_asc : Q6_Q_not_Q(q_asc);
+}
 
-    const HVX_Vector v_ctrl   = Q6_Vb_vsplat_R(d << 2);
-    const HVX_Vector V_paired = Q6_V_vdelta_VV(*V, v_ctrl);
-    const HVX_Vector I_paired = Q6_V_vdelta_VV(*I, v_ctrl);
+__attribute__((always_inline))
+static inline void bitonic_cas_32_pred(HVX_Vector * V, HVX_Vector * I, int d, HVX_VectorPred want_max) {
+    asm volatile("" : "+v"(*V), "+v"(*I));
 
-    const HVX_Vector v_rhs    = (s < 5) ? Q6_Vuw_vlsr_VuwR(idx, s - stage_d) : Q6_V_vsplat_R(flip);
-    const HVX_Vector v_lane_x = Q6_V_vxor_VV(idx, v_rhs);
-    const HVX_VectorPred want_max = Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(v_lane_x, Q6_V_vsplat_R(d)), zero_vec);
-    const HVX_VectorPred V_gt_P   = Q6_Q_vcmp_gt_VsfVsf(*V, V_paired);
-    const HVX_VectorPred P_gt_V   = Q6_Q_vcmp_gt_VsfVsf(V_paired, *V);
-    const HVX_VectorPred Q_swap   = Q6_Q_or_QQ(
+    HVX_Vector V_paired, I_paired;
+    if (d == 16) {
+        V_paired = Q6_V_vror_VR(*V, 64);
+        I_paired = Q6_V_vror_VR(*I, 64);
+    } else {
+        const HVX_Vector v_ctrl = Q6_Vb_vsplat_R(d << 2);
+        V_paired = Q6_V_vdelta_VV(*V, v_ctrl);
+        I_paired = Q6_V_vdelta_VV(*I, v_ctrl);
+    }
+
+    const HVX_VectorPred V_gt_P = Q6_Q_vcmp_gt_VsfVsf(*V, V_paired);
+    const HVX_VectorPred P_gt_V = Q6_Q_vcmp_gt_VsfVsf(V_paired, *V);
+    const HVX_VectorPred Q_swap = Q6_Q_or_QQ(
         Q6_Q_and_QQ(want_max, P_gt_V),
         Q6_Q_and_QQn(V_gt_P, want_max)
     );
@@ -251,10 +289,7 @@ static inline void bitonic_sort_generic_hvx(uint8_t * values, uint8_t * indices,
         I[v] = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R(v * 32));
     }
 
-    int M = 5;
-    while ((1 << (M - 5)) < K) {
-        M++;
-    }
+    const int M = (K == 1) ? 5 : (K == 2) ? 6 : (K == 4) ? 7 : 8;
 
     #pragma clang loop unroll(full)
     for (int s = 1; s <= M; s++) {
@@ -272,10 +307,12 @@ static inline void bitonic_sort_generic_hvx(uint8_t * values, uint8_t * indices,
                     }
                 }
             } else {
+                const HVX_VectorPred q_asc  = bitonic_want_max_pred(s, stage_d, true, idx_vec, zero_vec);
+                const HVX_VectorPred q_desc = (s < 5) ? q_asc : Q6_Q_not_Q(q_asc);
                 #pragma clang loop unroll(full)
                 for (int v = 0; v < K; v++) {
                     const bool asc = (s < M) ? ((((v * 32) >> s) & 1) == 0) : asc_order;
-                    bitonic_cas_32(&V[v], &I[v], d, s, stage_d, asc, idx_vec, zero_vec);
+                    bitonic_cas_32_pred(&V[v], &I[v], d, asc ? q_asc : q_desc);
                 }
             }
         }
@@ -286,6 +323,15 @@ static inline void bitonic_sort_generic_hvx(uint8_t * values, uint8_t * indices,
         *(HVX_Vector *)(values + v * 128)  = V[v];
         *(HVX_Vector *)(indices + v * 128) = I[v];
     }
+}
+
+__attribute__((always_inline))
+static inline void vec_max_i32(HVX_Vector * X_val, HVX_Vector * X_idx, HVX_Vector Y_val, HVX_Vector Y_idx) {
+    asm volatile("" : "+v"(*X_val), "+v"(*X_idx), "+v"(Y_val), "+v"(Y_idx));
+    const HVX_VectorPred pred = Q6_Q_vcmp_gt_VwVw(Y_val, *X_val);
+    *X_val = Q6_V_vmux_QVV(pred, Y_val, *X_val);
+    *X_idx = Q6_V_vmux_QVV(pred, Y_idx, *X_idx);
+    asm volatile("" : "+v"(*X_val), "+v"(*X_idx));
 }
 
 __attribute__((always_inline))
@@ -306,24 +352,22 @@ static inline void vec_cas_i32(HVX_Vector * X_val, HVX_Vector * X_idx, HVX_Vecto
 }
 
 __attribute__((always_inline))
-static inline void bitonic_cas_32_i32(HVX_Vector * V, HVX_Vector * I, int d, int s, int stage_d, bool asc, HVX_Vector idx_vec, HVX_Vector zero_vec) {
-    HVX_Vector idx = idx_vec;
-    int flip = asc ? 0 : d;
-    asm volatile("" : "+v"(*V), "+v"(*I), "+v"(idx), "+r"(d), "+r"(flip));
+static inline void bitonic_cas_32_i32_pred(HVX_Vector * V, HVX_Vector * I, int d, HVX_VectorPred want_max) {
+    asm volatile("" : "+v"(*V), "+v"(*I));
 
-    const HVX_Vector v_ctrl   = Q6_Vb_vsplat_R(d << 2);
-    const HVX_Vector V_paired = Q6_V_vdelta_VV(*V, v_ctrl);
-    const HVX_Vector I_paired = Q6_V_vdelta_VV(*I, v_ctrl);
+    HVX_Vector V_paired, I_paired;
+    if (d == 16) {
+        V_paired = Q6_V_vror_VR(*V, 64);
+        I_paired = Q6_V_vror_VR(*I, 64);
+    } else {
+        const HVX_Vector v_ctrl = Q6_Vb_vsplat_R(d << 2);
+        V_paired = Q6_V_vdelta_VV(*V, v_ctrl);
+        I_paired = Q6_V_vdelta_VV(*I, v_ctrl);
+    }
 
-    const HVX_Vector v_rhs    = (s < 5) ? Q6_Vuw_vlsr_VuwR(idx, s - stage_d) : Q6_V_vsplat_R(flip);
-    const HVX_Vector v_lane_x = Q6_V_vxor_VV(idx, v_rhs);
-    const HVX_VectorPred want_max = Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(v_lane_x, Q6_V_vsplat_R(d)), zero_vec);
-    const HVX_VectorPred V_gt_P   = Q6_Q_vcmp_gt_VwVw(*V, V_paired);
-    const HVX_VectorPred P_gt_V   = Q6_Q_vcmp_gt_VwVw(V_paired, *V);
-    const HVX_VectorPred Q_swap   = Q6_Q_or_QQ(
-        Q6_Q_and_QQ(want_max, P_gt_V),
-        Q6_Q_and_QQn(V_gt_P, want_max)
-    );
+    const HVX_VectorPred V_gt_P = Q6_Q_vcmp_gt_VwVw(*V, V_paired);
+    const HVX_VectorPred V_eq_P = Q6_Q_vcmp_eq_VwVw(*V, V_paired);
+    const HVX_VectorPred Q_swap = Q6_Q_and_QQn(Q6_Q_xor_QQ(V_gt_P, want_max), V_eq_P);
 
     *V = Q6_V_vmux_QVV(Q_swap, V_paired, *V);
     *I = Q6_V_vmux_QVV(Q_swap, I_paired, *I);
@@ -341,6 +385,7 @@ static inline void bitonic_sort_top_k_hvx(const float * restrict values, int32_t
     const HVX_Vector v_pad    = Q6_V_vsplat_R((int32_t) 0x80000000u);
     const uint32_t   n_full   = n >> 5;
     const uint32_t   rem      = n & 31u;
+    const uint32_t   k_vecs   = (k + 31u) >> 5;
 
     #pragma clang loop unroll(full)
     for (int v = 0; v < K; v++) {
@@ -355,13 +400,10 @@ static inline void bitonic_sort_top_k_hvx(const float * restrict values, int32_t
         I[v] = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R(v * 32));
     }
 
-    int M = 5;
-    while ((1 << (M - 5)) < K) {
-        M++;
-    }
+    const int M = (K == 1) ? 5 : (K == 2) ? 6 : (K == 4) ? 7 : 8;
 
     #pragma clang loop unroll(full)
-    for (int s = 1; s <= M; s++) {
+    for (int s = 1; s < M; s++) {
         #pragma clang loop unroll(full)
         for (int stage_d = s - 1; stage_d >= 0; stage_d--) {
             const int d = 1 << stage_d;
@@ -371,22 +413,55 @@ static inline void bitonic_sort_top_k_hvx(const float * restrict values, int32_t
                 for (int v1 = 0; v1 < K; v1++) {
                     if ((v1 & v_dist) == 0) {
                         const int v2 = v1 + v_dist;
-                        const bool asc = (s < M) ? ((((v1 * 32) >> s) & 1) == 0) : false;
+                        const bool asc = (((v1 * 32) >> s) & 1) == 0;
                         vec_cas_i32(&V[v1], &I[v1], &V[v2], &I[v2], asc);
                     }
                 }
             } else {
+                const HVX_VectorPred q_asc  = bitonic_want_max_pred(s, stage_d, true, idx_vec, zero_vec);
+                const HVX_VectorPred q_desc = (s < 5) ? q_asc : Q6_Q_not_Q(q_asc);
                 #pragma clang loop unroll(full)
                 for (int v = 0; v < K; v++) {
-                    const bool asc = (s < M) ? ((((v * 32) >> s) & 1) == 0) : false;
-                    bitonic_cas_32_i32(&V[v], &I[v], d, s, stage_d, asc, idx_vec, zero_vec);
+                    const bool asc = (((v * 32) >> s) & 1) == 0;
+                    bitonic_cas_32_i32_pred(&V[v], &I[v], d, asc ? q_asc : q_desc);
                 }
             }
         }
     }
 
+    // Final descending merge stage: prune lower halves that cannot reach [0, k_vecs).
+    #pragma clang loop unroll(full)
+    for (int stage_d = M - 1; stage_d >= 5; stage_d--) {
+        const int v_dist = 1 << (stage_d - 5);
+        #pragma clang loop unroll(full)
+        for (int v1 = 0; v1 < K; v1++) {
+            if ((v1 & v_dist) == 0) {
+                const int group_base = v1 & ~(2 * v_dist - 1);
+                if ((uint32_t) group_base >= k_vecs) {
+                    continue;
+                }
+                // the lower half of the group can only be dropped as a whole: later stages still merge it otherwise
+                if ((uint32_t) (group_base + v_dist) >= k_vecs) {
+                    vec_max_i32(&V[v1], &I[v1], V[v1 + v_dist], I[v1 + v_dist]);
+                } else {
+                    vec_cas_i32(&V[v1], &I[v1], &V[v1 + v_dist], &I[v1 + v_dist], false);
+                }
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int stage_d = 4; stage_d >= 0; stage_d--) {
+        const int d = 1 << stage_d;
+        const HVX_VectorPred q_desc = bitonic_want_max_pred(M, stage_d, false, idx_vec, zero_vec);
+        #pragma clang loop unroll(full)
+        for (int v = 0; v < K; v++) {
+            if ((uint32_t) v < k_vecs) {
+                bitonic_cas_32_i32_pred(&V[v], &I[v], d, q_desc);
+            }
+        }
+    }
+
     HVX_Vector * restrict vout = (HVX_Vector *) indices;
-    const uint32_t k_vecs = (k + 31u) >> 5;
     #pragma clang loop unroll(full)
     for (int v = 0; v < K; v++) {
         if ((uint32_t) v < k_vecs) {
@@ -433,10 +508,12 @@ static void sort64_i32_desc(int32_t * restrict keys, int32_t * restrict indices)
             if (d >= 32) {
                 vec_cas_i32(&V[0], &I[0], &V[1], &I[1], false);
             } else {
+                const HVX_VectorPred q_asc  = bitonic_want_max_pred(s, stage_d, true, idx_vec, zero_vec);
+                const HVX_VectorPred q_desc = (s < 5) ? q_asc : Q6_Q_not_Q(q_asc);
                 #pragma clang loop unroll(full)
                 for (int v = 0; v < 2; v++) {
                     const bool asc = (s < 6) ? (v == 0) : false;
-                    bitonic_cas_32_i32(&V[v], &I[v], d, s, stage_d, asc, idx_vec, zero_vec);
+                    bitonic_cas_32_i32_pred(&V[v], &I[v], d, asc ? q_asc : q_desc);
                 }
             }
         }
@@ -494,18 +571,18 @@ static void bitonic_sort_vtcm(uint8_t * restrict values, uint8_t * restrict indi
             const bool asc = (s < M) ? ((((v * 32u) >> s) & 1u) == 0u) : asc_order;
 
             if (s >= 5) {
-                bitonic_cas_32(&Vv, &Iv, 16, s, 4, asc, idx_vec, zero_vec);
+                bitonic_cas_32_pred(&Vv, &Iv, 16, bitonic_want_max_pred(s, 4, asc, idx_vec, zero_vec));
             }
             if (s >= 4) {
-                bitonic_cas_32(&Vv, &Iv, 8, s, 3, asc, idx_vec, zero_vec);
+                bitonic_cas_32_pred(&Vv, &Iv, 8, bitonic_want_max_pred(s, 3, asc, idx_vec, zero_vec));
             }
             if (s >= 3) {
-                bitonic_cas_32(&Vv, &Iv, 4, s, 2, asc, idx_vec, zero_vec);
+                bitonic_cas_32_pred(&Vv, &Iv, 4, bitonic_want_max_pred(s, 2, asc, idx_vec, zero_vec));
             }
             if (s >= 2) {
-                bitonic_cas_32(&Vv, &Iv, 2, s, 1, asc, idx_vec, zero_vec);
+                bitonic_cas_32_pred(&Vv, &Iv, 2, bitonic_want_max_pred(s, 1, asc, idx_vec, zero_vec));
             }
-            bitonic_cas_32(&Vv, &Iv, 1, s, 0, asc, idx_vec, zero_vec);
+            bitonic_cas_32_pred(&Vv, &Iv, 1, bitonic_want_max_pred(s, 0, asc, idx_vec, zero_vec));
 
             *(HVX_Vector *)(values + v * 128)  = Vv;
             *(HVX_Vector *)(indices + v * 128) = Iv;
