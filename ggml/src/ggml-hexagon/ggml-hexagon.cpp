@@ -112,6 +112,7 @@ static const std::pair<const char *, int> htp_power_mode_names[] = {
     { "high_performance",           HTP_POWER_MODE_HIGH_PERFORMANCE },
     { "sustained_high_performance", HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE },
     { "burst",                      HTP_POWER_MODE_BURST },
+    { "adaptive",                   HTP_POWER_MODE_ADAPTIVE },
     { "default",                    HTP_POWER_MODE_BURST }, // flip this to change the default mode
 };
 
@@ -351,10 +352,12 @@ struct ggml_hexagon_session {
     struct cached_graph {
         std::vector<htp_opnode> nodes;
         uint64_t                last_use = 0;
+        int64_t                 n_tokens = 0; // largest batch through a weight matmul, 0 if there is none
     };
     std::unordered_map<uint64_t, cached_graph> cached_graphs;
     size_t                                     cached_n_nodes  = 0;
     uint64_t                                   cached_use_count = 0;
+    bool                                       mem_bound = false; // hint for HTP_POWER_MODE_ADAPTIVE
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -2060,6 +2063,8 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     const uint64_t seq = ++this->batch_req_seq;
 
+    req.flags = this->mem_bound ? HTP_OPBATCH_MEM_BOUND : 0;
+
     op_batch->update_mdev_group(this->mdev.idx);
 
     if (!op_queue->push(req, dbuf, op_batch, seq)) {
@@ -2070,6 +2075,8 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
     for (auto & sub : this->mdev.sessions) {
         htp_opbatch_req sub_req {};
         dspqueue_buffer sub_dbuf{};
+
+        sub_req.flags = req.flags;
 
         sub->batch_req_seq = seq;
         op_batch->update_mdev_group(sub->mdev.idx);
@@ -2855,6 +2862,19 @@ static void ggml_hexagon_graph_append_opnode(
     }
 }
 
+// Number of tokens that go through a weight matmul, 0 for other ops
+static int64_t ggml_hexagon_weight_mm_batch(const ggml_tensor * t) {
+    if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) {
+        return 0;
+    }
+    const ggml_tensor * w = t->src[0];
+    if (!w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return 0;
+    }
+    const ggml_tensor * x = t->src[1];
+    return t->op == GGML_OP_MUL_MAT_ID ? x->ne[2] : x->ne[1] * x->ne[2] * x->ne[3];
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -2908,6 +2928,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             htp_opnode node(opcode, n);
             GGML_ASSERT(htp_kparams_solve(sess, node));
             ggml_hexagon_graph_append_opnode(sess, nodes, std::move(node));
+
+            it->second.n_tokens = std::max(it->second.n_tokens, ggml_hexagon_weight_mm_batch(n));
         }
 
         if (opt_opfusion) {
@@ -2919,6 +2941,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         sess->cached_n_nodes += nodes.size();
     }
     it->second.last_use = ++sess->cached_use_count;
+
+    // The weights are read once per graph, so decoding a single token waits for DDR. Larger batches are limited by compute
+    // and keep the full clocks.
+    // Graphs without weight matmuls (scheduler splits) keep the hint of the graph before them.
+    if (it->second.n_tokens > 0) {
+        sess->mem_bound = it->second.n_tokens == 1;
+    }
 
     for (const auto & node : it->second.nodes) {
         sess->enqueue_op(node);

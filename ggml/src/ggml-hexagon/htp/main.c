@@ -435,9 +435,61 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
         .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
         .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
     },
+    // starts as BURST, see set_mem_bound_clocks()
+    [HTP_POWER_MODE_ADAPTIVE] = {
+        .dcvs_enable        = FALSE,
+        .bus_min_corner     = HAP_DCVS_VCORNER_MAX,
+        .bus_max_corner     = HAP_DCVS_VCORNER_MAX,
+        .bus_target_corner  = HAP_DCVS_VCORNER_MAX,
+        .core_min_corner    = HAP_DCVS_VCORNER_MAX,
+        .core_max_corner    = HAP_DCVS_VCORNER_MAX,
+        .core_target_corner = HAP_DCVS_VCORNER_MAX,
+        .sleep_disable      = TRUE,
+        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_MAX,
+        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_MAX,
+        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
+        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+    },
 };
 
 #undef HTP_POWER_PROFILE_ENTRY
+
+// Lower or restore the core and HMX clocks. The bus vote stays at MAX: memory-bound opbatches wait for DDR, so a slower
+// core costs little throughput, while a slower bus costs it one for one.
+static void set_mem_bound_clocks(struct htp_context * ctx, bool low) {
+    if (!ctx->clk_adaptive || ctx->clk_low == low) {
+        return;
+    }
+    ctx->clk_low = low;
+
+    HAP_power_request_t request;
+    int err;
+
+    const uint32_t core = low ? HAP_DCVS_VCORNER_SVS_PLUS : HAP_DCVS_VCORNER_MAX;
+    memset(&request, 0, sizeof(request));
+    request.type                              = HAP_power_set_DCVS_v3;
+    request.dcvs_v3.set_core_params           = TRUE;
+    request.dcvs_v3.core_params.min_corner    = core;
+    request.dcvs_v3.core_params.max_corner    = core;
+    request.dcvs_v3.core_params.target_corner = core;
+    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        FARF(ERROR, "failed to set the core clock : 0x%08x", (unsigned) err);
+    }
+
+#if __HVX_ARCH__ >= 75
+    const uint32_t hmx = low ? HAP_DCVS_EXP_VCORNER_SVS_L1 : HAP_DCVS_EXP_VCORNER_MAX;
+    memset(&request, 0, sizeof(request));
+    request.type                 = HAP_power_set_HMX_v2;
+    request.hmx_v2.set_clock     = TRUE;
+    request.hmx_v2.target_corner = hmx;
+    request.hmx_v2.min_corner    = hmx;
+    request.hmx_v2.max_corner    = hmx;
+    request.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
+    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        FARF(ERROR, "failed to set the HMX clock : 0x%08x", (unsigned) err);
+    }
+#endif
+}
 
 AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
     struct htp_handle * h = (struct htp_handle *) handle;
@@ -668,6 +720,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
 #endif
+
+    ctx->clk_adaptive = power_mode == HTP_POWER_MODE_ADAPTIVE;
+    ctx->clk_low      = false;
 
     ctx->n_threads = n_threads;
     ctx->n_hvx     = n_hvx;
@@ -1353,6 +1408,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %u t-size %u o-size %u", (unsigned long long) req->seq,
             n_bufs, n_tens, n_ops, req->n_traces, dbuf->size, b_size, t_size, o_size);
+
+    set_mem_bound_clocks(ctx, (req->flags & HTP_OPBATCH_MEM_BOUND) != 0);
 
     // Setup descriptor pointers
     ctx->shm.fd   = dbuf->fd;

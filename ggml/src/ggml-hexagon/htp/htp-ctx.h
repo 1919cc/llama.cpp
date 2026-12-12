@@ -87,6 +87,8 @@ struct htp_context {
 
     bool                   hmx_enabled;
     bool                   etm;
+    bool                   clk_adaptive;   // HTP_POWER_MODE_ADAPTIVE
+    bool                   clk_low;        // current core/HMX clock vote
     uint32_t               profiler;
 
     uint8_t *              vtcm_base;

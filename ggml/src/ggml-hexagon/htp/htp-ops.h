@@ -246,6 +246,7 @@ enum htp_power_mode {
     HTP_POWER_MODE_HIGH_PERFORMANCE           = 5,
     HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE = 6,
     HTP_POWER_MODE_BURST                      = 7,
+    HTP_POWER_MODE_ADAPTIVE                   = 8, // burst, with the core/HMX clocks lowered for memory-bound opbatches
 
     HTP_POWER_MODE_COUNT
 };
@@ -297,12 +298,17 @@ struct htp_prof_desc {
     uint32_t pmu[HTP_PROF_PMU_NCNT]; // PMU counters
 };
 
+// htp_opbatch_req.flags
+#define HTP_OPBATCH_MEM_BOUND (1u << 0) // limited by memory bandwidth, not by compute (e.g. single-token decode)
+
 struct htp_opbatch_req {
     uint64_t seq;         // Sequence number
     uint32_t n_bufs;      // Number of buffers
     uint32_t n_tensors;   // Number of tensors
     uint32_t n_ops;       // Number of ops
     uint32_t n_traces;    // Number of trace descriptors per thread
+    uint32_t flags;       // HTP_OPBATCH_...
+    uint32_t reserved;
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0
