@@ -3,63 +3,28 @@
 
 #include "hvx-base.h"
 
-// Approximates ln(x) element-wise for float vectors.
-// x must contain positive float elements.
-// Uses Abramowitz & Stegun polynomial approximation 4.1.44 for ln(1+y) over [0, 1].
+// Approximates ln(x) element-wise for positive float vectors.
+// Branchless range reduction to m in [2/3, 4/3) gives symmetric f = m - 1 in [-1/3, 1/3),
+// allowing a degree-6 minimax polynomial (max poly err ~2.1e-6 vs 3e-5 for A&S 4.1.44 on [0, 1)).
 static inline HVX_Vector hvx_vec_log_f32(HVX_Vector x) {
-    // x = m * 2^e, where m in [1, 2)
-    HVX_Vector biased_e = Q6_Vuw_vlsr_VuwR(x, 23);
-    HVX_Vector e_int = Q6_Vw_vsub_VwVw(biased_e, Q6_V_vsplat_R(127));
-    HVX_Vector e_float = Q6_Vsf_equals_Vw(e_int);
+    const HVX_Vector off   = Q6_V_vsplat_R(0x3F2AAAAB); // 2/3
+    const HVX_Vector mmask = Q6_V_vsplat_R(0x007FFFFF);
+    const HVX_Vector v_one = Q6_V_vsplat_R(0x3F800000);
+    const HVX_Vector ln2   = Q6_V_vsplat_R(0x3F317218);
 
-    // Extract mantissa and set exponent to 127 (which represents float value in [1.0, 2.0))
-    HVX_Vector mant_mask = Q6_V_vsplat_R(0x007FFFFF);
-    HVX_Vector exp_127 = Q6_V_vsplat_R(0x3F800000);
-    HVX_Vector m = Q6_V_vor_VV(Q6_V_vand_VV(x, mant_mask), exp_127);
+    HVX_Vector x_adj = Q6_Vw_vsub_VwVw(x, off);
+    HVX_Vector e_flt = Q6_Vsf_equals_Vw(Q6_Vw_vasr_VwR(x_adj, 23));
+    HVX_Vector m     = Q6_Vw_vadd_VwVw(Q6_V_vand_VV(x_adj, mmask), off);
+    HVX_Vector f     = hvx_vec_sub_f32_f32(m, v_one);
 
-    // y = m - 1.0f, y in [0, 1)
-    HVX_Vector y = hvx_vec_sub_f32_f32(m, hvx_vec_splat_f32(1.0f));
+    HVX_Vector p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_vsplat_R(0xBE4C6540), f), Q6_V_vsplat_R(0x3E67C023));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0xBE7D8E55));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0x3EAA2126));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0xBF000311));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), v_one);
+    p = hvx_vec_mul_f32_f32(p, f);
 
-    // Abramowitz & Stegun 4.1.44 polynomial approximation of ln(1+y)
-    HVX_Vector c;
-    HVX_Vector res;
-
-    c   = hvx_vec_splat_f32(-0.0064535442f);
-    res = hvx_vec_mul_f32_f32(y, c);
-
-    c   = hvx_vec_splat_f32(0.0360884937f);
-    res = hvx_vec_add_f32_f32(res, c);
-    res = hvx_vec_mul_f32_f32(y, res);
-
-    c   = hvx_vec_splat_f32(-0.0953293897f);
-    res = hvx_vec_add_f32_f32(res, c);
-    res = hvx_vec_mul_f32_f32(y, res);
-
-    c   = hvx_vec_splat_f32(0.1676540711f);
-    res = hvx_vec_add_f32_f32(res, c);
-    res = hvx_vec_mul_f32_f32(y, res);
-
-    c   = hvx_vec_splat_f32(-0.2407338084f);
-    res = hvx_vec_add_f32_f32(res, c);
-    res = hvx_vec_mul_f32_f32(y, res);
-
-    c   = hvx_vec_splat_f32(0.3317990258f);
-    res = hvx_vec_add_f32_f32(res, c);
-    res = hvx_vec_mul_f32_f32(y, res);
-
-    c   = hvx_vec_splat_f32(-0.4998741238f);
-    res = hvx_vec_add_f32_f32(res, c);
-    res = hvx_vec_mul_f32_f32(y, res);
-
-    c   = hvx_vec_splat_f32(0.9999964239f);
-    res = hvx_vec_add_f32_f32(res, c);
-    res = hvx_vec_mul_f32_f32(y, res);
-
-    // ln(x) = e * ln(2) + ln(1+y)
-    HVX_Vector ln2 = hvx_vec_splat_f32(0.69314718056f);
-    HVX_Vector term_e = hvx_vec_mul_f32_f32(e_float, ln2);
-
-    return hvx_vec_add_f32_f32(term_e, res);
+    return hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(e_flt, ln2), p);
 }
 
 static inline void hvx_log_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
