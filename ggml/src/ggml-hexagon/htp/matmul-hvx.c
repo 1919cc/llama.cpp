@@ -13,6 +13,11 @@
     htp_matmul_tensors_preamble;
 
 
+typedef void (*hvx_tiled_vec_dot_32xn_fn_t)(const uint32_t n, uint8_t * restrict s,
+     const void * restrict vx,
+     const uint8_t * restrict vy, size_t vy_stride, uint32_t valid_rows,
+     const void * restrict sz, hvx_tiled_store_row_fn_t store_row);
+
 struct htp_mm_context {
     const char * type;
     struct htp_ops_context * octx;
@@ -50,6 +55,12 @@ struct htp_mm_context {
          const void * restrict vx,
          const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
          const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row);
+
+    // 3 and 4 act rows per weight pass, rows vy_stride apart, dst rows 128 bytes apart (NULL if the type has none)
+    hvx_tiled_vec_dot_32xn_fn_t vec_dot_32x3;
+    hvx_tiled_vec_dot_32xn_fn_t vec_dot_32x4;
+    hvx_tiled_vec_dot_32xn_fn_t vec_dot_32x3_nx[HTP_OP_MAX_OUTPUTS];
+    hvx_tiled_vec_dot_32xn_fn_t vec_dot_32x4_nx[HTP_OP_MAX_OUTPUTS];
 
     hvx_tiled_store_row_fn_t store_row;
     hvx_flat_store_1x1_fn_t  flat_store_1x1;
@@ -161,6 +172,17 @@ static inline void hvx_mm_2d_tiled_compute_rows(
                                    dst_buf + (size_t) (r + 2) * 128, dst_buf + (size_t) (r + 3) * 128,
                                    w_tile, a0, a1, a2, a3, valid_rows, w_scale_ptr, mmctx->store_row);
         }
+    }
+    if (mmctx->vec_dot_32x4) {
+        for (; r + 3 < m_cnt; r += 4) {
+            mmctx->vec_dot_32x4(ne10, dst_buf + (size_t) r * 128, w_tile, act_data + (size_t) (m_start + r) * act_stride,
+                                act_stride, valid_rows, w_scale_ptr, mmctx->store_row);
+        }
+    }
+    if (mmctx->vec_dot_32x3 && m_cnt - r == 3) {
+        mmctx->vec_dot_32x3(ne10, dst_buf + (size_t) r * 128, w_tile, act_data + (size_t) (m_start + r) * act_stride,
+                            act_stride, valid_rows, w_scale_ptr, mmctx->store_row);
+        r += 3;
     }
     for (; r + 1 < m_cnt; r += 2) {
         const uint8_t * restrict act_col0 = act_data + (size_t) (m_start + r + 0) * act_stride;
@@ -586,6 +608,17 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
                 uint32_t r = 0;
+                if (mmctx->vec_dot_32x4_nx[widx]) {
+                    for (; r + 3 < act_nrows; r += 4) {
+                        mmctx->vec_dot_32x4_nx[widx](ne10, vtcm_dst_ptr + (size_t) r * 128, w_tile, act_data + (size_t) r * act_stride,
+                                                     act_stride, valid_rows, w_scale_ptr, store_row);
+                    }
+                }
+                if (mmctx->vec_dot_32x3_nx[widx] && act_nrows - r == 3) {
+                    mmctx->vec_dot_32x3_nx[widx](ne10, vtcm_dst_ptr + (size_t) r * 128, w_tile, act_data + (size_t) r * act_stride,
+                                                 act_stride, valid_rows, w_scale_ptr, store_row);
+                    r += 3;
+                }
                 for (; r + 1 < act_nrows; r += 2) {
                     const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (r + 0) * act_stride);
                     const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (r + 1) * act_stride);
@@ -2528,11 +2561,15 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
 }
 
 static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_data_type type) {
+    mmctx->vec_dot_32x3 = NULL;
+    mmctx->vec_dot_32x4 = NULL;
     switch (type) {
         case HTP_TYPE_Q4_0:
             mmctx->type         = "q4_0_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q4_0_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q4_0_32x2;
+            mmctx->vec_dot_32x3 = tiled_vec_dot_q4_0_32x3;
+            mmctx->vec_dot_32x4 = tiled_vec_dot_q4_0_32x4;
             return 0;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:
@@ -3320,6 +3357,8 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
         }
         mmctx->vec_dot_32x1_nx[p] = mmctx->vec_dot_32x1;
         mmctx->vec_dot_32x2_nx[p] = mmctx->vec_dot_32x2;
+        mmctx->vec_dot_32x3_nx[p] = mmctx->vec_dot_32x3;
+        mmctx->vec_dot_32x4_nx[p] = mmctx->vec_dot_32x4;
     }
 
     const uint32_t qk = HTP_MM_ACT_BLOCK_K;
