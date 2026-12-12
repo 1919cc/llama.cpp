@@ -591,12 +591,12 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                     const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (r + 1) * act_stride);
                     void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * 128;
                     void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * 128;
-                    mmctx->vec_dot_32x2(ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
+                    mmctx->vec_dot_32x2_nx[widx](ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
                 }
                 for (; r < act_nrows; ++r) {
                     const uint8_t * restrict act_col = (const uint8_t *) (act_data + r * act_stride);
                     void * dst_ptr = vtcm_dst_ptr + (size_t) r * 128;
-                    mmctx->vec_dot_32x1(ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, store_row);
+                    mmctx->vec_dot_32x1_nx[widx](ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, store_row);
                 }
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
 

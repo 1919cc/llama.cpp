@@ -10217,6 +10217,42 @@ struct test_mul_mat_fusion : public test_case {
     }
 };
 
+// Two projections of one input whose weights have different types, as in mixed-precision quants
+struct test_mul_mat_shared_input_mixed : public test_case {
+    const ggml_type type0;
+    const ggml_type type1;
+    const int64_t m; // input rows
+    const int64_t n;
+    const int64_t k;
+
+    test_mul_mat_shared_input_mixed(ggml_type type0, ggml_type type1, int64_t m, int64_t n, int64_t k)
+        : type0(type0), type1(type1), m(m), n(n), k(k) {}
+
+    std::string vars() override { return VARS_TO_STR5(type0, type1, m, n, k); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SHARED_INPUT_MIXED";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * w0  = ggml_new_tensor_2d(ctx, type0, k, n);
+        ggml_tensor * w1  = ggml_new_tensor_2d(ctx, type1, k, n);
+
+        ggml_tensor * out0 = ggml_mul_mat(ctx, w0, cur);
+        ggml_tensor * out1 = ggml_mul_mat(ctx, w1, cur);
+
+        ggml_tensor * out = ggml_concat(ctx, out0, out1, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Fused gate/up/GLU with GGML_PREC_Q8 on src1, e.g. a W4A16 NVFP4 checkpoint (W4A8, see test_mul_mat_w4a8)
 struct test_mul_mat_fusion_w4a8 : public test_mul_mat_fusion {
     using test_mul_mat_fusion::test_mul_mat_fusion;
@@ -16655,6 +16691,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_fusion_w4a4_req(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 13, 64, 4096, false, 1, 1, false, false, true, true, { 3, 2 }));
     // 8-bit src1 with 32-row tiles and the weight scale
     test_cases.emplace_back(new test_mul_mat_fusion_w4a8(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 13, 6170, 4096, false, 1, 1, false, false, false, true, { 1, 1 }));
+    // speculative decoding verifies a few rows at a time
+    for (int64_t m : {1, 2, 3, 4, 5, 7}) {
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 96, m, 1024, {1, 1}, {1, 1}));
+    }
+
     // BF16 input to MUL_MAT_ID: fused gate/up + GLU on MMVF (BF16 experts with more than 512 rows) and on MMQ (broadcast input)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16,   GGML_GLU_OP_SWIGLU,         1,  1024,  256, true, 16, 8, false, false, true, false, { 1, 1 }, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17,  5120,  256, true, 16, 8, true,  false, true, false, { 4, 2 }, false, GGML_TYPE_BF16));
