@@ -76,7 +76,28 @@ struct htp_softmax_context {
     float    slopes[512] __attribute__((aligned(128)));
 };
 
-typedef void (*softmax_prep_fn_t)(
+static inline HVX_Vector softmax_mul_f32(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vmpy_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+#endif
+}
+
+static inline HVX_Vector softmax_sub_f32(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vsub_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, b));
+#endif
+}
+
+static inline HVX_Vector softmax_max_tail(HVX_Vector cur_max, HVX_Vector v, int nloe, HVX_Vector neg_inf) {
+    HVX_VectorPred q_mask = Q6_Q_vsetq_R(nloe * sizeof(float));
+    return Q6_Vsf_vmax_VsfVsf(cur_max, Q6_V_vmux_QVV(q_mask, v, neg_inf));
+}
+
+typedef HVX_Vector (*softmax_prep_fn_t)(
     void * restrict dst,
     const void * restrict src0,
     const void * restrict mask,
@@ -85,20 +106,7 @@ typedef void (*softmax_prep_fn_t)(
     float slope
 );
 
-static __attribute__((noinline)) void hvx_fast_softmax_prep_nomask(
-    void * restrict dst,
-    const void * restrict src0,
-    const void * restrict mask,
-    uint32_t ne00,
-    float scale,
-    float slope
-) {
-    (void) mask;
-    (void) slope;
-    hvx_scale_f32((uint8_t *) dst, (const uint8_t *) src0, ne00, scale);
-}
-
-static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_nomask(
+static __attribute__((noinline)) HVX_Vector hvx_fast_softmax_prep_nomask(
     void * restrict dst,
     const void * restrict src0,
     const void * restrict mask,
@@ -111,7 +119,59 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_nomask(
     const HVX_Vector * restrict v_src = (const HVX_Vector *) src0;
     HVX_Vector * restrict v_dst       = (HVX_Vector *) dst;
 
-    HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
+    const HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
+    const HVX_Vector neg_inf   = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector max0            = neg_inf;
+    HVX_Vector max1            = neg_inf;
+
+    const int nvec = (int) ne00 / VLEN_FP32;
+    const int nloe = (int) ne00 % VLEN_FP32;
+    const int n2   = nvec >> 1;
+
+    _Pragma("clang loop unroll(disable)")
+    for (int k = 0; k < n2; k++) {
+        HVX_Vector v0    = softmax_mul_f32(v_src[2 * k + 0], scale_vec);
+        HVX_Vector v1    = softmax_mul_f32(v_src[2 * k + 1], scale_vec);
+        v_dst[2 * k + 0] = v0;
+        v_dst[2 * k + 1] = v1;
+        max0             = Q6_Vsf_vmax_VsfVsf(max0, v0);
+        max1             = Q6_Vsf_vmax_VsfVsf(max1, v1);
+    }
+
+    if (nvec & 1) {
+        HVX_Vector v0   = softmax_mul_f32(v_src[nvec - 1], scale_vec);
+        v_dst[nvec - 1] = v0;
+        max0            = Q6_Vsf_vmax_VsfVsf(max0, v0);
+    }
+
+    max0 = Q6_Vsf_vmax_VsfVsf(max0, max1);
+
+    if (nloe > 0) {
+        HVX_Vector v0 = softmax_mul_f32(v_src[nvec], scale_vec);
+        hvx_vec_store_a(&v_dst[nvec], nloe * sizeof(float), v0);
+        max0 = softmax_max_tail(max0, v0, nloe, neg_inf);
+    }
+
+    return hvx_vec_reduce_max_f32(max0);
+}
+
+static __attribute__((noinline)) HVX_Vector hvx_fast_softmax_prep_src16_nomask(
+    void * restrict dst,
+    const void * restrict src0,
+    const void * restrict mask,
+    uint32_t ne00,
+    float scale,
+    float slope
+) {
+    (void) mask;
+    (void) slope;
+    const HVX_Vector * restrict v_src = (const HVX_Vector *) src0;
+    HVX_Vector * restrict v_dst       = (HVX_Vector *) dst;
+
+    const HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
+    const HVX_Vector neg_inf   = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector max0            = neg_inf;
+    HVX_Vector max1            = neg_inf;
 
     const int nvec_64 = (int) ne00 / VLEN_FP16;
     const int nloe_64 = (int) ne00 % VLEN_FP16;
@@ -119,32 +179,40 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_nomask(
     #pragma unroll(2)
     for (int i = 0; i < nvec_64; i++) {
         HVX_VectorPair p = hvx_vec_f16_to_f32(v_src[i]);
-        HVX_Vector s0 = Q6_V_lo_W(p);
-        HVX_Vector s1 = Q6_V_hi_W(p);
+        HVX_Vector v0    = softmax_mul_f32(Q6_V_lo_W(p), scale_vec);
+        HVX_Vector v1    = softmax_mul_f32(Q6_V_hi_W(p), scale_vec);
 
-        v_dst[2 * i]     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec));
-        v_dst[2 * i + 1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec));
+        v_dst[2 * i]     = v0;
+        v_dst[2 * i + 1] = v1;
+        max0             = Q6_Vsf_vmax_VsfVsf(max0, v0);
+        max1             = Q6_Vsf_vmax_VsfVsf(max1, v1);
     }
+
+    max0 = Q6_Vsf_vmax_VsfVsf(max0, max1);
 
     if (nloe_64 > 0) {
         HVX_VectorPair p = hvx_vec_f16_to_f32(v_src[nvec_64]);
-        HVX_Vector s0 = Q6_V_lo_W(p);
-        HVX_Vector v0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec));
+        HVX_Vector v0    = softmax_mul_f32(Q6_V_lo_W(p), scale_vec);
 
-        if (nloe_64 <= VLEN_FP32) {
+        if (nloe_64 < VLEN_FP32) {
             hvx_vec_store_a(&v_dst[2 * nvec_64], nloe_64 * sizeof(float), v0);
+            max0 = softmax_max_tail(max0, v0, nloe_64, neg_inf);
         } else {
             v_dst[2 * nvec_64] = v0;
+            max0               = Q6_Vsf_vmax_VsfVsf(max0, v0);
 
-            HVX_Vector s1 = Q6_V_hi_W(p);
-            HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec));
-
-            hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), v1);
+            if (nloe_64 > VLEN_FP32) {
+                HVX_Vector v1 = softmax_mul_f32(Q6_V_hi_W(p), scale_vec);
+                hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), v1);
+                max0 = softmax_max_tail(max0, v1, nloe_64 - VLEN_FP32, neg_inf);
+            }
         }
     }
+
+    return hvx_vec_reduce_max_f32(max0);
 }
 
-static __attribute__((noinline)) void hvx_fast_softmax_prep_f16(
+static __attribute__((noinline)) HVX_Vector hvx_fast_softmax_prep_f16(
     void * restrict dst,
     const void * restrict src0,
     const void * restrict mask,
@@ -156,8 +224,11 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_f16(
     HVX_Vector * restrict v_dst        = (HVX_Vector *) dst;
     const HVX_Vector * restrict v_mask = (const HVX_Vector *) mask;
 
-    HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
-    HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
+    const HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector neg_inf   = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector max0            = neg_inf;
+    HVX_Vector max1            = neg_inf;
 
     const int nvec_64 = (int) ne00 / VLEN_FP16;
     const int nloe_64 = (int) ne00 % VLEN_FP16;
@@ -165,41 +236,50 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_f16(
     #pragma unroll(2)
     for (int i = 0; i < nvec_64; i++) {
         HVX_VectorPair p = hvx_vec_f16_to_f32(v_mask[i]);
-        HVX_Vector m0 = Q6_V_lo_W(p);
-        HVX_Vector m1 = Q6_V_hi_W(p);
+        HVX_Vector m0    = Q6_V_lo_W(p);
+        HVX_Vector m1    = Q6_V_hi_W(p);
 
         HVX_Vector s0 = v_src[2 * i];
         HVX_Vector s1 = v_src[2 * i + 1];
 
-        HVX_Vector v0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec));
-        HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec));
+        HVX_Vector v0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec)));
+        HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec)));
 
-        v_dst[2 * i]     = Q6_Vsf_equals_Vqf32(v0);
-        v_dst[2 * i + 1] = Q6_Vsf_equals_Vqf32(v1);
+        v_dst[2 * i]     = v0;
+        v_dst[2 * i + 1] = v1;
+        max0             = Q6_Vsf_vmax_VsfVsf(max0, v0);
+        max1             = Q6_Vsf_vmax_VsfVsf(max1, v1);
     }
+
+    max0 = Q6_Vsf_vmax_VsfVsf(max0, max1);
 
     if (nloe_64 > 0) {
         HVX_VectorPair p = hvx_vec_f16_to_f32(v_mask[nvec_64]);
-        HVX_Vector m0 = Q6_V_lo_W(p);
+        HVX_Vector m0    = Q6_V_lo_W(p);
+        HVX_Vector s0    = v_src[2 * nvec_64];
+        HVX_Vector v0    = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec)));
 
-        HVX_Vector s0 = v_src[2 * nvec_64];
-        HVX_Vector v0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec));
-
-        if (nloe_64 <= VLEN_FP32) {
-            hvx_vec_store_a(&v_dst[2 * nvec_64], nloe_64 * sizeof(float), Q6_Vsf_equals_Vqf32(v0));
+        if (nloe_64 < VLEN_FP32) {
+            hvx_vec_store_a(&v_dst[2 * nvec_64], nloe_64 * sizeof(float), v0);
+            max0 = softmax_max_tail(max0, v0, nloe_64, neg_inf);
         } else {
-            v_dst[2 * nvec_64] = Q6_Vsf_equals_Vqf32(v0);
+            v_dst[2 * nvec_64] = v0;
+            max0               = Q6_Vsf_vmax_VsfVsf(max0, v0);
 
-            HVX_Vector m1 = Q6_V_hi_W(p);
-            HVX_Vector s1 = v_src[2 * nvec_64 + 1];
-            HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec));
-
-            hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), Q6_Vsf_equals_Vqf32(v1));
+            if (nloe_64 > VLEN_FP32) {
+                HVX_Vector m1 = Q6_V_hi_W(p);
+                HVX_Vector s1 = v_src[2 * nvec_64 + 1];
+                HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec)));
+                hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), v1);
+                max0 = softmax_max_tail(max0, v1, nloe_64 - VLEN_FP32, neg_inf);
+            }
         }
     }
+
+    return hvx_vec_reduce_max_f32(max0);
 }
 
-static __attribute__((noinline)) void hvx_fast_softmax_prep_f32(
+static __attribute__((noinline)) HVX_Vector hvx_fast_softmax_prep_f32(
     void * restrict dst,
     const void * restrict src0,
     const void * restrict mask,
@@ -211,37 +291,49 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_f32(
     HVX_Vector * restrict v_dst        = (HVX_Vector *) dst;
     const HVX_Vector * restrict v_mask = (const HVX_Vector *) mask;
 
-    HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
-    HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
+    const HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector neg_inf   = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector max0            = neg_inf;
+    HVX_Vector max1            = neg_inf;
 
     const int nvec = (int) ne00 / VLEN_FP32;
     const int nloe = (int) ne00 % VLEN_FP32;
+    const int n2   = nvec >> 1;
 
-    #pragma unroll(4)
-    for (int i = 0; i < nvec; i++) {
-        HVX_Vector v1 = v_src[i];
-        HVX_Vector v3 = v_mask[i];
+    _Pragma("clang loop unroll(disable)")
+    for (int k = 0; k < n2; k++) {
+        HVX_Vector v0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(v_src[2 * k + 0], scale_vec), Q6_Vqf32_vmpy_VsfVsf(v_mask[2 * k + 0], slope_vec)));
+        HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(v_src[2 * k + 1], scale_vec), Q6_Vqf32_vmpy_VsfVsf(v_mask[2 * k + 1], slope_vec)));
 
-        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, scale_vec);
-        HVX_Vector v4 = Q6_Vqf32_vmpy_VsfVsf(v3, slope_vec);
-        HVX_Vector v5 = Q6_Vqf32_vadd_Vqf32Vqf32(v2, v4);
-
-        v_dst[i] = Q6_Vsf_equals_Vqf32(v5);
+        v_dst[2 * k + 0] = v0;
+        v_dst[2 * k + 1] = v1;
+        max0             = Q6_Vsf_vmax_VsfVsf(max0, v0);
+        max1             = Q6_Vsf_vmax_VsfVsf(max1, v1);
     }
+
+    if (nvec & 1) {
+        HVX_Vector v0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(v_src[nvec - 1], scale_vec), Q6_Vqf32_vmpy_VsfVsf(v_mask[nvec - 1], slope_vec)));
+        v_dst[nvec - 1] = v0;
+        max0            = Q6_Vsf_vmax_VsfVsf(max0, v0);
+    }
+
+    max0 = Q6_Vsf_vmax_VsfVsf(max0, max1);
 
     if (nloe > 0) {
-        HVX_Vector v1 = v_src[nvec];
-        HVX_Vector v3 = v_mask[nvec];
-
-        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, scale_vec);
-        HVX_Vector v4 = Q6_Vqf32_vmpy_VsfVsf(v3, slope_vec);
-        HVX_Vector v5 = Q6_Vqf32_vadd_Vqf32Vqf32(v2, v4);
-
-        hvx_vec_store_a(&v_dst[nvec], nloe * sizeof(float), Q6_Vsf_equals_Vqf32(v5));
+        HVX_Vector v0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(v_src[nvec], scale_vec), Q6_Vqf32_vmpy_VsfVsf(v_mask[nvec], slope_vec)));
+        hvx_vec_store_a(&v_dst[nvec], nloe * sizeof(float), v0);
+        max0 = softmax_max_tail(max0, v0, nloe, neg_inf);
     }
+
+    return hvx_vec_reduce_max_f32(max0);
 }
 
-static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_mask_f16(
+static __attribute__((noinline)) HVX_Vector hvx_fast_softmax_prep_src16_mask_f16(
     void * restrict dst,
     const void * restrict src0,
     const void * restrict mask,
@@ -253,8 +345,11 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_mask_f16(
     HVX_Vector * restrict v_dst        = (HVX_Vector *) dst;
     const HVX_Vector * restrict v_mask = (const HVX_Vector *) mask;
 
-    HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
-    HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
+    const HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector neg_inf   = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector max0            = neg_inf;
+    HVX_Vector max1            = neg_inf;
 
     const int nvec_64 = (int) ne00 / VLEN_FP16;
     const int nloe_64 = (int) ne00 % VLEN_FP16;
@@ -262,44 +357,50 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_mask_f16(
     #pragma unroll(2)
     for (int i = 0; i < nvec_64; i++) {
         HVX_VectorPair ps = hvx_vec_f16_to_f32(v_src[i]);
-        HVX_Vector s0 = Q6_V_lo_W(ps);
-        HVX_Vector s1 = Q6_V_hi_W(ps);
+        HVX_Vector s0     = Q6_V_lo_W(ps);
+        HVX_Vector s1     = Q6_V_hi_W(ps);
 
         HVX_VectorPair pm = hvx_vec_f16_to_f32(v_mask[i]);
-        HVX_Vector m0 = Q6_V_lo_W(pm);
-        HVX_Vector m1 = Q6_V_hi_W(pm);
+        HVX_Vector m0     = Q6_V_lo_W(pm);
+        HVX_Vector m1     = Q6_V_hi_W(pm);
 
-        HVX_Vector v0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec));
-        HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec));
+        HVX_Vector v0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec)));
+        HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec)));
 
-        v_dst[2 * i]     = Q6_Vsf_equals_Vqf32(v0);
-        v_dst[2 * i + 1] = Q6_Vsf_equals_Vqf32(v1);
+        v_dst[2 * i]     = v0;
+        v_dst[2 * i + 1] = v1;
+        max0             = Q6_Vsf_vmax_VsfVsf(max0, v0);
+        max1             = Q6_Vsf_vmax_VsfVsf(max1, v1);
     }
+
+    max0 = Q6_Vsf_vmax_VsfVsf(max0, max1);
 
     if (nloe_64 > 0) {
         HVX_VectorPair ps = hvx_vec_f16_to_f32(v_src[nvec_64]);
-        HVX_Vector s0 = Q6_V_lo_W(ps);
-
         HVX_VectorPair pm = hvx_vec_f16_to_f32(v_mask[nvec_64]);
-        HVX_Vector m0 = Q6_V_lo_W(pm);
+        HVX_Vector v0     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(ps), scale_vec), Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(pm), slope_vec)));
 
-        HVX_Vector v0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec));
-
-        if (nloe_64 <= VLEN_FP32) {
-            hvx_vec_store_a(&v_dst[2 * nvec_64], nloe_64 * sizeof(float), Q6_Vsf_equals_Vqf32(v0));
+        if (nloe_64 < VLEN_FP32) {
+            hvx_vec_store_a(&v_dst[2 * nvec_64], nloe_64 * sizeof(float), v0);
+            max0 = softmax_max_tail(max0, v0, nloe_64, neg_inf);
         } else {
-            v_dst[2 * nvec_64] = Q6_Vsf_equals_Vqf32(v0);
+            v_dst[2 * nvec_64] = v0;
+            max0               = Q6_Vsf_vmax_VsfVsf(max0, v0);
 
-            HVX_Vector s1 = Q6_V_hi_W(ps);
-            HVX_Vector m1 = Q6_V_hi_W(pm);
-            HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec));
-
-            hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), Q6_Vsf_equals_Vqf32(v1));
+            if (nloe_64 > VLEN_FP32) {
+                HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(ps), scale_vec), Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(pm), slope_vec)));
+                hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), v1);
+                max0 = softmax_max_tail(max0, v1, nloe_64 - VLEN_FP32, neg_inf);
+            }
         }
     }
+
+    return hvx_vec_reduce_max_f32(max0);
 }
 
-static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_mask_f32(
+static __attribute__((noinline)) HVX_Vector hvx_fast_softmax_prep_src16_mask_f32(
     void * restrict dst,
     const void * restrict src0,
     const void * restrict mask,
@@ -311,8 +412,11 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_mask_f32(
     HVX_Vector * restrict v_dst        = (HVX_Vector *) dst;
     const HVX_Vector * restrict v_mask = (const HVX_Vector *) mask;
 
-    HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
-    HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector scale_vec = hvx_vec_splat_f32(scale);
+    const HVX_Vector slope_vec = hvx_vec_splat_f32(slope);
+    const HVX_Vector neg_inf   = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector max0            = neg_inf;
+    HVX_Vector max1            = neg_inf;
 
     const int nvec_64 = (int) ne00 / VLEN_FP16;
     const int nloe_64 = (int) ne00 % VLEN_FP16;
@@ -320,52 +424,106 @@ static __attribute__((noinline)) void hvx_fast_softmax_prep_src16_mask_f32(
     #pragma unroll(2)
     for (int i = 0; i < nvec_64; i++) {
         HVX_VectorPair ps = hvx_vec_f16_to_f32(v_src[i]);
-        HVX_Vector s0 = Q6_V_lo_W(ps);
-        HVX_Vector s1 = Q6_V_hi_W(ps);
+        HVX_Vector s0     = Q6_V_lo_W(ps);
+        HVX_Vector s1     = Q6_V_hi_W(ps);
 
         HVX_Vector m0 = v_mask[2 * i];
         HVX_Vector m1 = v_mask[2 * i + 1];
 
-        HVX_Vector v0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec));
-        HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec));
+        HVX_Vector v0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec)));
+        HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec)));
 
-        v_dst[2 * i]     = Q6_Vsf_equals_Vqf32(v0);
-        v_dst[2 * i + 1] = Q6_Vsf_equals_Vqf32(v1);
+        v_dst[2 * i]     = v0;
+        v_dst[2 * i + 1] = v1;
+        max0             = Q6_Vsf_vmax_VsfVsf(max0, v0);
+        max1             = Q6_Vsf_vmax_VsfVsf(max1, v1);
     }
+
+    max0 = Q6_Vsf_vmax_VsfVsf(max0, max1);
 
     if (nloe_64 > 0) {
         HVX_VectorPair ps = hvx_vec_f16_to_f32(v_src[nvec_64]);
-        HVX_Vector s0 = Q6_V_lo_W(ps);
-        HVX_Vector m0 = v_mask[2 * nvec_64];
-        HVX_Vector v0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec));
+        HVX_Vector m0     = v_mask[2 * nvec_64];
+        HVX_Vector v0     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(ps), scale_vec), Q6_Vqf32_vmpy_VsfVsf(m0, slope_vec)));
 
-        if (nloe_64 <= VLEN_FP32) {
-            hvx_vec_store_a(&v_dst[2 * nvec_64], nloe_64 * sizeof(float), Q6_Vsf_equals_Vqf32(v0));
+        if (nloe_64 < VLEN_FP32) {
+            hvx_vec_store_a(&v_dst[2 * nvec_64], nloe_64 * sizeof(float), v0);
+            max0 = softmax_max_tail(max0, v0, nloe_64, neg_inf);
         } else {
-            v_dst[2 * nvec_64] = Q6_Vsf_equals_Vqf32(v0);
+            v_dst[2 * nvec_64] = v0;
+            max0               = Q6_Vsf_vmax_VsfVsf(max0, v0);
 
-            HVX_Vector s1 = Q6_V_hi_W(ps);
-            HVX_Vector m1 = v_mask[2 * nvec_64 + 1];
-            HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec));
-
-            hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), Q6_Vsf_equals_Vqf32(v1));
+            if (nloe_64 > VLEN_FP32) {
+                HVX_Vector m1 = v_mask[2 * nvec_64 + 1];
+                HVX_Vector v1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(ps), scale_vec), Q6_Vqf32_vmpy_VsfVsf(m1, slope_vec)));
+                hvx_vec_store_a(&v_dst[2 * nvec_64 + 1], (nloe_64 - VLEN_FP32) * sizeof(float), v1);
+                max0 = softmax_max_tail(max0, v1, nloe_64 - VLEN_FP32, neg_inf);
+            }
         }
     }
+
+    return hvx_vec_reduce_max_f32(max0);
 }
 
 typedef void (*softmax_fn_t)(
     uint8_t * restrict work,
     uint8_t * restrict dst,
     const int num_elems,
-    const float * restrict sink_ptr
+    const float * restrict sink_ptr,
+    HVX_Vector max_vec
 );
+
+static __attribute__((noinline)) HVX_Vector hvx_softmax_exp_sum_f32(
+    HVX_Vector * restrict v_work,
+    const int num_elems,
+    HVX_Vector max_vec
+) {
+    const int nvec = num_elems / VLEN_FP32;
+    const int nloe = num_elems % VLEN_FP32;
+    const int n2   = nvec >> 1;
+
+    HVX_Vector sum0 = Q6_V_vzero();
+    HVX_Vector sum1 = Q6_V_vzero();
+
+    _Pragma("clang loop unroll(disable)")
+    for (int k = 0; k < n2; k++) {
+        HVX_Vector e0     = hvx_vec_exp_f32(softmax_sub_f32(v_work[2 * k + 0], max_vec));
+        HVX_Vector e1     = hvx_vec_exp_f32(softmax_sub_f32(v_work[2 * k + 1], max_vec));
+        sum0              = Q6_Vqf32_vadd_Vqf32Vsf(sum0, e0);
+        sum1              = Q6_Vqf32_vadd_Vqf32Vsf(sum1, e1);
+        v_work[2 * k + 0] = e0;
+        v_work[2 * k + 1] = e1;
+    }
+
+    if (nvec & 1) {
+        HVX_Vector e0    = hvx_vec_exp_f32(softmax_sub_f32(v_work[nvec - 1], max_vec));
+        sum0             = Q6_Vqf32_vadd_Vqf32Vsf(sum0, e0);
+        v_work[nvec - 1] = e0;
+    }
+
+    HVX_Vector sum_vec = Q6_Vqf32_vadd_Vqf32Vqf32(sum0, sum1);
+
+    if (nloe > 0) {
+        HVX_VectorPred q_mask = Q6_Q_vsetq_R(nloe * sizeof(float));
+        HVX_Vector     v3     = hvx_vec_exp_f32(softmax_sub_f32(v_work[nvec], max_vec));
+        HVX_Vector     v3_pad = Q6_V_vmux_QVV(q_mask, v3, Q6_V_vzero());
+
+        sum_vec      = Q6_Vqf32_vadd_Vqf32Vsf(sum_vec, v3_pad);
+        v_work[nvec] = v3_pad;
+    }
+
+    return hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_vec));
+}
 
 #define DEFINE_HVX_FAST_SOFTMAX(SFX, HAS_SINK, DST_F16)                                                       \
 static __attribute__((noinline)) void hvx_fast_softmax_##SFX(                                                 \
     uint8_t * restrict work,                                                                                  \
     uint8_t * restrict dst,                                                                                   \
     const int num_elems,                                                                                      \
-    const float * restrict sink_ptr                                                                           \
+    const float * restrict sink_ptr,                                                                          \
+    HVX_Vector max_vec                                                                                        \
 ) {                                                                                                           \
     HVX_Vector * restrict v_work = (HVX_Vector *) work;                                                       \
     HVX_Vector * restrict v_dst  = (HVX_Vector *) dst;                                                        \
@@ -374,57 +532,17 @@ static __attribute__((noinline)) void hvx_fast_softmax_##SFX(                   
                                                                                                               \
     const int nvec = num_elems / VLEN_FP32;                                                                   \
     const int nloe = num_elems % VLEN_FP32;                                                                   \
+    const int n2   = nvec >> 1;                                                                               \
                                                                                                               \
-    HVX_Vector max_vec = hvx_vec_repl4(v_work[0]);                                                            \
-                                                                                                              \
-    _Pragma("unroll(2)")                                                                                      \
-    for (int i = 0; i < nvec; i++) {                                                                          \
-        HVX_Vector v1 = v_work[i];                                                                            \
-        max_vec       = Q6_Vsf_vmax_VsfVsf(max_vec, v1);                                                      \
-    }                                                                                                         \
-                                                                                                              \
-    if (nloe > 0) {                                                                                           \
-        HVX_VectorPred q_mask  = Q6_Q_vsetq_R(nloe * sizeof(float));                                          \
-        HVX_Vector     neg_inf = hvx_vec_splat_f32(-INFINITY);                                                \
-        HVX_Vector     v_tail  = Q6_V_vmux_QVV(q_mask, v_work[nvec], neg_inf);                                \
-        max_vec                = Q6_Vsf_vmax_VsfVsf(max_vec, v_tail);                                         \
-    }                                                                                                         \
-                                                                                                              \
-    max_vec = hvx_vec_reduce_max_f32(max_vec);                                                                \
     HVX_Vector sink_vec;                                                                                      \
     if (HAS_SINK) {                                                                                           \
         sink_vec = hvx_vec_repl4(hvx_vmemu(sink_ptr));                                                        \
         max_vec  = Q6_Vsf_vmax_VsfVsf(max_vec, sink_vec);                                                     \
     }                                                                                                         \
                                                                                                               \
-    HVX_Vector sum_vec = Q6_V_vsplat_R(0x00000000);                                                           \
-                                                                                                              \
-    _Pragma("nounroll")                                                                                       \
-    _Pragma("clang loop pipeline(disable)")                                                                   \
-    for (int i = 0; i < nvec; i++) {                                                                          \
-        HVX_Vector v1 = v_work[i];                                                                            \
-        HVX_Vector v2 = Q6_Vqf32_vsub_VsfVsf(v1, max_vec);                                                    \
-        HVX_Vector v3 = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));                                             \
-                                                                                                              \
-        sum_vec   = Q6_Vqf32_vadd_Vqf32Vsf(sum_vec, v3);                                                      \
-        v_work[i] = v3;                                                                                       \
-    }                                                                                                         \
-                                                                                                              \
-    if (nloe > 0) {                                                                                           \
-        HVX_VectorPred q_mask = Q6_Q_vsetq_R(nloe * sizeof(float));                                           \
-        HVX_Vector     v1     = v_work[nvec];                                                                 \
-        HVX_Vector     v2     = Q6_Vqf32_vsub_VsfVsf(v1, max_vec);                                            \
-        HVX_Vector     v3     = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));                                     \
-        HVX_Vector     v3_pad = Q6_V_vmux_QVV(q_mask, v3, Q6_V_vzero());                                      \
-                                                                                                              \
-        sum_vec      = Q6_Vqf32_vadd_Vqf32Vsf(sum_vec, v3_pad);                                               \
-        v_work[nvec] = v3_pad;                                                                                \
-    }                                                                                                         \
-                                                                                                              \
-    sum_vec = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_vec));                                           \
+    HVX_Vector sum_vec = hvx_softmax_exp_sum_f32(v_work, num_elems, max_vec);                                 \
     if (HAS_SINK) {                                                                                           \
-        HVX_Vector sink_sub = Q6_Vqf32_vsub_VsfVsf(sink_vec, max_vec);                                        \
-        HVX_Vector sink_exp = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(sink_sub));                                 \
+        HVX_Vector sink_exp = hvx_vec_exp_f32(softmax_sub_f32(sink_vec, max_vec));                            \
         sum_vec             = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum_vec, sink_exp));                   \
     }                                                                                                         \
                                                                                                               \
@@ -452,17 +570,18 @@ static __attribute__((noinline)) void hvx_fast_softmax_##SFX(                   
             hvx_vec_store_a(&v_dst[nvec_64], nloe_64 * sizeof(__fp16), d);                                    \
         }                                                                                                     \
     } else {                                                                                                  \
-        _Pragma("unroll(2)")                                                                                  \
-        for (int i = 0; i < nvec; i++) {                                                                      \
-            HVX_Vector v1 = v_work[i];                                                                        \
-            HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, scale_vec);                                              \
-            v_work[i]     = Q6_Vsf_equals_Vqf32(v2);                                                          \
+        _Pragma("clang loop unroll(disable)")                                                                 \
+        for (int k = 0; k < n2; k++) {                                                                        \
+            v_work[2 * k + 0] = softmax_mul_f32(v_work[2 * k + 0], scale_vec);                                \
+            v_work[2 * k + 1] = softmax_mul_f32(v_work[2 * k + 1], scale_vec);                                \
+        }                                                                                                     \
+                                                                                                              \
+        if (nvec & 1) {                                                                                       \
+            v_work[nvec - 1] = softmax_mul_f32(v_work[nvec - 1], scale_vec);                                  \
         }                                                                                                     \
                                                                                                               \
         if (nloe > 0) {                                                                                       \
-            HVX_Vector v1 = v_work[nvec];                                                                     \
-            HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, scale_vec);                                              \
-            hvx_vec_store_a(&v_work[nvec], nloe * sizeof(float), Q6_Vsf_equals_Vqf32(v2));                    \
+            hvx_vec_store_a(&v_work[nvec], nloe * sizeof(float), softmax_mul_f32(v_work[nvec], scale_vec));   \
         }                                                                                                     \
     }                                                                                                         \
 }
@@ -582,8 +701,8 @@ static void softmax_compute(void * ctx, const struct dma_pipe_task * task, void 
         }
     }
 
-    s->prep(w_spad, in_spad, NULL, s->ne00, s->scale, 1.0f);
-    s->softmax_fn((uint8_t *) w_spad, (uint8_t *) out_spad, s->ne00, s->sink_ptr);
+    HVX_Vector max_vec = s->prep(w_spad, in_spad, NULL, s->ne00, s->scale, 1.0f);
+    s->softmax_fn((uint8_t *) w_spad, (uint8_t *) out_spad, s->ne00, s->sink_ptr, max_vec);
 }
 
 static void softmax_compute_mask(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in0_spad, void * in1_spad) {
@@ -604,8 +723,8 @@ static void softmax_compute_mask(void * ctx, const struct dma_pipe_task * task, 
         }
     }
 
-    s->prep(w_spad, in0_spad, in1_spad, s->ne00, s->scale, s->slope);
-    s->softmax_fn((uint8_t *) w_spad, (uint8_t *) out_spad, s->ne00, s->sink_ptr);
+    HVX_Vector max_vec = s->prep(w_spad, in0_spad, in1_spad, s->ne00, s->scale, s->slope);
+    s->softmax_fn((uint8_t *) w_spad, (uint8_t *) out_spad, s->ne00, s->sink_ptr, max_vec);
 }
 
 static void softmax_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
