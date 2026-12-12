@@ -950,6 +950,71 @@ DEFINE_HMX_SIG_GLU_STORE(swiglu,      HMX_GLU_ARG_SWIGLU_F16,      HMX_GLU_ARG_S
 DEFINE_HMX_SIG_GLU_STORE(geglu,       HMX_GLU_ARG_GEGLU_F16,       HMX_GLU_ARG_GEGLU_F32)
 DEFINE_HMX_SIG_GLU_STORE(geglu_quick, HMX_GLU_ARG_GEGLU_QUICK_F16, HMX_GLU_ARG_GEGLU_QUICK_F32)
 
+static inline HVX_Vector hmx_glu_mul3_f16(HVX_Vector g, HVX_Vector sig, HVX_Vector u) {
+#if __HVX_ARCH__ >= 85
+    return Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vmpy_VhfVhf(g, sig), u);
+#else
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(g, sig), u));
+#endif
+}
+
+#if __HVX_ARCH__ >= 81
+#define DEFINE_HMX_GLU_SIG_APPLY_STRIP_F16(SFX, FINAL_OP)                                                       \
+static __attribute__((noinline)) void hmx_glu_sig_apply_strip_f16##SFX(                                         \
+        void * restrict dst_ptr,                                                                                \
+        size_t dst_stride,                                                                                      \
+        const HVX_Vector * restrict arg_f16,                                                                    \
+        const HVX_Vector * restrict g_f16,                                                                      \
+        const HVX_Vector * restrict u_f16,                                                                      \
+        uint32_t n_rows) {                                                                                      \
+    __fp16 * restrict dst     = (__fp16 *) dst_ptr;                                                             \
+    const uint32_t    n_pairs = n_rows >> 1;                                                                    \
+    _Pragma("clang loop unroll(disable)")                                                                       \
+    for (uint32_t p = 0; p < n_pairs; ++p) {                                                                    \
+        const uint32_t       k0   = p << 1;                                                                     \
+        const HVX_VectorPair sig  = hvx_vec_fast_sigmoid_f16_pair(arg_f16[k0 + 0], arg_f16[k0 + 1]);            \
+        const HVX_Vector     out0 = hmx_glu_mul3_f16(g_f16[k0 + 0], Q6_V_lo_W(sig), u_f16[k0 + 0]);             \
+        const HVX_Vector     out1 = hmx_glu_mul3_f16(g_f16[k0 + 1], Q6_V_hi_W(sig), u_f16[k0 + 1]);             \
+        hvx_vmem(dst + (size_t) (k0 + 0) * dst_stride) = FINAL_OP(out0);                                        \
+        hvx_vmem(dst + (size_t) (k0 + 1) * dst_stride) = FINAL_OP(out1);                                        \
+    }                                                                                                           \
+    if (n_rows & 1u) {                                                                                          \
+        const uint32_t   k   = n_rows - 1u;                                                                     \
+        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(arg_f16[k]);                                            \
+        const HVX_Vector out = hmx_glu_mul3_f16(g_f16[k], sig, u_f16[k]);                                       \
+        hvx_vmem(dst + (size_t) k * dst_stride) = FINAL_OP(out);                                                \
+    }                                                                                                           \
+}                                                                                                               \
+static __attribute__((noinline)) void hmx_glu_swiglu_store_strip_f16##SFX(                                      \
+        void * restrict dst_ptr,                                                                                \
+        size_t dst_stride,                                                                                      \
+        const HVX_Vector * restrict g_f16,                                                                      \
+        const HVX_Vector * restrict u_f16,                                                                      \
+        HVX_Vector * restrict scratch,                                                                          \
+        uint32_t n_rows) {                                                                                      \
+    (void) scratch;                                                                                             \
+    __fp16 * restrict dst     = (__fp16 *) dst_ptr;                                                             \
+    const uint32_t    n_pairs = n_rows >> 1;                                                                    \
+    _Pragma("clang loop unroll(disable)")                                                                       \
+    for (uint32_t p = 0; p < n_pairs; ++p) {                                                                    \
+        const uint32_t       k0   = p << 1;                                                                     \
+        const HVX_Vector     g0   = g_f16[k0 + 0];                                                              \
+        const HVX_Vector     g1   = g_f16[k0 + 1];                                                              \
+        const HVX_VectorPair sig  = hvx_vec_fast_sigmoid_f16_pair(g0, g1);                                      \
+        const HVX_Vector     out0 = hmx_glu_mul3_f16(g0, Q6_V_lo_W(sig), u_f16[k0 + 0]);                        \
+        const HVX_Vector     out1 = hmx_glu_mul3_f16(g1, Q6_V_hi_W(sig), u_f16[k0 + 1]);                        \
+        hvx_vmem(dst + (size_t) (k0 + 0) * dst_stride) = FINAL_OP(out0);                                        \
+        hvx_vmem(dst + (size_t) (k0 + 1) * dst_stride) = FINAL_OP(out1);                                        \
+    }                                                                                                           \
+    if (n_rows & 1u) {                                                                                          \
+        const uint32_t   k   = n_rows - 1u;                                                                     \
+        const HVX_Vector g   = g_f16[k];                                                                        \
+        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(g);                                                     \
+        const HVX_Vector out = hmx_glu_mul3_f16(g, sig, u_f16[k]);                                              \
+        hvx_vmem(dst + (size_t) k * dst_stride) = FINAL_OP(out);                                                \
+    }                                                                                                           \
+}
+#else
 #define DEFINE_HMX_GLU_SIG_APPLY_STRIP_F16(SFX, FINAL_OP)                                                       \
 static __attribute__((noinline)) void hmx_glu_sig_apply_strip_f16##SFX(                                         \
         void * restrict dst_ptr,                                                                                \
@@ -959,24 +1024,10 @@ static __attribute__((noinline)) void hmx_glu_sig_apply_strip_f16##SFX(         
         const HVX_Vector * restrict u_f16,                                                                      \
         uint32_t n_rows) {                                                                                      \
     __fp16 * restrict dst = (__fp16 *) dst_ptr;                                                                 \
-    uint32_t k = 0;                                                                                             \
-    if (__HVX_ARCH__ >= 81) {                                                                                   \
-        _Pragma("clang loop unroll(disable)")                                                                   \
-        for (; k + 1 < n_rows; k += 2) {                                                                        \
-            const HVX_VectorPair sig = hvx_vec_fast_sigmoid_f16_pair(arg_f16[k + 0], arg_f16[k + 1]);           \
-            const HVX_Vector out0 = Q6_Vhf_equals_Vqf16(                                                        \
-                Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(g_f16[k + 0], Q6_V_lo_W(sig)), u_f16[k + 0]));      \
-            const HVX_Vector out1 = Q6_Vhf_equals_Vqf16(                                                        \
-                Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(g_f16[k + 1], Q6_V_hi_W(sig)), u_f16[k + 1]));      \
-            hvx_vmem(dst + (size_t) (k + 0) * dst_stride) = FINAL_OP(out0);                                     \
-            hvx_vmem(dst + (size_t) (k + 1) * dst_stride) = FINAL_OP(out1);                                     \
-        }                                                                                                       \
-    }                                                                                                           \
     _Pragma("clang loop unroll(disable)")                                                                       \
-    for (; k < n_rows; ++k) {                                                                                   \
+    for (uint32_t k = 0; k < n_rows; ++k) {                                                                     \
         const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(arg_f16[k]);                                            \
-        const HVX_Vector out = Q6_Vhf_equals_Vqf16(                                                             \
-            Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(g_f16[k], sig), u_f16[k]));                             \
+        const HVX_Vector out = hmx_glu_mul3_f16(g_f16[k], sig, u_f16[k]);                                       \
         hvx_vmem(dst + (size_t) k * dst_stride) = FINAL_OP(out);                                                \
     }                                                                                                           \
 }                                                                                                               \
@@ -989,30 +1040,15 @@ static __attribute__((noinline)) void hmx_glu_swiglu_store_strip_f16##SFX(      
         uint32_t n_rows) {                                                                                      \
     (void) scratch;                                                                                             \
     __fp16 * restrict dst = (__fp16 *) dst_ptr;                                                                 \
-    uint32_t k = 0;                                                                                             \
-    if (__HVX_ARCH__ >= 81) {                                                                                   \
-        _Pragma("clang loop unroll(disable)")                                                                   \
-        for (; k + 1 < n_rows; k += 2) {                                                                        \
-            const HVX_Vector g0 = g_f16[k + 0];                                                                 \
-            const HVX_Vector g1 = g_f16[k + 1];                                                                 \
-            const HVX_VectorPair sig = hvx_vec_fast_sigmoid_f16_pair(g0, g1);                                   \
-            const HVX_Vector out0 = Q6_Vhf_equals_Vqf16(                                                        \
-                Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(g0, Q6_V_lo_W(sig)), u_f16[k + 0]));                \
-            const HVX_Vector out1 = Q6_Vhf_equals_Vqf16(                                                        \
-                Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(g1, Q6_V_hi_W(sig)), u_f16[k + 1]));                \
-            hvx_vmem(dst + (size_t) (k + 0) * dst_stride) = FINAL_OP(out0);                                     \
-            hvx_vmem(dst + (size_t) (k + 1) * dst_stride) = FINAL_OP(out1);                                     \
-        }                                                                                                       \
-    }                                                                                                           \
     _Pragma("clang loop unroll(disable)")                                                                       \
-    for (; k < n_rows; ++k) {                                                                                   \
+    for (uint32_t k = 0; k < n_rows; ++k) {                                                                     \
         const HVX_Vector g   = g_f16[k];                                                                        \
         const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(g);                                                     \
-        const HVX_Vector out = Q6_Vhf_equals_Vqf16(                                                             \
-            Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(g, sig), u_f16[k]));                                    \
+        const HVX_Vector out = hmx_glu_mul3_f16(g, sig, u_f16[k]);                                              \
         hvx_vmem(dst + (size_t) k * dst_stride) = FINAL_OP(out);                                                \
     }                                                                                                           \
 }
+#endif
 
 #define HMX_GLU_FIN_ID(v)    (v)
 #define HMX_GLU_FIN_VDEAL(v) Q6_Vh_vdeal_Vh(v)
@@ -1029,14 +1065,15 @@ static __attribute__((noinline)) void hmx_glu_##NAME##_store_strip_f16##SFX(    
         const HVX_Vector * restrict u_f16,                                                          \
         HVX_Vector * restrict scratch,                                                              \
         uint32_t n_rows) {                                                                          \
-    uint32_t k = 0;                                                                                 \
+    const uint32_t n_pairs = n_rows >> 1;                                                           \
     _Pragma("clang loop unroll(disable)")                                                           \
-    for (; k + 1 < n_rows; k += 2) {                                                                \
-        scratch[k + 0] = ARG_F16(g_f16[k + 0]);                                                     \
-        scratch[k + 1] = ARG_F16(g_f16[k + 1]);                                                     \
+    for (uint32_t p = 0; p < n_pairs; ++p) {                                                        \
+        const uint32_t k0 = p << 1;                                                                 \
+        scratch[k0 + 0] = ARG_F16(g_f16[k0 + 0]);                                                   \
+        scratch[k0 + 1] = ARG_F16(g_f16[k0 + 1]);                                                   \
     }                                                                                               \
-    if (k < n_rows) {                                                                               \
-        scratch[k] = ARG_F16(g_f16[k]);                                                             \
+    if (n_rows & 1u) {                                                                              \
+        scratch[n_rows - 1u] = ARG_F16(g_f16[n_rows - 1u]);                                         \
     }                                                                                               \
     hmx_glu_sig_apply_strip_f16##SFX(dst_ptr, dst_stride, scratch, g_f16, u_f16, n_rows);           \
 }
