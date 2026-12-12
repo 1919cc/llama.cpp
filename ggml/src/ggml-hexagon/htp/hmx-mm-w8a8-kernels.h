@@ -1257,8 +1257,8 @@ static __attribute__((always_inline)) inline void rescale_q5_0_tile_step(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             HVX_Vector vq   = hvx_vmem(tile_src + i * 128);
-            HVX_Vector v_lo = Q6_V_vandor_VQR(Q6_V_vand_VV(vq, mask_0f), Q6_Q_not_Q(Q6_Q_vand_VR(v_plane, 0x01010101u << (2 * i))),     0xf0f0f0f0);
-            HVX_Vector v_hi = Q6_V_vandor_VQR(Q6_Vub_vlsr_VubR(vq, 4),   Q6_Q_not_Q(Q6_Q_vand_VR(v_plane, 0x01010101u << (2 * i + 1))), 0xf0f0f0f0);
+            HVX_Vector v_lo = hvx_q5_0_or_neg(Q6_V_vand_VV(vq, mask_0f), v_plane, 2 * i + 0);
+            HVX_Vector v_hi = hvx_q5_0_or_neg(Q6_Vub_vlsr_VubR(vq, 4),   v_plane, 2 * i + 1);
             hmx_w8a8_rescale_pair_wb_shift(v_lo, v_hi, v_m_b4, tile_dst, i, v_sum_w, v_l1_w, 4);
         }
         return;
@@ -1271,8 +1271,8 @@ static __attribute__((always_inline)) inline void rescale_q5_0_tile_step(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         HVX_Vector vq   = hvx_vmem(tile_src + i * 128);
-        HVX_Vector v_lo = Q6_V_vandor_VQR(Q6_V_vand_VV(vq, mask_0f), Q6_Q_not_Q(Q6_Q_vand_VR(v_plane, 0x01010101u << (2 * i))),     0xf0f0f0f0);
-        HVX_Vector v_hi = Q6_V_vandor_VQR(Q6_Vub_vlsr_VubR(vq, 4),   Q6_Q_not_Q(Q6_Q_vand_VR(v_plane, 0x01010101u << (2 * i + 1))), 0xf0f0f0f0);
+        HVX_Vector v_lo = hvx_q5_0_or_neg(Q6_V_vand_VV(vq, mask_0f), v_plane, 2 * i + 0);
+        HVX_Vector v_hi = hvx_q5_0_or_neg(Q6_Vub_vlsr_VubR(vq, 4),   v_plane, 2 * i + 1);
         HVX_VectorPair p0 = Q6_Wh_vmpy_VbVb(v_lo, v_ma);
         HVX_VectorPair p1 = Q6_Wh_vmpy_VbVb(v_hi, v_mb);
         HVX_Vector s20, d20, s21, d21;
