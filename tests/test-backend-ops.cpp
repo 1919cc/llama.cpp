@@ -10217,6 +10217,38 @@ struct test_mul_mat_fusion : public test_case {
     }
 };
 
+// Activations far from 1: backends that quantize src1 must keep its scale outside the FP16 range
+struct test_mul_mat_act_range : public test_mul_mat {
+    const float act_max;
+    const float act_outlier; // value of one element per row, 0 for none
+
+    // 8-bit activations, as in W8A8 kernels
+    double max_nmse_err() override { return 5e-3; }
+    double max_nmse_err(ggml_backend_t backend) override { return std::max(max_nmse_err(), test_mul_mat::max_nmse_err(backend)); }
+
+    test_mul_mat_act_range(ggml_type type_a, ggml_type type_b, int64_t m, int64_t n, int64_t k, float act_max, float act_outlier = 0.0f)
+        : test_mul_mat(type_a, type_b, m, n, k, {1, 1}, {1, 1}), act_max(act_max), act_outlier(act_outlier) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + "," + VARS_TO_STR2(act_max, act_outlier);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "b") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            init_tensor_uniform(t, -act_max, act_max);
+            if (act_outlier != 0.0f) {
+                for (int64_t i = 0; i < t->ne[1]; i++) {
+                    ggml_backend_tensor_set(t, &act_outlier, i*t->nb[1] + (i*37 % t->ne[0])*sizeof(float), sizeof(float));
+                }
+            }
+        }
+    }
+};
+
 // Two projections of one input whose weights have different types, as in mixed-precision quants
 struct test_mul_mat_shared_input_mixed : public test_case {
     const ggml_type type0;
@@ -16699,6 +16731,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, m, 96, 1024));
         test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, m, 96, 1024));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 96, m, 1024, {1, 1}, {1, 1}));
+    }
+
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, GGML_TYPE_Q2_0}) {
+        for (int64_t n : {1, 4, 16}) {
+            for (float act_max : {1e-3f, 1e-2f, 1e3f, 1e5f, 1e6f}) {
+                test_cases.emplace_back(new test_mul_mat_act_range(type_a, GGML_TYPE_F32, 96, n, 1024, act_max));
+            }
+            test_cases.emplace_back(new test_mul_mat_act_range(type_a, GGML_TYPE_F32, 96, n, 1024, 1.0f, 2e5f));
+            test_cases.emplace_back(new test_mul_mat_act_range(type_a, GGML_TYPE_F16, 96, n, 1024, 1e-3f));
+        }
     }
 
     // BF16 input to MUL_MAT_ID: fused gate/up + GLU on MMVF (BF16 experts with more than 512 rows) and on MMQ (broadcast input)
