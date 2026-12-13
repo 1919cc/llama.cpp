@@ -1297,6 +1297,8 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_IQ1_M:
             case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_TQ2_0:
+            case GGML_TYPE_TQ1_0:
                 // tiled only: no flat kernels
                 return htp_iq_weight_can_tile(src0);
 
@@ -1356,6 +1358,8 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ1_0:
             // tiled only: no flat kernels
             return htp_iq_weight_can_tile(src0);
 

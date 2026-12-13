@@ -15549,7 +15549,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
-    for (ggml_type ta : {GGML_TYPE_Q4_0, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K,
+    for (ggml_type ta : {GGML_TYPE_Q4_0, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_TQ2_0, GGML_TYPE_TQ1_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K,
                          GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_id_rewrite(ta, GGML_TYPE_F32, 4, 2, false, 48, 16, 512));
     }
@@ -16965,6 +16965,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q1_0, GGML_TYPE_IQ2_S, m, 96, 1024));
         test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_IQ1_M, GGML_TYPE_Q4_0, m, 96, 1024));
         test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_TQ2_0, GGML_TYPE_Q4_0, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_Q4_0, GGML_TYPE_TQ1_0, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_TQ1_0, GGML_TYPE_Q2_0, m, 96, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_input_mixed(GGML_TYPE_TQ2_0, GGML_TYPE_Q4_K, m, 96, 1024));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 96, m, 1024, {1, 1}, {1, 1}));
     }
 

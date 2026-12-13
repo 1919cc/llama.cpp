@@ -184,6 +184,9 @@ columns `k = 0..31` are split into 8 groups `g = k / 4` of 4 consecutive columns
     32 FP16 values (`ggml_half`), storing scale `d` for each row `row = 0..31` (at offset `512 + 2 * row`).
     One scale per row applies to all 64 columns of the tile.
 
+- **TQ2_0 / TQ1_0** (ternary, stored as `Q2_0` tiles):
+  - `TQ2_0` has the codes of `Q2_0` and `TQ1_0` is unpacked to them on the host. The 256-element scale `d` is copied to the 4 tiles of the block, so the values are exact.
+
 - **HMX Mapping (1-to-2 Tile Expansion)**:
   - HMX hardware operates strictly on 32x32 FP16 tiles (`HTP_TENSOR_TILE_N_ROWS = 32`, `HTP_TENSOR_TILE_N_COLS = 32`).
   - During kernel execution, HVX dequantization (`dequantize_tiled_weight_to_fp16_task_q2_0`) expands each 32x64 Q2_0 tile (576 bytes) into 2 contiguous 32x32 FP16 HMX tiles (2 x 2048 bytes = 4096 bytes total) in VTCM.

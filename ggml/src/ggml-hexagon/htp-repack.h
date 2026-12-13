@@ -7,13 +7,14 @@
 #include "ggml.h"
 #include "htp/htp-tensor.h"
 
-// codebook i-quants (hui_infer): transcoded on the host into the tile of another type, no flat kernels on
-// the DSP. IQ2_XXS is not one of them: it uses upstream's lossless IQ2_XXS tile and kernels.
+// i-quants and ternary types: transcoded on the host into the tile of another type, no flat kernels on the DSP.
+// IQ2_XXS is not one of them: it uses upstream's lossless IQ2_XXS tile and kernels.
 static inline bool htp_is_iq_tiled_type(enum ggml_type type) {
     return type == GGML_TYPE_IQ4_XS  ||
            type == GGML_TYPE_IQ2_XS  || type == GGML_TYPE_IQ2_S ||
            type == GGML_TYPE_IQ1_S   || type == GGML_TYPE_IQ1_M  ||
-           type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
+           type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S  ||
+           type == GGML_TYPE_TQ2_0   || type == GGML_TYPE_TQ1_0;
 }
 
 // type of the DSP tile a tiled weight is stored in
@@ -24,6 +25,8 @@ static inline enum ggml_type htp_tiled_type(enum ggml_type type) {
         case GGML_TYPE_IQ4_XS:  return GGML_TYPE_IQ4_NL;
         case GGML_TYPE_IQ2_S:   return GGML_TYPE_IQ2_XS;   // hui's 3-bit code tile (HTP_TYPE_IQ2_XS)
         case GGML_TYPE_IQ1_M:   return GGML_TYPE_IQ1_S;
+        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ1_0:   return GGML_TYPE_Q2_0;
         default:                return type;
     }
 }
@@ -64,7 +67,7 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
 }
 
 // Size of one tiled row in the DSP tiled layout. The Q3_K..Q6_K tiles store uncompressed scales/mins,
-// so they are larger than the ggml blocks, and IQ4_XS is stored as IQ4_NL tiles.
+// so they are larger than the ggml blocks, IQ4_XS is stored as IQ4_NL tiles, TQ2_0 and TQ1_0 as Q2_0 tiles.
 // For the other tiled types (Q2_K included) the tile has the same size.
 static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
     type = htp_tiled_type(type);
