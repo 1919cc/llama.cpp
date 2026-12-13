@@ -6348,6 +6348,24 @@ static __attribute__((noinline)) void w8a8_sm_glu_eval_chunked_quad(
                                         &out[0], &out[1], &out[2], &out[3]);
 }
 
+static __attribute__((noinline)) void w8a8_sm_glu_eval_1g_quad_qf(
+        const uint8_t * restrict  tp,
+        const float * restrict    dwp,
+        const uint32_t * restrict da0,
+        HVX_Vector * restrict     out) {
+    w8a8_sm_eval_tile_quad_1g_qf(tp, dwp, 0, da0, NULL, 0, 4, 0, true, &out[0], &out[1], &out[2], &out[3]);
+}
+
+static __attribute__((noinline)) void w8a8_sm_glu_eval_2g_quad_qf(
+        const uint8_t * restrict  tp0,
+        const uint8_t * restrict  tp1,
+        const float * restrict    dwp,
+        const uint32_t * restrict da0,
+        const uint32_t * restrict da1,
+        HVX_Vector * restrict     out) {
+    w8a8_sm_eval_tile_quad_2g_qf(tp0, tp1, dwp, 0, da0, da1, NULL, 0, 4, 0, true, &out[0], &out[1], &out[2], &out[3]);
+}
+
 static __attribute__((noinline)) void w8a8_sm_glu_eval_ng_quad_qf(
         const uint8_t * restrict  tp,
         const float * restrict    dw,
@@ -6378,6 +6396,7 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_quad_hf(const HVX_Vector 
     out_hf[3] = hmx_qf32_to_f16_clamped_shuff(q[3], q[7]);
 }
 
+// g_q, u_q: qf32, as in w8a8_sm_glu_pack_quad_hf
 static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
         const hmx_output_glu_state_t * st,
         __fp16 * restrict dst,
@@ -6427,6 +6446,14 @@ static __attribute__((noinline)) void w8a8_sm_glu_pack_and_store_tail_fp16(
 #define W8A8_GLU_EVAL_TILE_CHK(tp_g, tp_u, dw_g, dw_u, out_g, out_u)             \
     w8a8_sm_glu_eval_chunked_quad((tp_g), (dw_g), &cargs, (out_g));              \
     w8a8_sm_glu_eval_chunked_quad((tp_u), (dw_u), &cargs, (out_u));
+
+#define W8A8_GLU_EVAL_TILE_1G_QF(tp_g, tp_u, dw_g, dw_u, out_g, out_u)           \
+    w8a8_sm_glu_eval_1g_quad_qf((tp_g), (dw_g), da0, (out_g));                   \
+    w8a8_sm_glu_eval_1g_quad_qf((tp_u), (dw_u), da0, (out_u));
+
+#define W8A8_GLU_EVAL_TILE_2G_QF(tp_g, tp_u, dw_g, dw_u, out_g, out_u)                         \
+    w8a8_sm_glu_eval_2g_quad_qf((tp_g), (tp_g) + group_stride, (dw_g), da0, da1, (out_g));     \
+    w8a8_sm_glu_eval_2g_quad_qf((tp_u), (tp_u) + group_stride, (dw_u), da0, da1, (out_u));
 
 #define W8A8_GLU_EVAL_TILE_NG_QF(tp_g, tp_u, dw_g, dw_u, out_g, out_u)                              \
     w8a8_sm_glu_eval_ng_quad_qf((tp_g), (dw_g), group_stride, n_groups, da_quad_base, (out_g));     \
@@ -6738,7 +6765,7 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk
                 const uint8_t *  g_base     = st->vtcm_gate + tile_off;
                 const uint8_t *  u_base     = st->vtcm_up + tile_off;
                 __fp16 *         out_row0   = dst + r * dst_stride;
-                W8A8_GLU_TAIL_FP16(W8A8_GLU_EVAL_TILE_1G, 32)
+                W8A8_GLU_TAIL_FP16(W8A8_GLU_EVAL_TILE_1G_QF, 32)
             }
         }
         r_base = r_end;
@@ -6810,7 +6837,7 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk
                 const uint8_t *  g_base     = st->vtcm_gate + tile_off;
                 const uint8_t *  u_base     = st->vtcm_up + tile_off;
                 __fp16 *         out_row0   = dst + r * dst_stride;
-                W8A8_GLU_TAIL_FP16(W8A8_GLU_EVAL_TILE_2G, 64)
+                W8A8_GLU_TAIL_FP16(W8A8_GLU_EVAL_TILE_2G_QF, 64)
             }
         }
         r_base = r_end;
