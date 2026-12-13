@@ -354,7 +354,12 @@ static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, con
     const ggml_tensor * x_in = cur.src1();
     const ggml_tensor * d_in = cur.dst();
 
-    if (x_in != x || !htp_mm_nx_wtypes_compatible(orig_kparams, w0->type, w_in->type, is_id) ||
+    // compare the types of the tiles: transcoded weights have the tile of another type
+    const bool      w_tiled   = ggml_hexagon_tensor_is_tiled(w0);
+    const ggml_type w0_type   = w_tiled ? htp_tiled_type(w0->type)   : w0->type;
+    const ggml_type w_in_type = w_tiled ? htp_tiled_type(w_in->type) : w_in->type;
+
+    if (x_in != x || !htp_mm_nx_wtypes_compatible(orig_kparams, w0_type, w_in_type, is_id) ||
         w_in->ne[0] != w0->ne[0] ||
         (w_in->type == w0->type && ggml_needs_scale(w0->type) && w0_has_scale != cur_has_scale) ||
         ggml_hexagon_tensor_is_tiled(w_in) != ggml_hexagon_tensor_is_tiled(w0) ||

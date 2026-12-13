@@ -6428,14 +6428,16 @@ static bool htp_kparams_solve_mm_node(
         const ggml_tensor * dst_for_solve = tmp.outputs[0];
         ggml_type           max_dst_type       = tmp.outputs[0]->type;
         const bool          is_tiled           = ggml_hexagon_tensor_will_tile(tmp.inputs[0]);
-        const int           w0_eff_type        = is_tiled ? htp_mm_tiled_weight_type(tmp.inputs[0]->type) : (int) tmp.inputs[0]->type;
-        const auto          w0_hvx_act_fmt     = htp_mm_get_hvx_act_format(tmp.inputs[0]->type);
-        const size_t        w0_lut_bytes       = htp_mm_hmx_lut_bytes(tmp.inputs[0]->type);
+        // the DSP sees the type of the tile, which is another type for the transcoded weights
+        auto eff_wtype = [is_tiled](const ggml_tensor * w) { return is_tiled ? htp_tiled_type(w->type) : w->type; };
+        const ggml_type     w0_eff_type        = eff_wtype(tmp.inputs[0]);
+        const auto          w0_hvx_act_fmt     = htp_mm_get_hvx_act_format(w0_eff_type);
+        const size_t        w0_lut_bytes       = htp_mm_hmx_lut_bytes(w0_eff_type);
         bool                has_mixed_wtypes   = false;
         bool                same_hvx_act_fmt   = true;
         bool                same_lut_bytes     = true;
-        ggml_type           max_raw_wtype      = (ggml_type) w0_eff_type;
-        size_t              max_raw_bytes      = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(tmp.inputs[0]->type, (uint32_t) act->ne[0])
+        ggml_type           max_raw_wtype      = w0_eff_type;
+        size_t              max_raw_bytes      = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(w0_eff_type, (uint32_t) act->ne[0])
                                                           : ggml_row_size(tmp.inputs[0]->type, act->ne[0]);
         size_t              max_nb1            = tmp.inputs[0]->nb[1];
         int64_t             fwht_cols          = 0;
@@ -6448,29 +6450,29 @@ static bool htp_kparams_solve_mm_node(
                 ggml_hexagon_tensor_will_tile(wi) != is_tiled) {
                 return false;
             }
-            const int wi_eff_type = is_tiled ? htp_mm_tiled_weight_type(wi->type) : (int) wi->type;
+            const ggml_type wi_eff_type = eff_wtype(wi);
             if (wi_eff_type != w0_eff_type) {
                 has_mixed_wtypes = true;
             }
-            if (htp_mm_get_hvx_act_format(wi->type) != w0_hvx_act_fmt) {
+            if (htp_mm_get_hvx_act_format(wi_eff_type) != w0_hvx_act_fmt) {
                 same_hvx_act_fmt = false;
             }
-            if (htp_mm_hmx_lut_bytes(wi->type) != w0_lut_bytes) {
+            if (htp_mm_hmx_lut_bytes(wi_eff_type) != w0_lut_bytes) {
                 same_lut_bytes = false;
             }
             if (wi->ne[1] > w_for_solve->ne[1]) {
                 w_for_solve = wi;
             }
-            const size_t raw_bytes = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
+            const size_t raw_bytes = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(wi_eff_type, (uint32_t) act->ne[0])
                                               : ggml_row_size(wi->type, act->ne[0]);
             if (raw_bytes > max_raw_bytes) {
                 max_raw_bytes = raw_bytes;
-                max_raw_wtype = (ggml_type) wi_eff_type;
+                max_raw_wtype = wi_eff_type;
             }
             if (wi->nb[1] > max_nb1) {
                 max_nb1 = wi->nb[1];
             }
-            if (htp_mm_use_fwht(wi->type, act)) {
+            if (htp_mm_use_fwht(wi_eff_type, act)) {
                 fwht_cols += wi->ne[1];
             } else {
                 no_fwht_cols += wi->ne[1];
@@ -6516,7 +6518,7 @@ static bool htp_kparams_solve_mm_node(
                 if (htp_mm_kernel_is_hmx_w8a8(kp->kernel_type)) {
                     const int k = (int) act->ne[0];
                     for (size_t i = 0; i < n_w; ++i) {
-                        const int      wi_eff = htp_mm_tiled_weight_type(tmp.inputs[i]->type);
+                        const int      wi_eff = eff_wtype(tmp.inputs[i]);
                         const uint32_t min_k  = htp_hmx_w8a8_min_k(wi_eff);
                         if (!htp_is_hmx_w8a8_weight_type(wi_eff) || k < (int) min_k || (k % (int) min_k) != 0) {
                             return false;
