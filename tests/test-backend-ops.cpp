@@ -13056,7 +13056,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t H : { 0, 8 }) {
         for (int64_t n_slots : { 0, 4 }) {
             for (bool res : { false, true }) {
-                for (int64_t Ts : { 1, 3, 5, 33 }) {
+                for (int64_t Ts : { 1, 2, 3, 4, 5, 6, 33 }) {
                     for (int64_t S : { 1, 2 }) {
                         test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, n_slots, res));
                     }

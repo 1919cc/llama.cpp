@@ -676,6 +676,32 @@ static __attribute__((noinline)) void hvx_ssm_conv_silu_f16_strip_1d(const __fp1
 #endif
 }
 
+// Store the last 3 rows of [hist; x_tile] as the conv history that follows cur_t tokens.
+// The kernels below must not take the history from the registers their loops shift: hexagon-clang 21 software-pipelines
+// those loops and, for exactly 3 iterations, its epilogue leaves the second token in the place of the first.
+static inline void hvx_ssm_conv_token_4_store_hist(uint8_t * restrict       hist,
+                                                   const uint8_t * restrict xp,
+                                                   uint32_t                 cur_t,
+                                                   size_t                   hist_row_stride,
+                                                   size_t                   x_row_stride,
+                                                   uint32_t                 n_vecs,
+                                                   bool                     widen_f16) {
+    for (uint32_t j = 0; j < 3; ++j) {
+        const uint32_t     row = cur_t + j;
+        HVX_Vector *       dst = (HVX_Vector *) (hist + j * hist_row_stride);
+        if (row >= 3 && widen_f16) {
+            HVX_VectorPair p = hvx_vec_f16_to_f32(*(const HVX_Vector *) (xp + (row - 3) * x_row_stride));
+            dst[0]           = Q6_V_lo_W(p);
+            dst[1]           = Q6_V_hi_W(p);
+            continue;
+        }
+        const HVX_Vector * src = (const HVX_Vector *) (row < 3 ? hist + row * hist_row_stride : xp + (row - 3) * x_row_stride);
+        for (uint32_t i = 0; i < n_vecs; ++i) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 // Direct-FP16 conv4 strip for FP16 input using QFloat16 MAC (2x unrolled).
 // Caller pre-narrows tap-major weights into wp_f16 and keeps hist in hist_f16 across n_t_blocks.
 static __attribute__((noinline)) void hvx_ssm_conv_token_4_dot_f16_strip_f16(float * restrict       hist,
@@ -734,14 +760,10 @@ static __attribute__((noinline)) void hvx_ssm_conv_token_4_dot_f16_strip_f16(flo
         HVX_Vector b0 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(xm1, w2), Q6_Vqf16_vmpy_VhfVhf(x0,  w3));
         HVX_Vector y0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vqf16(a0, b0));
         *(HVX_Vector *) dp = Q6_Vhf_vmax_VhfVhf(hf_min, Q6_Vhf_vmin_VhfVhf(hf_max, y0));
-        xm3 = xm2;
-        xm2 = xm1;
-        xm1 = x0;
     }
 
-    *(HVX_Vector *) (hist_f16 + 0 * c_stride + cb) = xm3;
-    *(HVX_Vector *) (hist_f16 + 1 * c_stride + cb) = xm2;
-    *(HVX_Vector *) (hist_f16 + 2 * c_stride + cb) = xm1;
+    hvx_ssm_conv_token_4_store_hist((uint8_t *) (hist_f16 + cb), (const uint8_t *) x_tile + cb * 2, cur_t,
+                                    c_stride * sizeof(__fp16), x_row_stride, 1, false);
 }
 
 static __attribute__((noinline)) void hvx_ssm_conv_token_4_dot_f32_strip_f16(float * restrict       hist,
@@ -796,12 +818,8 @@ static __attribute__((noinline)) void hvx_ssm_conv_token_4_dot_f32_strip_f16(flo
         dp += out_row_stride;
     }
 
-    *(HVX_Vector *) (hist + 0 * c_stride + cb + 0)  = xm3_0;
-    *(HVX_Vector *) (hist + 0 * c_stride + cb + 32) = xm3_1;
-    *(HVX_Vector *) (hist + 1 * c_stride + cb + 0)  = xm2_0;
-    *(HVX_Vector *) (hist + 1 * c_stride + cb + 32) = xm2_1;
-    *(HVX_Vector *) (hist + 2 * c_stride + cb + 0)  = xm1_0;
-    *(HVX_Vector *) (hist + 2 * c_stride + cb + 32) = xm1_1;
+    hvx_ssm_conv_token_4_store_hist((uint8_t *) (hist + cb), (const uint8_t *) x_tile + cb * 4, cur_t,
+                                    c_stride * sizeof(float), x_row_stride, 2, false);
 }
 
 #define DEFINE_SSM_CONV_TOKEN_4_DOT_STRIP(NAME, X_F16)                                                \
@@ -869,12 +887,9 @@ static __attribute__((noinline)) void hvx_ssm_conv_token_4_dot_f32_strip_f16(flo
             dp += out_row_stride;                                                                     \
         }                                                                                             \
                                                                                                       \
-        *(HVX_Vector *) (hist + 0 * c_stride + cb + 0)  = xm3_0;                                      \
-        *(HVX_Vector *) (hist + 0 * c_stride + cb + 32) = xm3_1;                                      \
-        *(HVX_Vector *) (hist + 1 * c_stride + cb + 0)  = xm2_0;                                      \
-        *(HVX_Vector *) (hist + 1 * c_stride + cb + 32) = xm2_1;                                      \
-        *(HVX_Vector *) (hist + 2 * c_stride + cb + 0)  = xm1_0;                                      \
-        *(HVX_Vector *) (hist + 2 * c_stride + cb + 32) = xm1_1;                                      \
+        hvx_ssm_conv_token_4_store_hist((uint8_t *) (hist + cb),                                      \
+                                        (const uint8_t *) x_tile + cb * (X_F16 ? 2 : 4), cur_t,       \
+                                        c_stride * sizeof(float), x_row_stride, 2, X_F16);            \
     }
 
 DEFINE_SSM_CONV_TOKEN_4_DOT_STRIP(hvx_ssm_conv_token_4_dot_f32_strip, false)
