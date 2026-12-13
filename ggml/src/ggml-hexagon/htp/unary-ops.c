@@ -3286,11 +3286,9 @@ static void tri_f32(const void * restrict src,
 // Match CPU reference: return x for x > 20 to avoid overflow.
 static inline HVX_Vector hvx_vec_softplus_f32_inline(HVX_Vector x) {
     const HVX_Vector twenty = hvx_vec_splat_f32(20.0f);
-    const HVX_Vector one    = hvx_vec_splat_f32(1.0f);
 
     HVX_VectorPred pred_gt20 = Q6_Q_vcmp_gt_VsfVsf(x, twenty);
-    HVX_Vector     expx      = hvx_vec_exp_f32(x);
-    HVX_Vector     logv      = hvx_vec_log_f32(hvx_vec_add_f32_f32(one, expx));
+    HVX_Vector     logv      = hvx_vec_log1p_f32(hvx_vec_exp_f32(x));
     return Q6_V_vmux_QVV(pred_gt20, x, logv);
 }
 

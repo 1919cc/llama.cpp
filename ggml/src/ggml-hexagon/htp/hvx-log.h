@@ -27,6 +27,16 @@ static inline HVX_Vector hvx_vec_log_f32(HVX_Vector x) {
     return hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(e_flt, ln2), p);
 }
 
+// Approximates ln(1 + y) element-wise for y >= 0.
+// 1 + y drops the low bits of a small y, so add back what the sum lost: y - ((1 + y) - 1).
+static inline HVX_Vector hvx_vec_log1p_f32(HVX_Vector y) {
+    const HVX_Vector     one   = Q6_V_vsplat_R(0x3F800000);
+    const HVX_Vector     u     = hvx_vec_add_f32_f32(one, y);
+    const HVX_Vector     lost  = hvx_vec_sub_f32_f32(y, hvx_vec_sub_f32_f32(u, one));
+    const HVX_VectorPred small = Q6_Q_vcmp_gt_VsfVsf(one, y);
+    return hvx_vec_add_f32_f32(hvx_vec_log_f32(u), Q6_V_vand_QV(small, lost));
+}
+
 static inline void hvx_log_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
     assert((unsigned long) dst % 128 == 0);
     assert((unsigned long) src % 128 == 0);

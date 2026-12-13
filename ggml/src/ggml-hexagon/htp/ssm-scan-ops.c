@@ -63,9 +63,8 @@ struct htp_ssm_scan_unit {
 
 static inline HVX_Vector ssm_scan_vec_softplus_f32(HVX_Vector vx) {
     const HVX_Vector     v20 = hvx_vec_splat_f32(20.0f);
-    const HVX_Vector     v1  = hvx_vec_splat_f32(1.0f);
     const HVX_VectorPred gt  = Q6_Q_vcmp_gt_VsfVsf(vx, v20);
-    const HVX_Vector     sp  = hvx_vec_log_f32(hvx_vec_add_f32_f32(v1, hvx_vec_exp_f32(vx)));
+    const HVX_Vector     sp  = hvx_vec_log1p_f32(hvx_vec_exp_f32(vx));
     return Q6_V_vmux_QVV(gt, vx, sp);
 }
 
