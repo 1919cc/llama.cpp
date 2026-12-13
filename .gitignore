@@ -153,3 +153,13 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# Local test data and reports
+
+/HUI_REPORT.md
+/reports/
+/docs/hui/
+/tools/hui-lab/build_report.py
+/tools/hui-lab/report/
+/tools/hui-lab/report_to_docx.*
+/tools/hui-lab/results/
