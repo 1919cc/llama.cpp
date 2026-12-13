@@ -5846,6 +5846,94 @@ struct test_ssm_conv_concat_fusion : public test_case {
     }
 };
 
+// GGML_OP_CONCAT + GGML_OP_SSM_CONV + GGML_OP_UNARY(SILU), then the Q and K channels are views with an RMS_NORM + scale
+// per head (the L2 norm of a gated delta net) and the V channels are a plain view
+struct test_ssm_conv_qkv_norm : public test_case {
+    const ggml_type type;
+    const int64_t   head_dim;
+    const int64_t   n_head;
+    const int64_t   n_t;
+    const int64_t   n_s;
+    const bool      k_first; // K comes before Q in the graph
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_QKV_NORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, head_dim, n_head, n_t, n_s, k_first);
+    }
+
+    test_ssm_conv_qkv_norm(ggml_type type, int64_t head_dim, int64_t n_head, int64_t n_t, int64_t n_s, bool k_first)
+        : type(type), head_dim(head_dim), n_head(n_head), n_t(n_t), n_s(n_s), k_first(k_first) {}
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return is_htp_backend(backend) ? 1e-4 : test_case::max_nmse_err(backend);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        const int64_t d_conv  = 4;
+        const int64_t d_qk    = head_dim * n_head;
+        const int64_t d_inner = 3 * d_qk;
+
+        ggml_tensor * state  = ggml_new_tensor_3d(ctx, type, d_conv - 1, d_inner, n_s);
+        ggml_tensor * x      = ggml_new_tensor_3d(ctx, type, d_inner, n_t, n_s);
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, type, d_conv, d_inner);
+        ggml_set_name(state, "state");
+        ggml_set_name(x, "x");
+        ggml_set_name(weight, "weight");
+
+        ggml_tensor * conv_x = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+        ggml_tensor * conv   = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, weight));
+        ggml_set_name(conv, "conv");
+
+        auto view = [&](int idx) {
+            return ggml_view_4d(ctx, conv, head_dim, n_head, n_t, n_s, ggml_row_size(type, head_dim), conv->nb[1], conv->nb[2],
+                                ggml_row_size(type, idx * d_qk));
+        };
+        auto norm = [&](ggml_tensor * t) {
+            return ggml_scale(ctx, ggml_rms_norm(ctx, t, 1e-6f), 1.0f / sqrtf((float) head_dim));
+        };
+
+        ggml_tensor * q;
+        ggml_tensor * k;
+        if (k_first) {
+            k = norm(view(1));
+            if (gf) {
+                ggml_build_forward_expand(gf, k);
+            }
+            q = norm(view(0));
+        } else {
+            q = norm(view(0));
+            if (gf) {
+                ggml_build_forward_expand(gf, q);
+            }
+            k = norm(view(1));
+        }
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        if (gf) {
+            ggml_build_forward_expand(gf, q);
+            ggml_build_forward_expand(gf, k);
+        }
+        verify.push_back(q);
+        verify.push_back(k);
+
+        ggml_tensor * out = ggml_rms_norm(ctx, view(2), 1e-6f);
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+        return out;
+    }
+};
+
 // GGML_OP_SSM_SCAN
 // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
 // off: s, dt, A and ids start off elements into their tensors.
@@ -14571,6 +14659,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                         GGML_TYPE_F32, d_conv, 160, n_t, 2, use_silu, has_state_cpy));
                 }
             }
+        }
+    }
+
+    for (int64_t head_dim : {64, 128, 192}) {
+        for (int64_t n_head : {1, 3, 16}) {
+            for (int64_t n_t : {1, 2, 3, 7, 64, 200}) {
+                test_cases.emplace_back(new test_ssm_conv_qkv_norm(GGML_TYPE_F32, head_dim, n_head, n_t, 1, false));
+            }
+            test_cases.emplace_back(new test_ssm_conv_qkv_norm(GGML_TYPE_F32, head_dim, n_head, 5, 2, true));
         }
     }
 
