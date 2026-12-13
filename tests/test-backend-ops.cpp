@@ -7607,6 +7607,57 @@ struct test_mul_mat_id_skip_all : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID after the experts of the weight were rewritten one by one, as an expert cache does
+struct test_mul_mat_id_rewrite : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    using test_mul_mat_id::build_graph;
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",rewrite=1"; }
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, type_b, k, n_used, n);
+        ggml_set_name(as, "as");
+        return ggml_mul_mat_id(ctx, as, b, ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+        ggml_tensor * as = ggml_get_tensor(ctx, "as");
+        if (!as) {
+            return;
+        }
+
+        const int64_t nels        = ggml_nelements(as);
+        const size_t  expert_size = ggml_nbytes(as)/n_mats;
+        std::vector<float> values(nels);
+        std::default_random_engine gen(1234);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (float & v : values) {
+            v = dist(gen);
+        }
+        const std::vector<float> imatrix(k, 1.0f);
+        std::vector<uint8_t> written(ggml_nbytes(as));
+        std::vector<uint8_t> read(ggml_nbytes(as));
+        ggml_quantize_chunk(type_a, values.data(), written.data(), 0, m*n_mats, k, imatrix.data());
+        for (int i = n_mats - 1; i >= 0; i--) {
+            // a separate copy, so that a read past the expert is visible to the sanitizers
+            const std::vector<uint8_t> expert(written.begin() + i*expert_size, written.begin() + (i + 1)*expert_size);
+            ggml_backend_tensor_set(as, expert.data(), i*expert_size, expert_size);
+        }
+
+        // the reference backend gets its weights from the tested one, so check them here
+        ggml_backend_tensor_get(as, read.data(), 0, read.size());
+        std::vector<float> f_written(nels);
+        std::vector<float> f_read(nels);
+        ggml_get_type_traits(type_a)->to_float(written.data(), f_written.data(), nels);
+        ggml_get_type_traits(type_a)->to_float(read.data(), f_read.data(), nels);
+        GGML_ASSERT(nmse(f_written.data(), f_read.data(), nels) < 1e-3);
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -15497,6 +15548,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // per-expert base offset, which k == 256 alone leaves untested
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
+
+    for (ggml_type ta : {GGML_TYPE_Q4_0, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K,
+                         GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_mul_mat_id_rewrite(ta, GGML_TYPE_F32, 4, 2, false, 48, 16, 512));
+    }
 
     // repeated expert ids within a row
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
