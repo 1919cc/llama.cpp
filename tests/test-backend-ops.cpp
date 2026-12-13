@@ -10249,6 +10249,56 @@ struct test_mul_mat_act_range : public test_mul_mat {
     }
 };
 
+// Projection + residual + norm with a sparse input: many partial sums of the projection are exactly 0
+struct test_mul_mat_residual_sparse : public test_case {
+    const ggml_type type;
+    const int64_t m; // input rows
+    const int64_t n;
+    const int64_t k;
+
+    test_mul_mat_residual_sparse(ggml_type type, int64_t m, int64_t n, int64_t k) : type(type), m(m), n(n), k(k) {}
+
+    std::string vars() override { return VARS_TO_STR4(type, m, n, k); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_RESIDUAL_SPARSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m);
+        ggml_tensor * nw  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * cur = ggml_add(ctx, ggml_mul_mat(ctx, w, x), res);
+        ggml_tensor * out = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), nw);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "x") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t), 0.0f);
+            for (int64_t i = 0; i < t->ne[1]; i++) {
+                for (int64_t j = 0; j < 8; j++) {
+                    data[i*t->ne[0] + (i*37 + j*1031) % t->ne[0]] = j % 2 ? -0.1f : 0.05f*(j + 1);
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
 // Two projections of one input whose weights have different types, as in mixed-precision quants
 struct test_mul_mat_shared_input_mixed : public test_case {
     const ggml_type type0;
@@ -16740,6 +16790,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
             test_cases.emplace_back(new test_mul_mat_act_range(type_a, GGML_TYPE_F32, 96, n, 1024, 1.0f, 2e5f));
             test_cases.emplace_back(new test_mul_mat_act_range(type_a, GGML_TYPE_F16, 96, n, 1024, 1e-3f));
+        }
+    }
+
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q2_K, GGML_TYPE_Q2_0}) {
+        for (int64_t m : {5, 6, 7, 8, 11}) {
+            for (int64_t k : {2048, 8192}) {
+                test_cases.emplace_back(new test_mul_mat_residual_sparse(type_a, m, 1024, k));
+                test_cases.emplace_back(new test_mul_mat_residual_sparse(type_a, m, 1000, k));
+            }
         }
     }
 
