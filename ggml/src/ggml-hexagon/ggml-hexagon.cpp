@@ -542,6 +542,7 @@ struct ggml_hexagon_shared_buffer {
     bool     mapped;
     bool     pinned;
     bool     extended;
+    bool     written = false; // weights that a graph writes
 
     const char * c_name() const { return sess->c_name(); }
     uint8_t *    base()   const { return mem ? mem->base : nullptr; }
@@ -2165,7 +2166,7 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool fusable) {
             return;
         }
         if (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-            sbuf->extended = opt_dma64;
+            sbuf->extended = opt_dma64 && !sbuf->written;
         }
         if (sbuf->sess == this) {
             if (!sbuf->mapped) {
@@ -2179,11 +2180,27 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool fusable) {
         }
     };
 
+    // the extended maps of weights are read-only for the DSP: map the buffer again if the graph writes it
+    auto register_output = [&](const ggml_tensor * t) {
+        if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
+            if (!sbuf->written && sbuf->sess == this && sbuf->mem->clones.empty()) {
+                if (sbuf->extended) {
+                    flush_sync();
+                    sbuf->unmap();
+                    sbuf->extended = false;
+                }
+                sbuf->written = true;
+            }
+        }
+        register_tensor(t);
+    };
+
     for (const auto * src : node.get_inputs()) {
         register_tensor(src);
     }
     for (const auto * dst : node.get_outputs()) {
-        register_tensor(dst);
+        register_output(dst);
     }
 
     const bool fits_tensors = op_batch->fit_tensors(node);
