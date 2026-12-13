@@ -4749,7 +4749,7 @@ static inline HVX_Vector hmx_pack_qf32_to_f16_bias_f32(
             Q6_Vqf32_vadd_Vqf32Vsf(q_hi, hmx_load_bias_f32_32_f32(bias_row, c + 32)));
 }
 
-// For values that cross a branch: these must be FP32, conditional copies of QF32 registers give wrong values on v81
+// For values that cross a branch: these must be FP32, the compiler can miscompile the merge of QF32 values after a branch
 static inline HVX_Vector hmx_pack_f32_to_f16_bias_f16(
         HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c, size_t valid_c) {
     const HVX_VectorPair vp_b = hmx_load_bias_f32_64_f16(bias_row, c);
