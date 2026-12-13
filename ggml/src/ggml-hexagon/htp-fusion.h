@@ -22,8 +22,9 @@ enum htp_fusion_flags {
     HTP_FUSE_CONCAT_SSM_CONV  = (1 << 16), // 65536
     HTP_FUSE_MUL_MAT_NX_GLU   = (1 << 17), // 131072
     HTP_FUSE_RMS_NORM_MUL_MM  = (1 << 18), // 262144
-    HTP_FUSE_REL_MASK         = (1 << 19), // 524288
-    HTP_FUSE_RMS_NORM_MUL_GLU = (1 << 20), // 1048576
+    HTP_FUSE_RMS_NORM_MUL_GLU = (1 << 19), // 524288
+    HTP_FUSE_SSM_CONV_L2_NORM = (1 << 20), // 1048576
+    HTP_FUSE_REL_MASK         = (1 << 21), // 2097152
 };
 
 static inline bool htp_fusion_enabled(int flag) {
