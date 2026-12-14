@@ -328,8 +328,9 @@ static double nmse(const float * a, const float * b, size_t n) {
     double mse_a_0 = 0.0;
 
     for (size_t i = 0; i < n; i++) {
-        float a_i = a[i];
-        float b_i = b[i];
+        // the square of a large FP32 error is Inf, then the result is NaN and the check does not fail
+        const double a_i = a[i];
+        const double b_i = b[i];
 
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
@@ -10438,6 +10439,41 @@ struct test_mul_mat_residual_sparse : public test_case {
     }
 };
 
+// Some rows of the weight and the first 256 elements of the activations are zero, as in models with dead channels:
+// the block scales are zero too
+struct test_mul_mat_zero_rows : public test_mul_mat {
+    // 8-bit activations, as in W8A8 kernels
+    double max_nmse_err() override { return 5e-3; }
+    double max_nmse_err(ggml_backend_t backend) override { return std::max(max_nmse_err(), test_mul_mat::max_nmse_err(backend)); }
+
+    test_mul_mat_zero_rows(ggml_type type_a, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",zero_rows=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t);
+            if (strcmp(t->name, "a") == 0) {
+                const std::vector<float> zeros(t->ne[0], 0.0f);
+                const std::vector<float> imatrix(t->ne[0], 1.0f);
+                std::vector<uint8_t> row(ggml_row_size(t->type, t->ne[0]));
+                ggml_quantize_chunk(t->type, zeros.data(), row.data(), 0, 1, t->ne[0], imatrix.data());
+                for (int64_t i = 5; i < t->ne[1]; i += 37) {
+                    ggml_backend_tensor_set(t, row.data(), i*t->nb[1], row.size());
+                }
+            } else if (strcmp(t->name, "b") == 0) {
+                const std::vector<float> zeros(256, 0.0f);
+                for (int64_t i = 0; i < t->ne[1]; i++) {
+                    ggml_backend_tensor_set(t, zeros.data(), i*t->nb[1], zeros.size()*sizeof(float));
+                }
+            }
+        }
+    }
+};
+
 // Two projections of one input whose weights have different types, as in mixed-precision quants
 struct test_mul_mat_shared_input_mixed : public test_case {
     const ggml_type type0;
@@ -17047,6 +17083,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat_residual_sparse(type_a, m, 1024, k));
                 test_cases.emplace_back(new test_mul_mat_residual_sparse(type_a, m, 1000, k));
             }
+        }
+    }
+
+    for (ggml_type type_a : all_types) {
+        for (int64_t n : {1, 2, 5, 40}) {
+            test_cases.emplace_back(new test_mul_mat_zero_rows(type_a, 96, n, 1024));
         }
     }
 

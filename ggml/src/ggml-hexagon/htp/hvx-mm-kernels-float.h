@@ -227,8 +227,13 @@ static inline void flat_vec_dot_f32_f32_aa_2x2(const uint32_t n, void * restrict
         r1_c1_sum = HVX_OP_ADD_QF32(r1_c1_sum, HVX_OP_MUL_QF32(r1_sf, c1_sf));
     }
 
-    store_2x1(s0, Q6_Vsf_equals_Vqf32(r0_c0_sum), Q6_Vsf_equals_Vqf32(r1_c0_sum));
-    store_2x1(s1, Q6_Vsf_equals_Vqf32(r0_c1_sum), Q6_Vsf_equals_Vqf32(r1_c1_sum));
+    // convert before the first call: a qf32 value on the stack loses exponent bits, and a masked lane becomes 2^106
+    const HVX_Vector r0_c0_sf = Q6_Vsf_equals_Vqf32(r0_c0_sum);
+    const HVX_Vector r1_c0_sf = Q6_Vsf_equals_Vqf32(r1_c0_sum);
+    const HVX_Vector r0_c1_sf = Q6_Vsf_equals_Vqf32(r0_c1_sum);
+    const HVX_Vector r1_c1_sf = Q6_Vsf_equals_Vqf32(r1_c1_sum);
+    store_2x1(s0, r0_c0_sf, r1_c0_sf);
+    store_2x1(s1, r0_c1_sf, r1_c1_sf);
 }
 
 static inline void hvx_flat_store_4x1_inl(void * restrict s,
@@ -628,8 +633,13 @@ static inline void flat_vec_dot_bf16_f32_aa_2x2(const uint32_t n, void * restric
         }
     }
 
-    store_2x1(s0, Q6_Vsf_equals_Vqf32(r0_c0_sum), Q6_Vsf_equals_Vqf32(r1_c0_sum));
-    store_2x1(s1, Q6_Vsf_equals_Vqf32(r0_c1_sum), Q6_Vsf_equals_Vqf32(r1_c1_sum));
+    // convert before the first call: a qf32 value on the stack loses exponent bits, and a masked lane becomes 2^106
+    const HVX_Vector r0_c0_sf = Q6_Vsf_equals_Vqf32(r0_c0_sum);
+    const HVX_Vector r1_c0_sf = Q6_Vsf_equals_Vqf32(r1_c0_sum);
+    const HVX_Vector r0_c1_sf = Q6_Vsf_equals_Vqf32(r0_c1_sum);
+    const HVX_Vector r1_c1_sf = Q6_Vsf_equals_Vqf32(r1_c1_sum);
+    store_2x1(s0, r0_c0_sf, r1_c0_sf);
+    store_2x1(s1, r0_c1_sf, r1_c1_sf);
 }
 
 #undef HVX_OP_ADD_QF32
