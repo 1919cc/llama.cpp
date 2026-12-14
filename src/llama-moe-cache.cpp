@@ -928,6 +928,23 @@ struct moe_cache_pins {
 
 }
 
+// true if the device of backend computes the matmul of selected experts of w, or of a view of them
+static bool llama_moe_cache_can_compute(ggml_backend_t backend, const ggml_tensor * w, bool view) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_tensor * experts = ggml_new_tensor_3d(ctx.get(), w->type, w->ne[0], w->ne[1], w->ne[2]);
+    if (view) {
+        experts = ggml_view_3d(ctx.get(), experts, w->ne[0], w->ne[1], w->ne[2] - 1, w->nb[1], w->nb[2], 0);
+    }
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, w->ne[0], 1, 1);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 1);
+    return ggml_backend_supports_op(backend, ggml_mul_mat_id(ctx.get(), experts, x, ids));
+}
+
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
@@ -1061,6 +1078,7 @@ struct llama_moe_cache::impl {
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+        size_t n_unsupported = 0;
         for (size_t il = 0; il < model.layers.size(); ++il) {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
@@ -1089,6 +1107,10 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
+            if (!std::all_of(experts.begin(), experts.end(), [&](const ggml_tensor * w) { return llama_moe_cache_can_compute(it_dev->backend, w, false); })) {
+                n_unsupported++;
+                continue;
+            }
             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows; });
             if (it == groups.end()) {
                 groups.emplace_back();
@@ -1105,6 +1127,9 @@ struct llama_moe_cache::impl {
                 devices[id].host_bytes += bytes;
             }
         }
+        if (n_unsupported > 0) {
+            LLAMA_LOG_WARN("%s: the device cannot compute the experts of %zu layers, they are not cached\n", __func__, n_unsupported);
+        }
         if (groups.empty()) {
             LLAMA_LOG_WARN("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
             return;
@@ -1117,7 +1142,9 @@ struct llama_moe_cache::impl {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
+                // the device can store the weights in a larger layout
+                const size_t expert = std::max<size_t>(g.ref[ip]->nb[2], ggml_backend_buft_get_alloc_size(devices[g.id].buft, g.ref[ip])/g.ref[ip]->ne[2]);
+                res += GGML_PAD(expert*(n_slots + n_zero + 1), alignment);
                 for (int64_t rows : g.scale_rows[ip]) {
                     if (rows > 0) {
                         res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
@@ -1254,8 +1281,12 @@ struct llama_moe_cache::impl {
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
-                    ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                    ggml_tensor * cached = bank;
+                    // some devices store the weights in another layout and cannot read them through a view
+                    if (llama_moe_cache_can_compute(devices[g.id].backend, bank, true)) {
+                        cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                        ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                    }
                     llama_moe_cache_scales bound = scales[ip];
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                         ggml_tensor * scale      = scales[ip][k];
