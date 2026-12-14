@@ -507,8 +507,31 @@ struct moe_cache_reader {
         bool   unified = false; // CPU buffer, the device can store the weights in another layout: upload whole experts
     };
 
+    // an expert that is read before the graph selects it
+    enum ahead_state {
+        AHEAD_FREE,
+        AHEAD_QUEUED,
+        AHEAD_READING,
+        AHEAD_READ,
+    };
+
+    struct ahead {
+        const uint8_t * src   = nullptr;
+        ahead_state     state = AHEAD_FREE;
+        piece           p     = {};
+    };
+
+    static constexpr int32_t n_ahead = 64;
+
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
+
+    ggml_backend_buffer_ptr ahead_buf;
+    size_t                  ahead_size = 0; // of the buffer of an expert
+    std::vector<ahead>      aheads;
+    ggml_backend_t          ahead_backend = nullptr; // uploads from ahead_buf may be in flight
+    size_t                  bytes_ahead      = 0;    // read ahead
+    size_t                  bytes_ahead_used = 0;    // and then uploaded
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
 
@@ -588,6 +611,26 @@ struct moe_cache_reader {
         }
         if (stages.empty()) {
             return;
+        }
+        // many of the predicted experts are not used, with a fast disk their reads cost more than they save
+#if defined(__APPLE__)
+        bool use_ahead = false;
+#else
+        bool use_ahead = true;
+#endif
+        if (const char * env = getenv("LLAMA_MOE_CACHE_READ_AHEAD")) {
+            use_ahead = atoi(env) != 0;
+        }
+        if (use_ahead && std::all_of(stages.begin(), stages.end(), [](const auto & it) { return it.second.unified; })) {
+            ahead_size = GGML_PAD(max_expert, align_max) + align_max;
+            ahead_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)), n_ahead*ahead_size + align_max));
+        }
+        if (ahead_buf) {
+            uint8_t * base = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(ahead_buf.get()), align_max);
+            aheads.resize(n_ahead);
+            for (int32_t i = 0; i < n_ahead; ++i) {
+                aheads[i].p.buf = base + i*ahead_size;
+            }
         }
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
@@ -687,9 +730,33 @@ struct moe_cache_reader {
     void worker() {
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
-            cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
+            ahead * a = nullptr;
+            cv_work.wait(lock, [&] {
+                if (stop || n_taken < n_ready) {
+                    return true;
+                }
+                // the experts that the graph waits for come first
+                for (ahead & it : aheads) {
+                    if (it.state == AHEAD_QUEUED) {
+                        a = &it;
+                        return true;
+                    }
+                }
+                return false;
+            });
             if (stop) {
                 return;
+            }
+            if (n_taken == n_ready) {
+                a->state = AHEAD_READING;
+                const piece p = a->p;
+                lock.unlock();
+                const bool res = read_piece(p);
+                lock.lock();
+                a->state = res ? AHEAD_READ : AHEAD_FREE;
+                bytes_ahead += res ? p.n : 0;
+                cv_done.notify_all();
+                continue;
             }
             const size_t i = n_taken++;
             const piece p = pieces[i];
@@ -699,6 +766,60 @@ struct moe_cache_reader {
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
         }
+    }
+
+    // start to read these experts (src and size of the ranges), in order of priority, the ones of the previous call are dropped
+    void read_ahead(const std::vector<range> & ranges) {
+        if (!ok || aheads.empty()) {
+            return;
+        }
+        if (ahead_backend != nullptr) {
+            ggml_backend_synchronize(ahead_backend);
+            ahead_backend = nullptr;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        for (ahead & a : aheads) {
+            if (a.state != AHEAD_READING) {
+                a.state = AHEAD_FREE;
+            }
+        }
+        size_t i = 0;
+        for (const range & r : ranges) {
+            const file * f = find(r.src, r.size);
+            if (f == nullptr) {
+                continue;
+            }
+            while (i < aheads.size() && aheads[i].state != AHEAD_FREE) {
+                i++;
+            }
+            if (i == aheads.size()) {
+                break;
+            }
+            ahead & a = aheads[i];
+            const size_t offs   = r.src - f->addr;
+            const size_t skew   = offs & (f->align - 1);
+            const size_t n_read = GGML_PAD(skew + r.size, f->align);
+            const size_t start  = offs - skew;
+            GGML_ASSERT(n_read <= ahead_size);
+            a.src   = r.src;
+            a.p     = { f->fd, start, n_read, std::min(n_read, f->size - start), f->align, a.p.buf, nullptr, 0, r.src, skew, r.size };
+            a.state = AHEAD_QUEUED;
+        }
+        cv_work.notify_all();
+    }
+
+    // the read of the expert at src if it is done or running, else nullptr
+    ahead * find_ahead(const uint8_t * src, size_t size) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (ahead & a : aheads) {
+            if (a.state != AHEAD_FREE && a.src == src && a.p.n == size) {
+                if (a.state != AHEAD_QUEUED) {
+                    return &a;
+                }
+                a.state = AHEAD_FREE;
+            }
+        }
+        return nullptr;
     }
 
     // the ranges outside of the mappings with direct I/O are uploaded from their source
@@ -714,6 +835,7 @@ struct moe_cache_reader {
 
         // the workers are idle between uploads
         pieces.clear();
+        std::vector<std::pair<ahead *, range>> ready;
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
             if (f == nullptr) {
@@ -724,6 +846,13 @@ struct moe_cache_reader {
                 const size_t offs   = (r.src - f->addr) + done;
                 const size_t skew   = offs & (f->align - 1);
                 const size_t expert = r.dst->nb[2];
+                if (!aheads.empty() && r.size % expert == 0 && done % expert == 0) {
+                    if (ahead * a = find_ahead(r.src + done, expert)) {
+                        ready.push_back({ a, { r.dst, r.offs + done, r.src + done, expert } });
+                        done += expert;
+                        continue;
+                    }
+                }
                 size_t n = std::min(r.size - done, st.slot_size - skew);
                 if (st.unified && n < r.size - done) {
                     n -= n % expert;
@@ -743,7 +872,7 @@ struct moe_cache_reader {
 
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
         size_t n_disp = 0;
-        for (size_t i = 0; i < pieces.size(); ++i) {
+        auto dispatch = [&](size_t i) {
             while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
                 if (s.busy) {
@@ -761,6 +890,26 @@ struct moe_cache_reader {
                 }
                 cv_work.notify_one();
             }
+        };
+        dispatch(0);
+
+        if (!ready.empty() && ahead_backend != nullptr && ahead_backend != backend) {
+            ggml_backend_synchronize(ahead_backend);
+        }
+        for (const auto & [a, r] : ready) {
+            bool res;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_done.wait(lock, [&, a = a] { return a->state != AHEAD_READING; });
+                res = a->state == AHEAD_READ;
+            }
+            ggml_backend_tensor_set_async(backend, r.dst, res ? a->p.buf + a->p.skew : r.src, r.offs, r.size);
+            bytes_ahead_used += res ? r.size : 0;
+            ahead_backend     = backend;
+        }
+
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            dispatch(i);
 
             const piece & p = pieces[i];
             if (p.buf != nullptr) {
@@ -1012,6 +1161,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        ggml_tensor * router = nullptr;     // predicts the experts of this layer from the input of the previous one, if set
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
     };
@@ -1048,6 +1198,7 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
+    std::vector<int32_t> pred;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
@@ -1518,6 +1669,13 @@ struct llama_moe_cache::impl {
                     reader = std::make_unique<moe_cache_reader>(model, cache_backends, max_expert);
                     if (reader->stages.empty()) {
                         reader.reset();
+                    } else if (!reader->aheads.empty() && cpu_share == 0.0f) {
+                        for (size_t il = 1; il < layers.size(); ++il) {
+                            const auto & ml = model.layers[il];
+                            if (layers[il].ig >= 0 && layers[il - 1].ig >= 0 && ml.ffn_gate_inp != nullptr && ml.ffn_exp_probs_b == nullptr) {
+                                layers[il].router = ml.ffn_gate_inp;
+                            }
+                        }
                     }
                 }
             }
@@ -1898,12 +2056,15 @@ struct llama_moe_cache::impl {
 
         // a copy of the 1D ids has no source to read the shape from
         const int32_t n_used = l.n_used;
-        GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
-        const int64_t n_tokens = ggml_nelements(sel)/n_used;
+        const int32_t n_pred = lookup->op_params[0]; // the last ids are the prediction for the next layer
+        GGML_ASSERT(n_used > 0 && (ggml_nelements(sel) - n_pred) % n_used == 0);
+        const int64_t n_tokens = (ggml_nelements(sel) - n_pred)/n_used;
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        pred.assign(ids.end() - n_pred, ids.end());
+        ids.resize(ids.size() - n_pred);
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1977,6 +2138,26 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
+        // read the missing experts of the next layer while the device computes this one
+        if (reader && n_pred > 0) {
+            const layer & l_next = layers[il + 1];
+            const auto  & slots  = groups[l_next.ig].lru;
+            GGML_ASSERT(uploads.empty());
+            for (size_t i = 0; i < pred.size(); ++i) {
+                const int32_t e = pred[i];
+                if (slots.slot_map[il + 1][e] < slots.n_slots || std::find(pred.begin(), pred.begin() + i, e) != pred.begin() + i) {
+                    continue;
+                }
+                for (const ggml_tensor * w : l_next.experts) {
+                    if (!pins.has(w)) {
+                        uploads.push_back({ nullptr, 0, (const uint8_t *) w->data + e*w->nb[2], w->nb[2] });
+                    }
+                }
+            }
+            reader->read_ahead(uploads);
+            uploads.clear();
+        }
+
         return true;
     }
 
@@ -1995,7 +2176,8 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
         if (reader) {
-            LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+            LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s, %.2f MiB read ahead, %.2f MiB of them used\n", reader->bytes/1024.0/1024.0,
+                reader->ok ? "" : ", disabled after a failed read", reader->bytes_ahead/1024.0/1024.0, reader->bytes_ahead_used/1024.0/1024.0);
         }
     }
 };
@@ -2101,6 +2283,22 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
+    // predict the experts of the next layer with its router and the input of this layer, their reads start before the next lookup
+    // the prediction follows the selected experts, so that the callback reads both at once
+    int32_t n_pred = 0;
+    if (pimpl->reader && layer.inp != nullptr && il + 1 < (int32_t) pimpl->layers.size() && pimpl->layers[il + 1].router != nullptr &&
+            selected_experts->ne[1] <= impl::max_in_graph && layer.inp->ne[1] == selected_experts->ne[1]) {
+        ggml_tensor * logits = ggml_mul_mat(ctx0, pimpl->layers[il + 1].router, layer.inp);
+        ggml_tensor * next   = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, selected_experts->ne[0]));
+        ggml_tensor * both   = ggml_concat(ctx0, ids, ggml_reshape_1d(ctx0, next, ggml_nelements(next)), 0);
+        if (ggml_backend_supports_op(pimpl->backend(il), both)) {
+            g.cb(logits, "ffn_moe_next_logits", il);
+            g.cb(both,   "ffn_moe_next_topk",   il);
+            ids    = both;
+            n_pred = ggml_nelements(next);
+        }
+    }
+
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
@@ -2109,6 +2307,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
+    slots->op_params[0] = n_pred;
 
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
 
@@ -2122,7 +2321,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
+    slots = ggml_view_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), 0);
+
+    return { il, slots, cpu_ids };
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,

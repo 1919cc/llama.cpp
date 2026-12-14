@@ -25,6 +25,8 @@ So when the unpinned mmap'd host experts are more than 1.2 times the available m
 
 8 threads read the experts into a ring of slots, and each slot is uploaded as soon as its read is done, so the reads overlap the uploads. This applies to the cache misses and to the experts uploaded for large batches (prompt processing), and only to unpinned experts that are mmap'd (experts pinned in place upload directly from RAM).
 
+With a CPU staging buffer, the reads also run ahead of the graph: each layer applies the router of the next layer to its own input, and the predicted experts that are not cached are read while the device computes the layer. The prediction only starts reads: the experts used are always the ones the router selects. Many predicted experts are not used, so this is off on Apple devices, where the disk is fast; `LLAMA_MOE_CACHE_READ_AHEAD=0` or `1` overrides it.
+
 Closer to the limit, the page cache still holds most of the experts used in decode, so mmap stays faster there. To override the choice:
 
 - `LLAMA_MOE_CACHE_DIRECT_IO=0` keeps the reads through mmap

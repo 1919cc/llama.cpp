@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-moe-cache.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -1358,7 +1359,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 
     // predict the experts of the next layer with its router on this layer's input, so they are read while this layer runs
-    if (llama_expert_prefetch_level(model) >= 2 && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr) {
+    // the MoE cache predicts and reads the experts of its layers itself
+    if (llama_expert_prefetch_level(model) >= 2 && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr &&
+            (moe_cache == nullptr || moe_cache->get_experts(model.layers[il + 1].ffn_down_exps) == nullptr)) {
         const auto & next = model.layers[il + 1];
         ggml_tensor * ids_next = ggml_argsort_top_k(ctx0, build_lora_mm(next.ffn_gate_inp, cur), n_expert_used);
         cb(ids_next, "ffn_moe_topk_next", il);
