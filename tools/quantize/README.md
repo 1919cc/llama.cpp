@@ -55,6 +55,7 @@ Options:
 * `--leave-output-tensor` leave output.weight un(re)quantized. Increases model size but may also increase quality, especially when requantizing
 * `--pure` disable k-quant mixtures and quantizes all tensors to the same type
 * `--imatrix file_name` use data in file_name as importance matrix for quant optimizations
+* `--mean-correction` also reduce the output bias of each row, with the input means stored in the imatrix. Helps most at 3 bits and less; quantization takes 2 to 3 times as long. Needs an imatrix in GGUF format
 * `--include-weights tensor_name` use importance matrix for this tensor (can be specified multiple times)
 * `--exclude-weights tensor_name` use importance matrix for the tensors **not** specified (include/exclude cannot be mixed)
 * `--output-tensor-type` use a specific quant type for the output.weight tensor
@@ -133,6 +134,11 @@ python convert_hf_to_gguf.py --mmproj --outfile mmproj-gemma-4-E2B-it-Q8_0.gguf 
 ```bash
 # quantize model setting tensors attn_v and ffn_down to Q5_K_M and pruning layers 20, 21, and 22
 ./llama-quantize --imatrix imatrix.gguf --tensor-type attn_v=q5_k --tensor-type ffn_down=q5_k --prune-layers 20,21,22 input-model-f32.gguf q4_k_m 8
+```
+
+```bash
+# quantize model to Q2_K with an importance matrix and mean correction
+./llama-quantize --imatrix imatrix.gguf --mean-correction input-model-f32.gguf q2_k 8
 ```
 
 ```bash

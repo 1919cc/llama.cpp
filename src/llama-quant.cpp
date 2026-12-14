@@ -822,6 +822,61 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
     return new_type;
 }
 
+// quantize one row so that the error is small for the mean input too
+// with the input variance v and mean m, the squared output error of a row is sum(v*e^2) + sum(m*e)^2, for the weight error e
+// the importance matrix covers the first term only; the second one is the bias of the output
+// a shift of the weights by k*m/v changes the codes that cost the least for each unit of bias, so only k is searched
+static void quantize_row_mean_corrected(const ggml_type type, const float * x, void * dst, const int64_t n, const float * imatrix, const float * mean,
+        std::vector<float> & buf, std::vector<uint8_t> & tmp) {
+    constexpr int   n_iter  = 2;
+    constexpr float min_var = 0.2f; // fraction of the second moment, keeps the shift finite for a constant input
+
+    const ggml_to_float_t to_float = ggml_get_type_traits(type)->to_float;
+    const size_t row_size = ggml_row_size(type, n);
+
+    buf.resize(4*n);
+    tmp.resize(row_size);
+    float * var   = buf.data();
+    float * dir   = var + n;
+    float * shift = dir + n;
+    float * deq   = shift + n;
+
+    double gain = 0.0; // change of sum(m*w) for a unit of k
+    for (int64_t j = 0; j < n; ++j) {
+        var[j] = std::max(imatrix[j] - mean[j]*mean[j], min_var*imatrix[j]);
+        dir[j] = var[j] > 0.0f ? mean[j]/var[j] : 0.0f;
+        gain  += (double) mean[j]*dir[j];
+    }
+
+    double bias = 0.0;
+    auto eval = [&](const void * q) {
+        to_float(q, deq, n);
+        double err = 0.0;
+        bias = 0.0;
+        for (int64_t j = 0; j < n; ++j) {
+            const double e = x[j] - deq[j];
+            err  += var[j]*e*e;
+            bias += mean[j]*e;
+        }
+        return err + bias*bias;
+    };
+
+    ggml_quantize_chunk(type, x, dst, 0, 1, n, imatrix);
+    double best = eval(dst);
+
+    double k = 0.0;
+    for (int it = 0; it < n_iter && gain > 0.0 && bias*bias > 1e-3*best; ++it) {
+        k += bias/gain;
+        for (int64_t j = 0; j < n; ++j) { shift[j] = x[j] + (float) k*dir[j]; }
+        ggml_quantize_chunk(type, shift, tmp.data(), 0, 1, n, imatrix);
+        const double cur = eval(tmp.data());
+        if (cur < best) {
+            best = cur;
+            std::memcpy(dst, tmp.data(), row_size);
+        }
+    }
+}
+
 // quantize rows [first_row, first_row + nrows), indexed globally across all expert matrices
 // note: chunks never cross an expert boundary since each expert has its own imatrix slice
 static size_t llama_tensor_quantize_impl(ggml_type new_type,
@@ -833,23 +888,33 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     int64_t nrows_per_expert,
     int64_t n_per_row,
     const float * imatrix,
+    const float * mean,
     std::vector<std::thread> & workers,
     const int nthread
 ) {
     const size_t row_size = ggml_row_size(new_type, n_per_row);
 
-    auto imatrix_for_row = [=](int64_t row_global) {
-        return imatrix ? imatrix + (row_global / nrows_per_expert) * n_per_row : nullptr;
+    auto quantize_rows = [=](const float * src, void * dst, int64_t row_global, int64_t n, std::vector<float> & buf, std::vector<uint8_t> & tmp) -> size_t {
+        const int64_t offs = (row_global / nrows_per_expert) * n_per_row;
+        if (!imatrix || !mean) {
+            return ggml_quantize_chunk(new_type, src, dst, 0, n, n_per_row, imatrix ? imatrix + offs : nullptr);
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            quantize_row_mean_corrected(new_type, src + i*n_per_row, (char *) dst + i*row_size, n_per_row, imatrix + offs, mean + offs, buf, tmp);
+        }
+        return (size_t) n*row_size;
     };
 
     if (nthread < 2) {
         // single-thread
+        std::vector<float> buf;
+        std::vector<uint8_t> tmp;
         size_t new_size = 0;
         for (int64_t row = 0; row < nrows;) {
             const int64_t row_global = first_row + row;
             const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            size_t this_size = quantize_rows(f32_data + row * n_per_row, this_data, row_global, this_nrow, buf, tmp);
             if (!ggml_validate_row_data(new_type, this_data, this_size)) { throw std::runtime_error("quantized data validation failed"); }
 
             new_size += this_size;
@@ -864,8 +929,10 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     size_t new_size = 0;
     bool valid = true;
     auto compute = [&mutex, &counter, &new_size, &valid, new_type, f32_data, new_data, chunk_size,
-            first_row, nrows, nrows_per_expert, n_per_row, row_size, imatrix_for_row] {
+            first_row, nrows, nrows_per_expert, n_per_row, row_size, quantize_rows] {
         const int64_t nrows_per_chunk = chunk_size / n_per_row;
+        std::vector<float> buf;
+        std::vector<uint8_t> tmp;
         size_t local_size = 0;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex);
@@ -881,7 +948,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             lock.unlock();
 
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            size_t this_size = quantize_rows(f32_data + row * n_per_row, this_data, row_global, this_nrow, buf, tmp);
             local_size += this_size;
 
             // validate the quantized data
@@ -3455,6 +3522,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
+    if (params->mean_correction && !activations_data) {
+        LLAMA_LOG_WARN("%s: mean correction needs an imatrix with input means (GGUF format), ignoring it\n", __func__);
+    }
+
     // report missing imatrix coverage early
     if (values_data) {
         std::vector<std::string> no_imatrix;
@@ -3701,6 +3772,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
                 }
 
+                // an old imatrix has no input means
+                const float * mean = nullptr;
+                if (params->mean_correction && imatrix && activations_data && ggml_is_quantized(new_type)) {
+                    const auto it = activations_data->find(tm.remapped_imatrix_name);
+                    if (it != activations_data->end() && it->second.size() == (size_t) tensor->ne[0]*tensor->ne[2]*tensor->ne[3]) {
+                        mean = it->second.data();
+                    }
+                }
+
                 std::vector<float> uniform_weights;
                 if (!imatrix && type_needs_uniform_weights(new_type)) {
                     uniform_weights.assign(tensor->ne[0]*tensor->ne[2]*tensor->ne[3], 1.0f);
@@ -3754,7 +3834,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, mean, workers, nthread_use);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
@@ -3803,6 +3883,7 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.pure                        =*/ false,
         /*.keep_split                  =*/ false,
         /*.dry_run                     =*/ false,
+        /*.mean_correction             =*/ false,
         /*.imatrix                     =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.tt_overrides                =*/ nullptr,
