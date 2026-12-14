@@ -587,14 +587,15 @@ struct moe_cache_reader {
             stage st;
             st.slot_size = slot_size;
             size_t pad = 0;
-            // unified memory: no pinned host buffer type, the uploads read a CPU buffer directly
-            if (buft == nullptr) {
+            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*st.slot_size) : nullptr);
+            // unified memory: no pinned host buffer type, or direct reads into it fail (dma-buf), the uploads read a CPU buffer directly
+            if (buft == nullptr || (buf && !can_read_into((uint8_t *) ggml_backend_buffer_get_base(buf.get()), align_max))) {
                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                 pad  = align_max;
                 st.unified   = true;
                 st.slot_size = std::max(slot_size, GGML_PAD(max_expert, align_max) + align_max);
+                buf.reset(ggml_backend_buft_alloc_buffer(buft, n_slots*st.slot_size + pad));
             }
-            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*st.slot_size + pad) : nullptr);
             uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
             if (base != nullptr && pad > 0) {
                 base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
@@ -679,6 +680,12 @@ struct moe_cache_reader {
             }
         }
         return nullptr;
+    }
+
+    bool can_read_into(uint8_t * buf, size_t align) const {
+        const file & f = files.front();
+        return buf != nullptr && (uintptr_t) buf % align == 0 &&
+            read_piece({ f.fd, 0, align, std::min(align, f.size), f.align, buf, nullptr, 0, nullptr, 0, 0 });
     }
 
     // a short read continues at an aligned offset
