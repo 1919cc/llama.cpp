@@ -269,6 +269,18 @@ Example Video:
 
 If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
 
+### Adaptive Draft Length
+
+With `--spec-draft-adaptive`, `--spec-draft-n-max` is only the upper limit: the time of the rounds and the acceptance of each draft position are measured, and each round uses the length with the most expected tokens per second.
+It drafts nothing when plain decoding is faster, e.g. for text that the draft model predicts badly.
+The sequences that are decoded together share this length, so with more parallel slots the drafts are usually shorter.
+As with any other draft length, only tokens that the target accepts are used. The first rounds measure a few lengths, so short answers gain less.
+It applies to the implementations with a draft model, not to the n-gram ones. `--spec-draft-n-min` is the shortest draft other than no draft.
+
+```bash
+llama-server -m target.gguf -md draft.gguf --spec-draft-n-max 8 --spec-draft-adaptive
+```
+
 ### Backend Sampling
 
 Use `--backend-sampling` to run supported target-model samplers on the model backend. Draft-model sampling uses the backend by default and can be controlled with `--spec-draft-backend-sampling` and `--no-spec-draft-backend-sampling`.
@@ -310,6 +322,9 @@ Use exactly one of these options:
 --spec-draft-n-min                      N
                                         minimum number of draft tokens to use for speculative decoding (default: 0)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN)
+--spec-draft-adaptive, --no-spec-draft-adaptive
+                                        pick the number of tokens to draft, from 0 to --spec-draft-n-max, by the measured acceptance and speed (default: disabled)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_ADAPTIVE)
 --spec-draft-n-ubatch                   N
                                         physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)

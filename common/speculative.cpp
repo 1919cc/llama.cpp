@@ -884,7 +884,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -1333,7 +1334,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1542,7 +1543,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1710,7 +1711,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2385,7 +2386,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2907,6 +2909,208 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+common_speculative_len_ctl::common_speculative_len_ctl(int32_t n_seq, int32_t n_min, int32_t n_max) {
+    n_max = std::max(n_max, 1);
+    n_min = std::min(std::max(n_min, 1), n_max);
+
+    std::vector<arm> lens = { { 0 } };
+    for (int32_t n = n_min; n <= n_max; ++n) {
+        lens.push_back({ n });
+    }
+
+    arms.assign(n_seq, lens);
+    acc.assign(n_seq, { std::vector<double>(n_max, 0.8), std::vector<int32_t>(n_max, 0) });
+}
+
+double common_speculative_len_ctl::n_gain(llama_seq_id seq_id, int32_t n_draft) const {
+    double res = 1.0;
+    double p   = 1.0;
+    for (int32_t i = 0; i < n_draft; ++i) {
+        p   *= acc[seq_id].p[i];
+        res += p;
+    }
+    return res;
+}
+
+double common_speculative_len_ctl::t_round(int32_t n_par, int32_t n_draft) const {
+    const arm * lo = nullptr;
+    const arm * hi = nullptr;
+    for (const auto & a : arms[n_par - 1]) {
+        if (a.n_obs == 0) {
+            continue;
+        }
+        if (a.n_draft <= n_draft) {
+            lo = &a;
+        }
+        if (a.n_draft >= n_draft && hi == nullptr) {
+            hi = &a;
+        }
+    }
+    if (lo == nullptr || hi == nullptr || lo == hi) {
+        const arm * a = lo ? lo : hi;
+        return a ? a->t_us : 0.0;
+    }
+    return lo->t_us + (hi->t_us - lo->t_us)*(n_draft - lo->n_draft)/(hi->n_draft - lo->n_draft);
+}
+
+int32_t common_speculative_len_ctl::pick(const std::vector<llama_seq_id> & seqs, int32_t n_limit) {
+    static constexpr int32_t n_probe_min = 32;   // rounds between two probes of another length
+    static constexpr int32_t n_probe_max = 128;  // the probes get rare while the best length stays
+    static constexpr double  min_gain    = 1.05; // a change of the length builds new graphs, it must pay off
+
+    const int32_t n_par = seqs.size();
+    const auto &  lens  = arms[n_par - 1];
+
+    size_t n_lens = 1;
+    while (n_lens < lens.size() && lens[n_lens].n_draft <= n_limit) {
+        n_lens++;
+    }
+
+    // the first round of a probe is not measured
+    if (n_probing > 0 && n_last <= n_limit) {
+        n_probing--;
+        return n_last;
+    }
+    n_probing = 0;
+
+    // slower than no draft even if all the tokens are accepted
+    auto hopeless = [&](size_t i) {
+        return (lens[i].n_draft + 1)*t_round(n_par, 0) < t_round(n_par, lens[i].n_draft);
+    };
+
+    // measure 3 lengths first
+    if (std::count_if(lens.begin(), lens.end(), [](const arm & a) { return a.n_obs > 0; }) < 3) {
+        for (const size_t i : { (size_t) 0, n_lens/2, n_lens - 1 }) {
+            if (lens[i].n_obs == 0) {
+                return n_last = lens[i].n_draft;
+            }
+            if (hopeless(i)) {
+                break;
+            }
+        }
+    }
+
+    auto rate = [&](size_t i) {
+        double gain = 0.0;
+        for (const llama_seq_id seq_id : seqs) {
+            gain += n_gain(seq_id, lens[i].n_draft);
+        }
+        return gain/t_round(n_par, lens[i].n_draft);
+    };
+
+    size_t best   = 0;
+    size_t last   = n_lens;
+    double best_v = 0.0;
+    for (size_t i = 0; i < n_lens; ++i) {
+        const double v = rate(i);
+        if (v > best_v) {
+            best_v = v;
+            best   = i;
+        }
+        if (lens[i].n_draft == n_last) {
+            last = i;
+        }
+    }
+    if (last < n_lens && best_v < min_gain*rate(last)) {
+        best = last;
+    }
+    if (lens[best].n_draft != n_best) {
+        n_best   = lens[best].n_draft;
+        n_probe  = n_probe_min;
+        n_rounds = 0;
+    }
+
+    if (++n_rounds >= n_probe && n_lens > 1) {
+        // the least measured length that can be near the best one, else the shortest draft to follow the acceptance
+        size_t i_probe = n_lens;
+        for (size_t i = 0; i < n_lens; ++i) {
+            if (i == best || rate(i) < 0.6*best_v) {
+                continue;
+            }
+            if (i_probe == n_lens || lens[i].n_obs < lens[i_probe].n_obs || (lens[i].n_obs == lens[i_probe].n_obs && rate(i) > rate(i_probe))) {
+                i_probe = i;
+            }
+        }
+        if (i_probe == n_lens) {
+            i_probe = best == 0 ? 1 : best - 1;
+        }
+
+        const bool rare = lens[i_probe].n_obs > 0 && hopeless(i_probe);
+
+        n_rounds  = 0;
+        n_probe   = lens[i_probe].n_obs == 0 ? n_probe_min : std::min(2*n_probe, rare ? 8*n_probe_max : n_probe_max);
+        n_probing = rare ? 1 : 3;
+        return n_last = lens[i_probe].n_draft;
+    }
+
+    return n_last = lens[best].n_draft;
+}
+
+void common_speculative_len_ctl::observe_time(int32_t n_par, int32_t n_draft, double t_us) {
+    const bool same = n_par == n_par_obs && n_draft == n_draft_obs;
+
+    n_par_obs   = n_par;
+    n_draft_obs = n_draft;
+
+    if (!same || t_us <= 0.0) {
+        return;
+    }
+    for (auto & a : arms[n_par - 1]) {
+        if (a.n_draft != n_draft) {
+            continue;
+        }
+        if (a.n_obs == 0) {
+            // the time of a longer draft is an upper limit
+            a.t_us = t_us;
+            for (const auto & b : arms[n_par - 1]) {
+                if (b.n_obs > 0 && b.n_draft > n_draft) {
+                    a.t_us = std::min(a.t_us, b.t_us);
+                }
+            }
+        } else if (a.n_obs == 1) {
+            a.t_us = std::min(a.t_us, t_us);
+        } else {
+            // a round can wait for other work, limit its weight
+            a.t_us += std::max(0.1, 1.0/(a.n_obs + 1))*(std::min(t_us, 1.5*a.t_us) - a.t_us);
+        }
+        a.n_obs++;
+        return;
+    }
+}
+
+void common_speculative_len_ctl::observe_acc(llama_seq_id seq_id, int32_t n_draft, int32_t n_acc) {
+    auto & a = acc[seq_id];
+
+    if (n_draft <= 0 || n_draft > (int32_t) a.p.size()) {
+        return;
+    }
+
+    n_acc = std::min(n_acc, n_draft);
+    for (int32_t i = 0; i < n_draft && i <= n_acc; ++i) {
+        a.p[i] += std::max(0.03, 1.0/(a.n_obs[i] + 4))*((i < n_acc ? 1.0 : 0.0) - a.p[i]);
+        a.n_obs[i]++;
+    }
+
+    // the positions after the draft are not measured, they follow its last position
+    for (size_t i = n_draft; i < a.p.size(); ++i) {
+        a.p[i] += 0.02*(a.p[n_draft - 1] - a.p[i]);
+    }
+}
+
+// the round that the length controller measures
+struct common_speculative_round {
+    struct seq {
+        llama_pos pos0    = -1; // -1 = not in the round
+        int32_t   n_draft = 0;  // 0 = no draft of the draft model
+    };
+
+    std::vector<seq> seqs;
+
+    int64_t t_start_us = 0;
+    int32_t n_draft    = 0;
+    int32_t n_par      = 0; // 0 = the time is not measured
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2917,7 +3121,26 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // adaptive draft length of the implementations with a draft model, null if disabled
+    std::unique_ptr<common_speculative_len_ctl> len_ctl;
+    common_speculative_round                    round;
 };
+
+static bool common_speculative_is_draft_model(common_speculative_type type) {
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            return true;
+        default:
+            return false;
+    }
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -3518,7 +3741,22 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .len_ctl     = */ {},
+        /* .round       = */ {},
     });
+
+    if (params.draft.adaptive) {
+        for (const auto & impl : result->impls) {
+            if (common_speculative_is_draft_model(impl->type) && impl->n_max > 0) {
+                result->len_ctl = std::make_unique<common_speculative_len_ctl>(n_seq, params.draft.n_min, impl->n_max);
+                result->round.seqs.resize(n_seq);
+                break;
+            }
+        }
+        if (!result->len_ctl) {
+            SPC_WRN("%s", "the adaptive draft length needs a draft model, it is disabled\n");
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -3570,6 +3808,11 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    if (spec->len_ctl) {
+        spec->round.seqs[seq_id] = {};
+        spec->round.n_par        = 0;
+    }
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
@@ -3614,11 +3857,86 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    auto * len_ctl = spec->len_ctl.get();
+    auto & round   = spec->round;
+
+    // a round ends where the next one starts
+    if (len_ctl) {
+        const int64_t t_now_us = ggml_time_us();
+
+        bool same = true; // the same sequences draft again
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            const auto & dp = dparams[i];
+            auto &       rs = round.seqs[i];
+
+            const bool ended = dp.drafting && rs.pos0 >= 0 && dp.pos0 > rs.pos0;
+            if (ended) {
+                len_ctl->observe_acc(i, rs.n_draft, dp.pos0 - rs.pos0 - 1);
+            }
+            same = same && (ended || (!dp.drafting && rs.pos0 < 0));
+
+            rs = {};
+            if (dp.drafting) {
+                rs.pos0 = dp.pos0;
+            }
+        }
+        if (same && round.n_par > 0) {
+            len_ctl->observe_time(round.n_par, round.n_draft, t_now_us - round.t_start_us);
+        }
+
+        round.t_start_us = t_now_us;
+        round.n_par      = 0;
+    }
+
     for (auto & impl : spec->impls) {
+        std::vector<int32_t> n_max_prev; // the limits of the caller
+        std::vector<bool>    skipped;
+
+        if (len_ctl && common_speculative_is_draft_model(impl->type)) {
+            n_max_prev.resize(dparams.size());
+            skipped.resize(dparams.size());
+
+            std::vector<llama_seq_id> seqs;
+            int32_t n_limit = 0;
+            bool    all     = true; // all the sequences of the round draft here
+            for (size_t i = 0; i < dparams.size(); ++i) {
+                n_max_prev[i] = dparams[i].n_max;
+                if (dparams[i].drafting) {
+                    seqs.push_back(i);
+                    n_limit = std::max(n_limit, dparams[i].n_max > 0 ? dparams[i].n_max : INT32_MAX);
+                }
+                all = all && dparams[i].drafting == (round.seqs[i].pos0 >= 0);
+            }
+
+            const int32_t n = len_ctl->pick(seqs, n_limit);
+            for (const llama_seq_id i : seqs) {
+                auto & dp = dparams[i];
+                if (dp.n_max > 0 && dp.n_max < n) {
+                    all = false; // cut by the caller
+                } else {
+                    dp.n_max = n;
+                }
+                round.seqs[i].n_draft = dp.n_max;
+                if (n == 0) {
+                    dp.drafting = false;
+                    skipped[i]  = true;
+                }
+            }
+
+            round.n_draft = n;
+            round.n_par   = all ? seqs.size() : 0;
+        }
+
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+
+        for (size_t i = 0; i < skipped.size(); ++i) {
+            if (skipped[i]) {
+                dparams[i].drafting = true;
+            }
         }
 
         int n_drafting = 0;
@@ -3659,6 +3977,14 @@ void common_speculative_draft(common_speculative * spec) {
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
                 }
+            }
+
+            if (!n_max_prev.empty()) {
+                dp.n_max = n_max_prev[seq_id];
+            } else if (len_ctl && !dp.drafting) {
+                // not a draft of the draft model
+                round.seqs[seq_id].n_draft = 0;
+                round.n_par                = 0;
             }
 
             if (dp.drafting) {

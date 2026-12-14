@@ -53,6 +53,54 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// picks the draft length with the most expected tokens per second, from the measured rounds
+// a round = draft, verify and sample, shared by all the sequences that draft in it; a draft length of 0 = no draft
+// the sequences of a round get the same length: one sequence cannot see what a longer draft costs the others
+struct common_speculative_len_ctl {
+    common_speculative_len_ctl(int32_t n_seq, int32_t n_min, int32_t n_max);
+
+    // the draft length of the next round of these sequences, at most n_limit
+    int32_t pick(const std::vector<llama_seq_id> & seqs, int32_t n_limit);
+
+    // n_acc of n_draft tokens of a sequence were accepted
+    void observe_acc(llama_seq_id seq_id, int32_t n_draft, int32_t n_acc);
+
+    // a round of n_par sequences took t_us, ignored if the round before had another shape (it builds new graphs)
+    void observe_time(int32_t n_par, int32_t n_draft, double t_us);
+
+    // expected tokens of a sequence in a round, with the token sampled by the target
+    double n_gain(llama_seq_id seq_id, int32_t n_draft) const;
+
+    // expected time of a round of n_par sequences, between the measured lengths it is interpolated
+    double t_round(int32_t n_par, int32_t n_draft) const;
+
+private:
+    struct arm {
+        int32_t n_draft;
+        int32_t n_obs = 0;
+        double  t_us  = 0.0;
+    };
+
+    // acceptance of each position of the draft, given that the ones before are accepted
+    struct acceptance {
+        std::vector<double>  p;
+        std::vector<int32_t> n_obs;
+    };
+
+    std::vector<std::vector<arm>> arms; // [n_par - 1] the allowed draft lengths, ascending
+    std::vector<acceptance>       acc;  // [n_seq]
+
+    int32_t n_best    = -1; // the best length
+    int32_t n_last    = -1; // the last picked length, the best one or a probe
+    int32_t n_rounds  = 0;  // rounds since the last probe
+    int32_t n_probe   = 0;  // rounds between two probes
+    int32_t n_probing = 0;  // rounds left of the current probe
+
+    // shape of the last round given to observe_time
+    int32_t n_par_obs   = 0;
+    int32_t n_draft_obs = 0;
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
