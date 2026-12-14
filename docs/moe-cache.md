@@ -19,7 +19,7 @@ So when the unpinned mmap'd host experts are more than 1.2 times the available m
 
 | Platform | Direct I/O | Staging buffer |
 |---|---|---|
-| Linux | `O_DIRECT` | pinned, 64 MiB per GPU |
+| Linux, Android | `O_DIRECT` | pinned, 64 MiB per GPU, or a CPU buffer if the device has no pinned memory (Hexagon) |
 | Windows | unbuffered overlapped reads | pinned, 64 MiB per GPU |
 | iOS | `F_NOCACHE` | CPU buffer (unified memory), 64 MiB per GPU |
 

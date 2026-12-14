@@ -502,7 +502,9 @@ struct moe_cache_reader {
     struct stage {
         ggml_backend_buffer_ptr buf;
         std::vector<slot> slots;
-        size_t next = 0; // slot of the next piece
+        size_t slot_size;
+        size_t next = 0;        // slot of the next piece
+        bool   unified = false; // CPU buffer, the device can store the weights in another layout: upload whole experts
     };
 
     std::vector<file> files;
@@ -521,7 +523,8 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
-    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+    // max_expert: bytes of the largest expert of a weight
+    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, size_t max_expert) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -558,15 +561,17 @@ struct moe_cache_reader {
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+            stage st;
+            st.slot_size = slot_size;
             size_t pad = 0;
-#if defined(__APPLE__)
-            // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
+            // unified memory: no pinned host buffer type, the uploads read a CPU buffer directly
             if (buft == nullptr) {
                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                 pad  = align_max;
+                st.unified   = true;
+                st.slot_size = std::max(slot_size, GGML_PAD(max_expert, align_max) + align_max);
             }
-#endif
-            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
+            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*st.slot_size + pad) : nullptr);
             uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
             if (base != nullptr && pad > 0) {
                 base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
@@ -575,19 +580,23 @@ struct moe_cache_reader {
                 LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
                 continue;
             }
-            stage & st = stages[backend];
             st.buf = std::move(buf);
             for (int32_t i = 0; i < n_slots; ++i) {
-                st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+                st.slots.push_back({ base + i*st.slot_size, ggml_backend_event_new(dev), false });
             }
+            stages[backend] = std::move(st);
+        }
+        if (stages.empty()) {
+            return;
         }
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d slots per device\n", __func__, n_threads, n_slots);
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
+        GGML_UNUSED(max_expert);
         GGML_UNUSED(n_slots);
         LLAMA_LOG_WARN("%s: direct I/O is not supported on this platform, the experts are read through mmap\n", __func__);
 #endif
@@ -714,7 +723,11 @@ struct moe_cache_reader {
             for (size_t done = 0; done < r.size; ) {
                 const size_t offs   = (r.src - f->addr) + done;
                 const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(r.size - done, slot_size - skew);
+                const size_t expert = r.dst->nb[2];
+                size_t n = std::min(r.size - done, st.slot_size - skew);
+                if (st.unified && n < r.size - done) {
+                    n -= n % expert;
+                }
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
@@ -1496,7 +1509,13 @@ struct llama_moe_cache::impl {
                             cache_backends.push_back(d.backend);
                         }
                     }
-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends);
+                    size_t max_expert = 0;
+                    for (const group & g : groups) {
+                        for (const ggml_tensor * t : g.ref) {
+                            max_expert = std::max(max_expert, t->nb[2]);
+                        }
+                    }
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, max_expert);
                     if (reader->stages.empty()) {
                         reader.reset();
                     }
