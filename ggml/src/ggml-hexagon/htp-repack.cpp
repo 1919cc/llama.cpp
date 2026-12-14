@@ -1787,9 +1787,56 @@ static inline uint8_t iq3_s_code(uint8_t grid, bool neg) {
     return ((grid - 1) / 2) | (neg ? 8 : 0);
 }
 
+// the codes of the grid entries, one code per byte, and the sign bits of the codes of 8 values
+struct iq_code_tables {
+    uint64_t iq2xxs[256];
+    uint64_t iq2xs[512];
+    uint64_t iq2s[1024];
+    uint64_t iq1s[2048];
+    uint32_t iq3xxs[256];
+    uint32_t iq3s[512];
+    uint64_t sign[256]; // 1 in byte j if bit j is set
+
+    iq_code_tables() {
+        fill(iq2xxs, iq2xxs_grid, [](uint8_t v) { return iq2_code(v, false); });
+        fill(iq2xs,  iq2xs_grid,  [](uint8_t v) { return iq2_code(v, false); });
+        fill(iq2s,   iq2s_grid,   [](uint8_t v) { return iq2_code(v, false); });
+        fill(iq1s,   iq1s_grid,   [](uint8_t v) { return iq1_code((int8_t) v, true); });
+        fill(iq3xxs, iq3xxs_grid, [](uint8_t v) { return iq3_xxs_code(v, false); });
+        fill(iq3s,   iq3s_grid,   [](uint8_t v) { return iq3_s_code(v, false); });
+        for (int i = 0; i < 256; i++) {
+            uint8_t b[8];
+            for (int j = 0; j < 8; j++) {
+                b[j] = (i >> j) & 1;
+            }
+            memcpy(&sign[i], b, sizeof(b));
+        }
+    }
+
+    template <typename T, int N, typename G, typename F>
+    static void fill(T (&codes)[N], const G * grid, F && code_of) {
+        static_assert(sizeof(T) == sizeof(G), "one code per grid value");
+        for (int i = 0; i < N; i++) {
+            uint8_t b[sizeof(T)];
+            memcpy(b, grid + i, sizeof(b));
+            for (uint8_t & v : b) {
+                v = code_of(v);
+            }
+            memcpy(&codes[i], b, sizeof(b));
+        }
+    }
+
+    static const iq_code_tables & get() {
+        static const iq_code_tables tables;
+        return tables;
+    }
+};
+
 // one row of an IQ2 / IQ1 tensor: ne0 codes and ne0 / 16 scales
 static void iq_lut3_decode_row(enum ggml_type type, const void * row, int64_t ne0, uint8_t * codes, float * scales) {
     const int64_t nb = ne0 / QK_K;
+
+    const iq_code_tables & tab = iq_code_tables::get();
 
     for (int64_t i = 0; i < nb; i++) {
         uint8_t * c  = codes  + i * QK_K;
@@ -1805,11 +1852,8 @@ static void iq_lut3_decode_row(enum ggml_type type, const void * row, int64_t ne
                     const uint8_t * aux8 = (const uint8_t *) aux32;
                     sc[2 * ib32 + 0] = sc[2 * ib32 + 1] = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
                     for (int l = 0; l < 4; l++) {
-                        const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[l]);
-                        const uint8_t   signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
-                        for (int j = 0; j < 8; j++) {
-                            c[32 * ib32 + 8 * l + j] = iq2_code(grid[j], signs & kmask_iq2xs[j]);
-                        }
+                        const uint64_t v = tab.iq2xxs[aux8[l]] | (tab.sign[ksigns_iq2xs[(aux32[1] >> 7 * l) & 127]] << 2);
+                        memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
                     }
                 }
             } break;
@@ -1821,11 +1865,8 @@ static void iq_lut3_decode_row(enum ggml_type type, const void * row, int64_t ne
                     sc[2 * ib32 + 0] = d * (0.5f + (x->scales[ib32] & 0xf)) * 0.25f;
                     sc[2 * ib32 + 1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
                     for (int l = 0; l < 4; l++) {
-                        const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (x->qs[4 * ib32 + l] & 511));
-                        const uint8_t   signs = ksigns_iq2xs[x->qs[4 * ib32 + l] >> 9];
-                        for (int j = 0; j < 8; j++) {
-                            c[32 * ib32 + 8 * l + j] = iq2_code(grid[j], signs & kmask_iq2xs[j]);
-                        }
+                        const uint64_t v = tab.iq2xs[x->qs[4 * ib32 + l] & 511] | (tab.sign[ksigns_iq2xs[x->qs[4 * ib32 + l] >> 9]] << 2);
+                        memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
                     }
                 }
             } break;
@@ -1839,10 +1880,8 @@ static void iq_lut3_decode_row(enum ggml_type type, const void * row, int64_t ne
                     sc[2 * ib32 + 0] = d * (0.5f + (x->scales[ib32] & 0xf)) * 0.25f;
                     sc[2 * ib32 + 1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
                     for (int l = 0; l < 4; l++) {
-                        const uint8_t * grid = (const uint8_t *) (iq2s_grid + (qs[l] | (x->qh[ib32] << (8 - 2 * l) & 0x300)));
-                        for (int j = 0; j < 8; j++) {
-                            c[32 * ib32 + 8 * l + j] = iq2_code(grid[j], signs[l] & kmask_iq2xs[j]);
-                        }
+                        const uint64_t v = tab.iq2s[qs[l] | (x->qh[ib32] << (8 - 2 * l) & 0x300)] | (tab.sign[signs[l]] << 2);
+                        memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
                     }
                     qs    += 4;
                     signs += 4;
@@ -1856,10 +1895,8 @@ static void iq_lut3_decode_row(enum ggml_type type, const void * row, int64_t ne
                     const uint16_t qh = x->qh[ib];
                     sc[2 * ib + 0] = sc[2 * ib + 1] = d * (2 * ((qh >> 12) & 7) + 1) / 8;
                     for (int l = 0; l < 4; l++) {
-                        const int8_t * grid = (const int8_t *) (iq1s_grid + (x->qs[4 * ib + l] | (((qh >> 3 * l) & 7) << 8)));
-                        for (int j = 0; j < 8; j++) {
-                            c[32 * ib + 8 * l + j] = iq1_code(grid[j], qh & 0x8000);
-                        }
+                        const uint64_t v = tab.iq1s[x->qs[4 * ib + l] | (((qh >> 3 * l) & 7) << 8)] | (qh & 0x8000 ? 0 : tab.sign[0xff]);
+                        memcpy(c + 32 * ib + 8 * l, &v, sizeof(v));
                     }
                 }
             } break;
@@ -1881,10 +1918,8 @@ static void iq_lut3_decode_row(enum ggml_type type, const void * row, int64_t ne
                     };
                     const bool delta_neg[4] = { (qh[0] & 0x08) != 0, (qh[0] & 0x80) != 0, (qh[1] & 0x08) != 0, (qh[1] & 0x80) != 0 };
                     for (int l = 0; l < 4; l++) {
-                        const int8_t * grid = (const int8_t *) (iq1s_grid + idx[l]);
-                        for (int j = 0; j < 8; j++) {
-                            c[32 * ib + 8 * l + j] = iq1_code(grid[j], delta_neg[l]);
-                        }
+                        const uint64_t v = tab.iq1s[idx[l]] | (delta_neg[l] ? 0 : tab.sign[0xff]);
+                        memcpy(c + 32 * ib + 8 * l, &v, sizeof(v));
                     }
                     qs += 4;
                     qh += 2;
@@ -1925,7 +1960,7 @@ static void repack_iq_lut3_tiled(ggml_tensor * t, const void * data, size_t size
                 const int64_t r0 = (int64_t) ct * 32;
                 const int rows_in_ct = (int) (std::min)((int64_t) 32, ne1 - r0);
                 uint8_t * ct_dst = matrix_dst + (size_t) ct * ct_bytes;
-                // padding rows and the OR-ed bits below need zeroed tiles
+                // the padding rows are zero
                 memset(ct_dst, 0, ct_bytes);
 
                 for (int row = 0; row < rows_in_ct; row++) {
@@ -1937,15 +1972,18 @@ static void repack_iq_lut3_tiled(ggml_tensor * t, const void * data, size_t size
                         uint8_t   * hi_pl = tile + 256;
                         ggml_half * sc_pl = (ggml_half *) (tile + 384);
 
-                        for (int lk = 0; lk < 32; lk++) {
-                            const uint8_t code = codes[kt * 32 + lk];
-                            const int g   = lk >> 2;
-                            const int pos = row * 4 + (lk & 3);
-                            lo_pl[(g >> 2) * 128 + pos] |= (uint8_t) ((code & 3) << ((g & 3) * 2));
-                            if (code & 4) {
-                                hi_pl[pos] |= (uint8_t) (1 << g);
-                            }
+                        // 4 codes at a time, one per byte
+                        uint32_t w[8];
+                        memcpy(w, &codes[kt * 32], sizeof(w));
+                        uint32_t lo[2] = { 0, 0 };
+                        uint32_t hi    = 0;
+                        for (int g = 0; g < 8; g++) {
+                            lo[g >> 2] |= (w[g] & 0x03030303u) << ((g & 3) * 2);
+                            hi         |= ((w[g] >> 2) & 0x01010101u) << g;
                         }
+                        memcpy(lo_pl + row * 4,       &lo[0], sizeof(uint32_t));
+                        memcpy(lo_pl + row * 4 + 128, &lo[1], sizeof(uint32_t));
+                        memcpy(hi_pl + row * 4,       &hi,    sizeof(uint32_t));
                         for (int sub = 0; sub < 2; sub++) {
                             sc_pl[sub * 32 + row] = GGML_FP32_TO_FP16(scales[kt * 2 + sub]);
                         }
@@ -2060,9 +2098,11 @@ static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset
 
 // IQ3_XXS / IQ3_S data as IQ4_NL blocks of 4-bit codes, one block per 32 values
 static void iq_lut4_to_iq4_nl(enum ggml_type type, const void * data, int64_t nb, block_iq4_nl * y) {
+    const iq_code_tables & tab = iq_code_tables::get();
+
     for (int64_t i = 0; i < nb; i++) {
-        uint8_t c[QK_K];
-        float   db[QK_K / 32];
+        uint64_t c[QK_K / 8];
+        float    db[QK_K / 32];
 
         if (type == GGML_TYPE_IQ3_XXS) {
             const block_iq3_xxs * x = (const block_iq3_xxs *) data + i;
@@ -2074,13 +2114,8 @@ static void iq_lut4_to_iq4_nl(enum ggml_type type, const void * data, int64_t nb
                 memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(aux32));
                 db[ib32] = d * (0.5f + (aux32 >> 28)) * 0.5f;
                 for (int l = 0; l < 4; l++) {
-                    const uint8_t   signs = ksigns_iq2xs[(aux32 >> 7 * l) & 127];
-                    const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + qs[2 * l + 0]);
-                    const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + qs[2 * l + 1]);
-                    for (int j = 0; j < 4; j++) {
-                        c[32 * ib32 + 8 * l + j + 0] = iq3_xxs_code(grid1[j], signs & kmask_iq2xs[j + 0]);
-                        c[32 * ib32 + 8 * l + j + 4] = iq3_xxs_code(grid2[j], signs & kmask_iq2xs[j + 4]);
-                    }
+                    c[4 * ib32 + l] = tab.iq3xxs[qs[2 * l + 0]] | ((uint64_t) tab.iq3xxs[qs[2 * l + 1]] << 32) |
+                        (tab.sign[ksigns_iq2xs[(aux32 >> 7 * l) & 127]] << 3);
                 }
                 qs += 8;
             }
@@ -2094,12 +2129,9 @@ static void iq_lut4_to_iq4_nl(enum ggml_type type, const void * data, int64_t nb
             for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
                 db[ib32] = d * (1 + 2 * ((x->scales[ib32 / 2] >> 4 * (ib32 % 2)) & 0xf));
                 for (int l = 0; l < 4; l++) {
-                    const uint8_t * grid1 = (const uint8_t *) (iq3s_grid + (qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)));
-                    const uint8_t * grid2 = (const uint8_t *) (iq3s_grid + (qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)));
-                    for (int j = 0; j < 4; j++) {
-                        c[32 * ib32 + 8 * l + j + 0] = iq3_s_code(grid1[j], signs[l] & kmask_iq2xs[j + 0]);
-                        c[32 * ib32 + 8 * l + j + 4] = iq3_s_code(grid2[j], signs[l] & kmask_iq2xs[j + 4]);
-                    }
+                    const uint32_t g1 = tab.iq3s[qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)];
+                    const uint32_t g2 = tab.iq3s[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)];
+                    c[4 * ib32 + l] = g1 | ((uint64_t) g2 << 32) | (tab.sign[signs[l]] << 3);
                 }
                 qh    += 1;
                 qs    += 8;
@@ -2110,9 +2142,8 @@ static void iq_lut4_to_iq4_nl(enum ggml_type type, const void * data, int64_t nb
         for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
             block_iq4_nl * b = &y[i * (QK_K / 32) + ib32];
             b->d = GGML_FP32_TO_FP16(db[ib32]);
-            for (int j = 0; j < 16; j++) {
-                b->qs[j] = c[32 * ib32 + j] | (c[32 * ib32 + j + 16] << 4);
-            }
+            const uint64_t q[2] = { c[4 * ib32 + 0] | (c[4 * ib32 + 2] << 4), c[4 * ib32 + 1] | (c[4 * ib32 + 3] << 4) };
+            memcpy(b->qs, q, sizeof(q));
         }
     }
 }
@@ -2123,7 +2154,10 @@ static void repack_iq_lut4_tiled(ggml_tensor * t, const void * data, size_t size
     GGML_ASSERT(size >= ggml_nbytes(t));
 
     std::vector<block_iq4_nl> nl(nb * (QK_K / QK4_NL));
-    iq_lut4_to_iq4_nl(t->type, data, nb, nl.data());
+    const size_t row_size = ggml_row_size(t->type, QK_K);
+    repack_parallel_for_ct(ggml_nbytes(t), (int) nb, [&](int ib0, int ib1) {
+        iq_lut4_to_iq4_nl(t->type, (const uint8_t *) data + ib0 * row_size, ib1 - ib0, nl.data() + (size_t) ib0 * (QK_K / QK4_NL));
+    });
 
     ggml_tensor t_nl = *t;
     t_nl.type = GGML_TYPE_IQ4_NL;
