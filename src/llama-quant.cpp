@@ -3152,6 +3152,17 @@ static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type ds
     }
 }
 
+// the quantizers of these types use the largest weight as the scale if there are no importance weights
+// this is exact for a model trained on the grid, but it sets most weights of other models to 0
+static bool type_needs_uniform_weights(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0: return true;
+        default:              return false;
+    }
+}
+
 // given a file type, get the default tensor type
 ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
     switch (ftype) {
@@ -3688,6 +3699,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     LLAMA_LOG_ERROR("The result will be garbage, so bailing out\n");
                     LLAMA_LOG_ERROR("============================================================\n\n");
                     throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
+                }
+
+                std::vector<float> uniform_weights;
+                if (!imatrix && type_needs_uniform_weights(new_type)) {
+                    uniform_weights.assign(tensor->ne[0]*tensor->ne[2]*tensor->ne[3], 1.0f);
+                    imatrix = uniform_weights.data();
                 }
 
                 if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
