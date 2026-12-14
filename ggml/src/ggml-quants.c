@@ -2105,6 +2105,122 @@ static void quantize_row_q4_0_impl(const float * GGML_RESTRICT x, block_q4_0 * G
     }
 }
 
+// ====================== weighted quantization for the types with at most 4 levels and one scale per block
+
+// one change of the code of a weight when the scale becomes smaller
+struct ggml_lowbit_event {
+    float d;   // the code changes at this scale
+    float wlx; // increase of sum(w*l*x)
+    float wl2; // increase of sum(w*l*l)
+};
+
+static int ggml_lowbit_event_cmp(const void * a, const void * b) {
+    const float da = ((const struct ggml_lowbit_event *) a)->d;
+    const float db = ((const struct ggml_lowbit_event *) b)->d;
+    return (da < db) - (da > db);
+}
+
+// importance of each weight of a block, the same rule as the other _0 types
+static void ggml_lowbit_weights(int n, const float * GGML_RESTRICT x, const float * GGML_RESTRICT qw, float sigma2, float * GGML_RESTRICT w) {
+    float sum = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        w[j] = qw[j] * sqrtf(sigma2 + x[j]*x[j]);
+        sum += w[j];
+    }
+    if (!(sum > 0.0f)) {
+        for (int j = 0; j < n; ++j) {
+            w[j] = 1.0f;
+        }
+    }
+}
+
+static float ggml_lowbit_sigma2(const float * x, int64_t n) {
+    float sum_x2 = 0.0f;
+    for (int64_t j = 0; j < n; ++j) {
+        sum_x2 += x[j]*x[j];
+    }
+    return sum_x2/n;
+}
+
+// scale d with the smallest sum(w*(x - l*d)^2) for l in {-1, 0, 1} or, with has_p2, l in {-1, 0, 1, 2}
+// the best codes change only at known values of d, so one pass over the sorted changes finds the global optimum
+// d can be negative with has_p2: the level 2 is then on the negative side
+static float ggml_lowbit_best_scale(int n, const float * GGML_RESTRICT x, const float * GGML_RESTRICT w, bool has_p2) {
+    struct ggml_lowbit_event ev[2*QK_K];
+    GGML_ASSERT(n <= QK_K);
+
+    double best = 0.0;
+    float  d    = 0.0f;
+
+    for (int is = 0; is < (has_p2 ? 2 : 1); ++is) {
+        int ne = 0;
+        for (int j = 0; j < n; ++j) {
+            const float y  = is ? -x[j] : x[j];
+            const float ay = fabsf(y);
+            if (!(ay > 0.0f) || !(w[j] > 0.0f)) {
+                continue;
+            }
+            ev[ne++] = (struct ggml_lowbit_event) { 2.0f*ay, w[j]*ay, w[j] };
+            if (has_p2 && y > 0.0f) {
+                ev[ne++] = (struct ggml_lowbit_event) { ay/1.5f, w[j]*ay, 3.0f*w[j] };
+            }
+        }
+        qsort(ev, ne, sizeof(ev[0]), ggml_lowbit_event_cmp);
+
+        double sumlx = 0.0;
+        double suml2 = 0.0;
+        for (int i = 0; i < ne; ++i) {
+            sumlx += (double) ev[i].wlx;
+            suml2 += (double) ev[i].wl2;
+            if (sumlx*sumlx > best*suml2) {
+                best = sumlx*sumlx/suml2;
+                d    = (float) (is ? -sumlx/suml2 : sumlx/suml2);
+            }
+        }
+    }
+    return d;
+}
+
+static void quantize_row_q1_0_impl(const float * GGML_RESTRICT x, block_q1_0 * GGML_RESTRICT y, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    float w[QK1_0];
+    const float sigma2 = ggml_lowbit_sigma2(x, n_per_row);
+
+    // the codes of the reference are the best codes for all weights, only the scale is different
+    quantize_row_q1_0_ref(x, y, n_per_row);
+
+    for (int64_t i = 0; i < n_per_row/QK1_0; ++i) {
+        const float * xb = x + i*QK1_0;
+        ggml_lowbit_weights(QK1_0, xb, quant_weights + i*QK1_0, sigma2, w);
+        double sumlx = 0.0;
+        double suml2 = 0.0;
+        for (int j = 0; j < QK1_0; ++j) {
+            sumlx += (double) (w[j]*fabsf(xb[j]));
+            suml2 += (double) w[j];
+        }
+        y[i].d = GGML_FP32_TO_FP16((float) (sumlx/suml2));
+    }
+}
+
+static void quantize_row_q2_0_impl(const float * GGML_RESTRICT x, block_q2_0 * GGML_RESTRICT y, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    float w[QK2_0];
+    const float sigma2 = ggml_lowbit_sigma2(x, n_per_row);
+
+    for (int64_t i = 0; i < n_per_row/QK2_0; ++i) {
+        const float * xb = x + i*QK2_0;
+        ggml_lowbit_weights(QK2_0, xb, quant_weights + i*QK2_0, sigma2, w);
+        const float d  = ggml_lowbit_best_scale(QK2_0, xb, w, true);
+        const float id = d != 0.0f ? 1.0f/d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        for (int j = 0; j < QK2_0; ++j) {
+            // clamp before the conversion, a small d gives large values
+            const int q = (int) roundf(MAX(-1.0f, MIN(2.0f, xb[j]*id))) + 1;
+            y[i].qs[j/4] |= (uint8_t) (q << (2*(j%4)));
+        }
+    }
+}
+
 size_t quantize_q1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     if (!quant_weights) {
         quantize_row_q1_0_ref(src, dst, (int64_t)nrow*n_per_row);
@@ -2113,7 +2229,7 @@ size_t quantize_q1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     size_t row_size = ggml_row_size(GGML_TYPE_Q1_0, n_per_row);
     char * qrow = (char *)dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_q1_0_ref(src, (block_q1_0*)qrow, n_per_row);
+        quantize_row_q1_0_impl(src, (block_q1_0*)qrow, n_per_row, quant_weights);
         src += n_per_row;
         qrow += row_size;
     }
@@ -2128,7 +2244,7 @@ size_t quantize_q2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     size_t row_size = ggml_row_size(GGML_TYPE_Q2_0, n_per_row);
     char * qrow = (char *)dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_q2_0_ref(src, (block_q2_0*)qrow, n_per_row);
+        quantize_row_q2_0_impl(src, (block_q2_0*)qrow, n_per_row, quant_weights);
         src += n_per_row;
         qrow += row_size;
     }
@@ -2427,17 +2543,56 @@ void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RE
     }
 }
 
+// replace each weight with its best level, so that the reference functions find the scale and the codes without loss
+static void ggml_ternary_project(const float * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t n_per_row, const float * GGML_RESTRICT quant_weights) {
+    float w[QK_K];
+    const float sigma2 = ggml_lowbit_sigma2(x, n_per_row);
+
+    for (int64_t i = 0; i < n_per_row; i += QK_K) {
+        ggml_lowbit_weights(QK_K, x + i, quant_weights + i, sigma2, w);
+        const float d = ggml_lowbit_best_scale(QK_K, x + i, w, false);
+        for (int j = 0; j < QK_K; ++j) {
+            const float v = x[i + j];
+            y[i + j] = fabsf(v) < 0.5f*d ? 0.0f : copysignf(d, v);
+        }
+    }
+}
+
 size_t quantize_tq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void)quant_weights; // not used
     const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_0, n_per_row);
-    quantize_row_tq1_0_ref(src, dst, (int64_t)nrow*n_per_row);
+    if (!quant_weights) {
+        quantize_row_tq1_0_ref(src, dst, (int64_t)nrow*n_per_row);
+        return nrow * row_size;
+    }
+    float * tmp = malloc(n_per_row*sizeof(float));
+    GGML_ASSERT(tmp);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        ggml_ternary_project(src, tmp, n_per_row, quant_weights);
+        quantize_row_tq1_0_ref(tmp, (block_tq1_0*)qrow, n_per_row);
+        src += n_per_row;
+        qrow += row_size;
+    }
+    free(tmp);
     return nrow * row_size;
 }
 
 size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void)quant_weights; // not used
     const size_t row_size = ggml_row_size(GGML_TYPE_TQ2_0, n_per_row);
-    quantize_row_tq2_0_ref(src, dst, (int64_t)nrow*n_per_row);
+    if (!quant_weights) {
+        quantize_row_tq2_0_ref(src, dst, (int64_t)nrow*n_per_row);
+        return nrow * row_size;
+    }
+    float * tmp = malloc(n_per_row*sizeof(float));
+    GGML_ASSERT(tmp);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        ggml_ternary_project(src, tmp, n_per_row, quant_weights);
+        quantize_row_tq2_0_ref(tmp, (block_tq2_0*)qrow, n_per_row);
+        src += n_per_row;
+        qrow += row_size;
+    }
+    free(tmp);
     return nrow * row_size;
 }
 

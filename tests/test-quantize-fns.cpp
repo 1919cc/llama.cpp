@@ -390,6 +390,84 @@ static int test_vec_dot_q(bool verbose) {
     return num_failed;
 }
 
+static double weighted_error(const float * x, const float * y, const float * w, int64_t n) {
+    double sum = 0.0;
+    for (int64_t j = 0; j < n; j++) {
+        sum += (double) w[j]*(x[j] - y[j])*(x[j] - y[j]);
+    }
+    return sum;
+}
+
+// The types with at most 4 levels and one scale per block: with importance weights, the scale must be the best one,
+// and data that is already on the grid must not change
+static int test_quantize_lowbit_weighted(bool verbose) {
+    const struct { ggml_type type; std::vector<float> levels; } cases[] = {
+        { GGML_TYPE_Q1_0,  { -1.0f, 1.0f } },
+        { GGML_TYPE_Q2_0,  { -1.0f, 0.0f, 1.0f, 2.0f } },
+        { GGML_TYPE_Q2_0,  { -2.0f, -1.0f, 0.0f, 1.0f } }, // negative scale
+        { GGML_TYPE_TQ1_0, { -1.0f, 0.0f, 1.0f } },
+        { GGML_TYPE_TQ2_0, { -1.0f, 0.0f, 1.0f } },
+    };
+    int num_failed = 0;
+
+    for (const auto & c : cases) {
+        const auto * qfns = ggml_get_type_traits(c.type);
+        const int64_t n = 2*qfns->blck_size;
+        std::vector<float> x(n), out(n), imatrix(n), w(n);
+        std::vector<uint8_t> q(ggml_row_size(c.type, n));
+
+        for (int64_t j = 0; j < n; j++) {
+            x[j]       = 0.375f*c.levels[(j*7 + j/5) % c.levels.size()];
+            imatrix[j] = 0.1f + (j*13 % 17);
+        }
+        ggml_quantize_chunk(c.type, x.data(), q.data(), 0, 1, n, imatrix.data());
+        qfns->to_float(q.data(), out.data(), n);
+        bool failed = out != x;
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("%5s weighted quantization, on the grid: %s\n", ggml_type_name(c.type), RESULT_STR[failed]);
+        }
+
+        // data with a long tail, compare with a dense search of the scale
+        float sigma2 = 0.0f;
+        for (int64_t j = 0; j < n; j++) {
+            const float v = std::sin(1.7f*j + 0.3f);
+            x[j] = v*v*v*(j % 29 == 0 ? 4.0f : 1.0f);
+            sigma2 += x[j]*x[j]/n;
+        }
+        for (int64_t j = 0; j < n; j++) {
+            w[j] = imatrix[j]*std::sqrt(sigma2 + x[j]*x[j]);
+        }
+        ggml_quantize_chunk(c.type, x.data(), q.data(), 0, 1, n, imatrix.data());
+        qfns->to_float(q.data(), out.data(), n);
+        double best_total = 0.0;
+        for (int64_t ib = 0; ib < n; ib += qfns->blck_size) {
+            double best = std::numeric_limits<double>::infinity();
+            for (int is = 1; is <= 4000; is++) {
+                const float d = 0.001f*is;
+                double err = 0.0;
+                for (int64_t j = ib; j < ib + qfns->blck_size; j++) {
+                    float e2 = std::numeric_limits<float>::infinity();
+                    for (const float l : c.levels) {
+                        e2 = std::min(e2, (x[j] - l*d)*(x[j] - l*d));
+                    }
+                    err += w[j]*e2;
+                }
+                best = std::min(best, err);
+            }
+            best_total += best;
+        }
+        const double err = weighted_error(x.data(), out.data(), w.data(), n);
+        failed = !(err <= 1.001*best_total);
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("%5s weighted quantization, best scale:  %s (%f, search %f)\n", ggml_type_name(c.type), RESULT_STR[failed], err, best_total);
+        }
+    }
+
+    return num_failed;
+}
+
 // In every group, all values with importance are equal, and the max (0) has none.
 // The scale search in make_qkx3_quants then fits min == max and passes inf/nan to nearest_int (#29804).
 static int test_quantize_imatrix_degenerate(bool verbose) {
@@ -449,6 +527,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_quantize_lowbit_weighted(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
