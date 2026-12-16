@@ -2130,6 +2130,140 @@ static void tiled_vec_dot_q2_0_32x2(const uint32_t n, void * restrict s0, void *
     store_row(s1, valid_rows, v_acc_sf_c1, sz1);
 }
 
+// 2 packed Q2_0 weight tiles = 2 * 576 = 1152 B = 9 aligned HVX vectors (1D burst DMA)
+static void tiled_vec_dot_q2_0_32x1_packed(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    const uint8_t * restrict tile_ptr = vx;
+    const uint8_t * restrict y_q      = vy;
+
+    HVX_Vector v_acc_sf  = Q6_V_vzero();
+    HVX_Vector v_one_f16 = hvx_vec_splat_f16(1.0);
+    hvx_tiled_q8_tile_t l1d[HTP_MM_TILED_Q8_CHUNK] __attribute__((aligned(128)));
+
+    const uint32_t n_weight_tiles = n / HTP_MM_WEIGHT_TILE_K_Q2_0;
+    for (uint32_t k0 = 0; k0 < n_weight_tiles; k0 += 16u) {
+        const uint32_t cnt = (k0 + 16u <= n_weight_tiles) ? 16u : (n_weight_tiles - k0);
+        hvx_tiled_q8_stage_l1d(l1d, y_q, k0 * 2u, cnt * 2u);
+
+        #pragma clang loop unroll(disable)
+        for (uint32_t kt = 0; kt < cnt; kt += 2u) {
+            const HVX_Vector * restrict vp = (const HVX_Vector *) (tile_ptr + ((k0 + kt) >> 1) * 1152u);
+
+            // Even tile: vp[0..3] weights, lower 64 B of vp[4] scales
+            HVX_Vector v_tile0_sf = Q6_V_vzero();
+            #pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const hvx_tiled_q8_tile_t * restrict t = &l1d[kt * 2u + (uint32_t) half];
+                HVX_Vector     v_sum_sf = Q6_Vsf_equals_Vw(accum_q2_0_32x1(vp + 2 * half, t->a));
+                HVX_VectorPair p_ds     = hvx_tiled_mul_f16_pair_to_f32(Q6_V_vsplat_R((int32_t) t->scale_pair), v_one_f16);
+                HVX_Vector     v_h_qf   = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_sub_f32_f32(v_sum_sf, Q6_V_hi_W(p_ds)), Q6_V_vsplat_R(t->aux0));
+                v_tile0_sf = hvx_tiled_acc_f32(v_tile0_sf, v_h_qf);
+            }
+            const HVX_Vector v4    = vp[4];
+            const HVX_Vector v_dw0 = Q6_V_lo_W(hvx_vec_f16_to_f32(v4));
+            v_acc_sf = hvx_tiled_acc_f32(v_acc_sf, Q6_Vqf32_vmpy_VsfVsf(v_tile0_sf, v_dw0));
+
+            // Odd tile: stream 2 shifted vectors per half to minimize HVX register pressure
+            HVX_Vector v_prev = v4;
+            HVX_Vector v_tile1_sf = Q6_V_vzero();
+            #pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const HVX_Vector v_a = vp[5 + 2 * half];
+                const HVX_Vector v_b = vp[6 + 2 * half];
+                HVX_Vector w_half[2];
+                w_half[0] = Q6_V_valign_VVR(v_a, v_prev, 64);
+                w_half[1] = Q6_V_valign_VVR(v_b, v_a,    64);
+                v_prev    = v_b;
+
+                const hvx_tiled_q8_tile_t * restrict t = &l1d[(kt + 1u) * 2u + (uint32_t) half];
+                HVX_Vector     v_sum_sf = Q6_Vsf_equals_Vw(accum_q2_0_32x1(w_half, t->a));
+                HVX_VectorPair p_ds     = hvx_tiled_mul_f16_pair_to_f32(Q6_V_vsplat_R((int32_t) t->scale_pair), v_one_f16);
+                HVX_Vector     v_h_qf   = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_sub_f32_f32(v_sum_sf, Q6_V_hi_W(p_ds)), Q6_V_vsplat_R(t->aux0));
+                v_tile1_sf = hvx_tiled_acc_f32(v_tile1_sf, v_h_qf);
+            }
+            const HVX_Vector v_dw1 = Q6_V_lo_W(hvx_vec_f16_to_f32(Q6_V_vror_VR(v_prev, 64)));
+            v_acc_sf = hvx_tiled_acc_f32(v_acc_sf, Q6_Vqf32_vmpy_VsfVsf(v_tile1_sf, v_dw1));
+        }
+    }
+
+    store_row(s, valid_rows, v_acc_sf, sz);
+}
+
+static void tiled_vec_dot_q2_0_32x2_packed(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    const uint8_t * restrict tile_ptr = vx;
+    const uint8_t * restrict y0_q     = vy0;
+    const uint8_t * restrict y1_q     = vy1;
+
+    HVX_Vector v_acc_sf_c0 = Q6_V_vzero();
+    HVX_Vector v_acc_sf_c1 = Q6_V_vzero();
+    HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0);
+    hvx_tiled_q8_tile_t l1d0[HTP_MM_TILED_Q8_CHUNK] __attribute__((aligned(128)));
+    hvx_tiled_q8_tile_t l1d1[HTP_MM_TILED_Q8_CHUNK] __attribute__((aligned(128)));
+
+    const uint32_t n_weight_tiles = n / HTP_MM_WEIGHT_TILE_K_Q2_0;
+    for (uint32_t k0 = 0; k0 < n_weight_tiles; k0 += 16u) {
+        const uint32_t cnt = (k0 + 16u <= n_weight_tiles) ? 16u : (n_weight_tiles - k0);
+        hvx_tiled_q8_stage_l1d(l1d0, y0_q, k0 * 2u, cnt * 2u);
+        hvx_tiled_q8_stage_l1d(l1d1, y1_q, k0 * 2u, cnt * 2u);
+
+        #pragma clang loop unroll(disable)
+        for (uint32_t kt = 0; kt < cnt; kt += 2u) {
+            const HVX_Vector * restrict vp = (const HVX_Vector *) (tile_ptr + ((k0 + kt) >> 1) * 1152u);
+
+            // Even tile
+            HVX_Vector v_tile_sf_c0 = Q6_V_vzero();
+            HVX_Vector v_tile_sf_c1 = Q6_V_vzero();
+            #pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const hvx_tiled_q8_tile_t * restrict t0 = &l1d0[kt * 2u + (uint32_t) half];
+                const hvx_tiled_q8_tile_t * restrict t1 = &l1d1[kt * 2u + (uint32_t) half];
+                HVX_Vector v_sum_c0, v_sum_c1;
+                accum_q2_0_32x2(vp + 2 * half, t0->a, t1->a, &v_sum_c0, &v_sum_c1);
+                HVX_VectorPair p_ds0 = hvx_tiled_mul_f16_pair_to_f32(Q6_V_vsplat_R((int32_t) t0->scale_pair), v_one_f16);
+                HVX_VectorPair p_ds1 = hvx_tiled_mul_f16_pair_to_f32(Q6_V_vsplat_R((int32_t) t1->scale_pair), v_one_f16);
+                HVX_Vector v_h_qf_c0 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_sub_f32_f32(Q6_Vsf_equals_Vw(v_sum_c0), Q6_V_hi_W(p_ds0)), Q6_V_vsplat_R(t0->aux0));
+                HVX_Vector v_h_qf_c1 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_sub_f32_f32(Q6_Vsf_equals_Vw(v_sum_c1), Q6_V_hi_W(p_ds1)), Q6_V_vsplat_R(t1->aux0));
+                v_tile_sf_c0 = hvx_tiled_acc_f32(v_tile_sf_c0, v_h_qf_c0);
+                v_tile_sf_c1 = hvx_tiled_acc_f32(v_tile_sf_c1, v_h_qf_c1);
+            }
+            const HVX_Vector v4    = vp[4];
+            const HVX_Vector v_dw0 = Q6_V_lo_W(hvx_vec_f16_to_f32(v4));
+            v_acc_sf_c0 = hvx_tiled_acc_f32(v_acc_sf_c0, Q6_Vqf32_vmpy_VsfVsf(v_tile_sf_c0, v_dw0));
+            v_acc_sf_c1 = hvx_tiled_acc_f32(v_acc_sf_c1, Q6_Vqf32_vmpy_VsfVsf(v_tile_sf_c1, v_dw0));
+
+            // Odd tile: stream 2 shifted vectors per half
+            HVX_Vector v_prev = v4;
+            v_tile_sf_c0 = Q6_V_vzero();
+            v_tile_sf_c1 = Q6_V_vzero();
+            #pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const HVX_Vector v_a = vp[5 + 2 * half];
+                const HVX_Vector v_b = vp[6 + 2 * half];
+                HVX_Vector w_half[2];
+                w_half[0] = Q6_V_valign_VVR(v_a, v_prev, 64);
+                w_half[1] = Q6_V_valign_VVR(v_b, v_a,    64);
+                v_prev    = v_b;
+
+                const hvx_tiled_q8_tile_t * restrict t0 = &l1d0[(kt + 1u) * 2u + (uint32_t) half];
+                const hvx_tiled_q8_tile_t * restrict t1 = &l1d1[(kt + 1u) * 2u + (uint32_t) half];
+                HVX_Vector v_sum_c0, v_sum_c1;
+                accum_q2_0_32x2(w_half, t0->a, t1->a, &v_sum_c0, &v_sum_c1);
+                HVX_VectorPair p_ds0 = hvx_tiled_mul_f16_pair_to_f32(Q6_V_vsplat_R((int32_t) t0->scale_pair), v_one_f16);
+                HVX_VectorPair p_ds1 = hvx_tiled_mul_f16_pair_to_f32(Q6_V_vsplat_R((int32_t) t1->scale_pair), v_one_f16);
+                HVX_Vector v_h_qf_c0 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_sub_f32_f32(Q6_Vsf_equals_Vw(v_sum_c0), Q6_V_hi_W(p_ds0)), Q6_V_vsplat_R(t0->aux0));
+                HVX_Vector v_h_qf_c1 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_sub_f32_f32(Q6_Vsf_equals_Vw(v_sum_c1), Q6_V_hi_W(p_ds1)), Q6_V_vsplat_R(t1->aux0));
+                v_tile_sf_c0 = hvx_tiled_acc_f32(v_tile_sf_c0, v_h_qf_c0);
+                v_tile_sf_c1 = hvx_tiled_acc_f32(v_tile_sf_c1, v_h_qf_c1);
+            }
+            const HVX_Vector v_dw1 = Q6_V_lo_W(hvx_vec_f16_to_f32(Q6_V_vror_VR(v_prev, 64)));
+            v_acc_sf_c0 = hvx_tiled_acc_f32(v_acc_sf_c0, Q6_Vqf32_vmpy_VsfVsf(v_tile_sf_c0, v_dw1));
+            v_acc_sf_c1 = hvx_tiled_acc_f32(v_acc_sf_c1, Q6_Vqf32_vmpy_VsfVsf(v_tile_sf_c1, v_dw1));
+        }
+    }
+
+    store_row(s0, valid_rows, v_acc_sf_c0, sz0);
+    store_row(s1, valid_rows, v_acc_sf_c1, sz1);
+}
+
 // IQ4_NL tiles and the IQ3 tiles that share their layout: 4-bit codes mapped through lut
 static inline void tiled_vec_dot_lut4_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row, const uint8_t * restrict lut_bytes) {
     const uint8_t * restrict tile_ptr = vx;

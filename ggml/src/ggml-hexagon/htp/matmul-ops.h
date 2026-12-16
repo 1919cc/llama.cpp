@@ -332,7 +332,8 @@ static inline bool htp_mm_hvx_is_packed_tile_type(int wtype) {
     return wtype == HTP_TYPE_Q4_0   ||
            wtype == HTP_TYPE_IQ4_NL ||
            wtype == HTP_TYPE_IQ4_XS ||
-           wtype == HTP_TYPE_Q8_0;
+           wtype == HTP_TYPE_Q8_0   ||
+           wtype == HTP_TYPE_Q2_0;
 }
 
 static inline bool htp_mm_hvx_use_packed_tiles(int wtype, uint32_t k) {
