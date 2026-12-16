@@ -217,7 +217,7 @@ static void chunked_sub_scalar_f16_aa(uint8_t * dst, const uint8_t * src, _Float
 static void chunked_mul_scalar_f16_aa(uint8_t * dst, const uint8_t * src, _Float16 val, uint32_t n) { hvx_mul_scalar_f16_aa(dst, src, val, n); }
 static void chunked_div_scalar_f16_aa(uint8_t * dst, const uint8_t * src, _Float16 val, uint32_t n) { hvx_div_scalar_f16_aa(dst, src, val, n); }
 
-static inline void hvx_add_nx_f32_aa(uint8_t * restrict dst, const uint8_t * const * srcs, uint32_t n_srcs, uint32_t ne00) {
+static __attribute__((noinline)) void hvx_add_nx_f32_aa(uint8_t * restrict dst, const uint8_t * const * srcs, uint32_t n_srcs, uint32_t ne00) {
     HVX_Vector * restrict vd = (HVX_Vector *) dst;
     const uint32_t nvec = ne00 / VLEN_FP32;
     const uint32_t nloe = ne00 % VLEN_FP32;
@@ -270,7 +270,7 @@ static inline void hvx_add_nx_f32_aa(uint8_t * restrict dst, const uint8_t * con
     }
 }
 
-static inline void hvx_add_nx_f16_aa(uint8_t * restrict dst, const uint8_t * const * srcs, uint32_t n_srcs, uint32_t ne00) {
+static __attribute__((noinline)) void hvx_add_nx_f16_aa(uint8_t * restrict dst, const uint8_t * const * srcs, uint32_t n_srcs, uint32_t ne00) {
     HVX_Vector * restrict vd = (HVX_Vector *) dst;
     const uint32_t nvec = ne00 / VLEN_FP16;
     const uint32_t nloe = ne00 % VLEN_FP16;
@@ -393,11 +393,9 @@ DEFINE_COMPUTE_REPEAT(div_f32, float,    hvx_div_f32_uuu)
 DEFINE_COMPUTE_REPEAT(div_f16, _Float16, hvx_div_f16_uuu)
 
 static inline HVX_Vector binary_clamp_f16_finite_vec(HVX_Vector v, HVX_Vector max_f16, HVX_Vector min_f16, HVX_Vector inf) {
-    const HVX_VectorPred finite = Q6_Q_vcmp_gt_VsfVsf(inf, hvx_vec_abs_f32(v));
-    const HVX_VectorPred high   = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(v, max_f16));
-    const HVX_VectorPred low    = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(min_f16, v));
-    v = Q6_V_vmux_QVV(high, max_f16, v);
-    return Q6_V_vmux_QVV(low, min_f16, v);
+    const HVX_VectorPred finite  = Q6_Q_vcmp_gt_VwVw(inf, hvx_vec_abs_f32(v));
+    const HVX_Vector     clamped = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v));
+    return Q6_V_vmux_QVV(finite, clamped, v);
 }
 
 #define BINARY_OP_ADD(a, b, nan_inf_mask) ((void) (nan_inf_mask), hvx_vec_add_f32_f32(a, b))
@@ -564,7 +562,54 @@ static void NAME(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint
     }                                                                                                  \
 }
 
-#define DEFINE_BINARY_MIXED_F16_F16_F16(NAME, OP)                                                      \
+#if __HVX_ARCH__ >= 79
+static inline HVX_Vector binary_f16_clamp_finite(HVX_Vector a, HVX_Vector b, HVX_Vector res, HVX_Vector max_hf, HVX_Vector min_hf, HVX_Vector exp_hf) {
+    const HVX_Vector     clamped = Q6_Vhf_vmax_VhfVhf(min_hf, Q6_Vhf_vmin_VhfVhf(max_hf, res));
+    const HVX_VectorPred nonfin  = Q6_Q_or_QQ(
+        Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(a, exp_hf), exp_hf),
+        Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(b, exp_hf), exp_hf));
+    return Q6_V_vmux_QVV(nonfin, res, clamped);
+}
+
+#define DEFINE_BINARY_MIXED_F16_F16_F16(NAME, OP_F32, OP_F16)                                          \
+static void NAME(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) {              \
+    const HVX_Vector max_hf = Q6_Vh_vsplat_R(0x7bff);                                                  \
+    const HVX_Vector min_hf = Q6_Vh_vsplat_R(0xfbff);                                                  \
+    const HVX_Vector exp_hf = Q6_Vh_vsplat_R(0x7c00);                                                  \
+    const uint32_t nvec = n / 64;                                                                      \
+    const uint32_t nloe = n % 64;                                                                      \
+    if (hex_is_aligned(dst, 128) && hex_is_aligned(src0, 128) && hex_is_aligned(src1, 128)) {          \
+        const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;                                 \
+        const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;                                 \
+        HVX_Vector * restrict vdst        = (HVX_Vector *) dst;                                        \
+        _Pragma("unroll(4)")                                                                           \
+        for (uint32_t k = 0; k < nvec; k++) {                                                          \
+            HVX_Vector a = vsrc0[k];                                                                   \
+            HVX_Vector b = vsrc1[k];                                                                   \
+            vdst[k] = binary_f16_clamp_finite(a, b, OP_F16(a, b), max_hf, min_hf, exp_hf);             \
+        }                                                                                              \
+        if (nloe) {                                                                                    \
+            HVX_Vector a = vsrc0[nvec];                                                                \
+            HVX_Vector b = vsrc1[nvec];                                                                \
+            HVX_Vector out = binary_f16_clamp_finite(a, b, OP_F16(a, b), max_hf, min_hf, exp_hf);      \
+            hvx_vec_store_a(&vdst[nvec], nloe * sizeof(_Float16), out);                                \
+        }                                                                                              \
+        return;                                                                                        \
+    }                                                                                                  \
+    for (uint32_t k = 0; k < nvec; k++) {                                                              \
+        HVX_Vector a = hvx_vmemu(src0 + (size_t) k * 128);                                             \
+        HVX_Vector b = hvx_vmemu(src1 + (size_t) k * 128);                                             \
+        *(HVX_UVector *) (dst + (size_t) k * 128) = binary_f16_clamp_finite(a, b, OP_F16(a, b), max_hf, min_hf, exp_hf); \
+    }                                                                                                  \
+    if (nloe) {                                                                                        \
+        HVX_Vector a = hvx_vmemu(src0 + (size_t) nvec * 128);                                          \
+        HVX_Vector b = hvx_vmemu(src1 + (size_t) nvec * 128);                                          \
+        HVX_Vector out = binary_f16_clamp_finite(a, b, OP_F16(a, b), max_hf, min_hf, exp_hf);          \
+        hvx_vec_store_u(dst + (size_t) nvec * 128, nloe * sizeof(_Float16), out);                      \
+    }                                                                                                  \
+}
+#else
+#define DEFINE_BINARY_MIXED_F16_F16_F16(NAME, OP, OP_F16)                                              \
 static void NAME(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) {              \
     const HVX_Vector nan_inf_mask = Q6_V_vsplat_R(0x7f800000);                                         \
     const HVX_Vector max_f16      = hvx_vec_splat_f32(65504.0f);                                       \
@@ -618,21 +663,123 @@ static void NAME(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint
         hvx_vec_store_u(dst + (size_t) nvec * 128, nloe * sizeof(_Float16), packed);                   \
     }                                                                                                  \
 }
+#endif
 
-#define DEFINE_BINARY_MIXED_OP(OP_NAME, OP, UNROLL)                                 \
+#if __HVX_ARCH__ >= 79
+#define DEFINE_BINARY_F16_F16_F32_QF32(NAME, QF_OP)                                                    \
+static void NAME(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) {              \
+    const HVX_Vector one = hvx_vec_splat_f16(1.0);                                                     \
+    const uint32_t nvec  = n / 64;                                                                     \
+    const uint32_t nloe  = n % 64;                                                                     \
+    if (hex_is_aligned(dst, 128) && hex_is_aligned(src0, 128) && hex_is_aligned(src1, 128)) {          \
+        const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;                                 \
+        const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;                                 \
+        HVX_Vector * restrict vdst        = (HVX_Vector *) dst;                                        \
+        _Pragma("unroll(2)")                                                                           \
+        for (uint32_t k = 0; k < nvec; k++) {                                                          \
+            HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc0[k]), one);                  \
+            HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc1[k]), one);                  \
+            vdst[2 * k + 0] = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_lo_W(p0), Q6_V_lo_W(p1)));                \
+            vdst[2 * k + 1] = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_hi_W(p0), Q6_V_hi_W(p1)));                \
+        }                                                                                              \
+        if (nloe) {                                                                                    \
+            HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc0[nvec]), one);               \
+            HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc1[nvec]), one);               \
+            HVX_Vector out0 = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_lo_W(p0), Q6_V_lo_W(p1)));                \
+            if (nloe <= 32) {                                                                          \
+                hvx_vec_store_a(&vdst[2 * nvec], nloe * sizeof(float), out0);                          \
+            } else {                                                                                   \
+                vdst[2 * nvec] = out0;                                                                 \
+                HVX_Vector out1 = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_hi_W(p0), Q6_V_hi_W(p1)));            \
+                hvx_vec_store_a(&vdst[2 * nvec + 1], (nloe - 32) * sizeof(float), out1);               \
+            }                                                                                          \
+        }                                                                                              \
+        return;                                                                                        \
+    }                                                                                                  \
+    for (uint32_t k = 0; k < nvec; k++) {                                                              \
+        HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(hvx_vmemu(src0 + (size_t) k * 128)), one); \
+        HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(hvx_vmemu(src1 + (size_t) k * 128)), one); \
+        *(HVX_UVector *) (dst + (size_t) (2 * k + 0) * 128) = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_lo_W(p0), Q6_V_lo_W(p1))); \
+        *(HVX_UVector *) (dst + (size_t) (2 * k + 1) * 128) = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_hi_W(p0), Q6_V_hi_W(p1))); \
+    }                                                                                                  \
+    if (nloe) {                                                                                        \
+        HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(hvx_vmemu(src0 + (size_t) nvec * 128)), one); \
+        HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(hvx_vmemu(src1 + (size_t) nvec * 128)), one); \
+        HVX_Vector out0 = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_lo_W(p0), Q6_V_lo_W(p1)));                    \
+        if (nloe <= 32) {                                                                              \
+            hvx_vec_store_u(dst + (size_t) (2 * nvec) * 128, nloe * sizeof(float), out0);              \
+        } else {                                                                                       \
+            *(HVX_UVector *) (dst + (size_t) (2 * nvec) * 128) = out0;                                 \
+            HVX_Vector out1 = Q6_Vsf_equals_Vqf32(QF_OP(Q6_V_hi_W(p0), Q6_V_hi_W(p1)));                \
+            hvx_vec_store_u(dst + (size_t) (2 * nvec + 1) * 128, (nloe - 32) * sizeof(float), out1);   \
+        }                                                                                              \
+    }                                                                                                  \
+}
+
+DEFINE_BINARY_F16_F16_F32_QF32(binary_add_f16_f16_f32, Q6_Vqf32_vadd_Vqf32Vqf32)
+DEFINE_BINARY_F16_F16_F32_QF32(binary_sub_f16_f16_f32, Q6_Vqf32_vsub_Vqf32Vqf32)
+#else
+DEFINE_BINARY_MIXED_F32(binary_add_f16_f16_f32, F16, F16, BINARY_OP_ADD, _Pragma("unroll(2)"))
+DEFINE_BINARY_MIXED_F32(binary_sub_f16_f16_f32, F16, F16, BINARY_OP_SUB, _Pragma("unroll(2)"))
+#endif
+
+static void binary_mul_f16_f16_f32(uint8_t * dst, const uint8_t * src0, const uint8_t * src1, uint32_t n) {
+    const uint32_t nvec = n / 64;
+    const uint32_t nloe = n % 64;
+    if (hex_is_aligned(dst, 128) && hex_is_aligned(src0, 128) && hex_is_aligned(src1, 128)) {
+        const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;
+        const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;
+        HVX_Vector * restrict vdst        = (HVX_Vector *) dst;
+        _Pragma("unroll(2)")
+        for (uint32_t k = 0; k < nvec; k++) {
+            HVX_VectorPair p = hvx_vec_mul_f16_f16_to_f32_pair(vsrc0[k], vsrc1[k]);
+            vdst[2 * k + 0] = Q6_V_lo_W(p);
+            vdst[2 * k + 1] = Q6_V_hi_W(p);
+        }
+        if (nloe) {
+            HVX_VectorPair p = hvx_vec_mul_f16_f16_to_f32_pair(vsrc0[nvec], vsrc1[nvec]);
+            if (nloe <= 32) {
+                hvx_vec_store_a(&vdst[2 * nvec], nloe * sizeof(float), Q6_V_lo_W(p));
+            } else {
+                vdst[2 * nvec] = Q6_V_lo_W(p);
+                hvx_vec_store_a(&vdst[2 * nvec + 1], (nloe - 32) * sizeof(float), Q6_V_hi_W(p));
+            }
+        }
+        return;
+    }
+    for (uint32_t k = 0; k < nvec; k++) {
+        HVX_VectorPair p = hvx_vec_mul_f16_f16_to_f32_pair(hvx_vmemu(src0 + (size_t) k * 128), hvx_vmemu(src1 + (size_t) k * 128));
+        *(HVX_UVector *) (dst + (size_t) (2 * k + 0) * 128) = Q6_V_lo_W(p);
+        *(HVX_UVector *) (dst + (size_t) (2 * k + 1) * 128) = Q6_V_hi_W(p);
+    }
+    if (nloe) {
+        HVX_VectorPair p = hvx_vec_mul_f16_f16_to_f32_pair(hvx_vmemu(src0 + (size_t) nvec * 128), hvx_vmemu(src1 + (size_t) nvec * 128));
+        if (nloe <= 32) {
+            hvx_vec_store_u(dst + (size_t) (2 * nvec) * 128, nloe * sizeof(float), Q6_V_lo_W(p));
+        } else {
+            *(HVX_UVector *) (dst + (size_t) (2 * nvec) * 128) = Q6_V_lo_W(p);
+            hvx_vec_store_u(dst + (size_t) (2 * nvec + 1) * 128, (nloe - 32) * sizeof(float), Q6_V_hi_W(p));
+        }
+    }
+}
+
+#define DEFINE_BINARY_MIXED_OP_NO_F16_F16_F32(OP_NAME, OP, UNROLL)                  \
     DEFINE_BINARY_MIXED_F16(binary_##OP_NAME##_f16_f32_f16, F16, F32, OP, UNROLL)   \
     DEFINE_BINARY_MIXED_F32(binary_##OP_NAME##_f16_f32_f32, F16, F32, OP, UNROLL)   \
     DEFINE_BINARY_MIXED_F16(binary_##OP_NAME##_f32_f16_f16, F32, F16, OP, UNROLL)   \
     DEFINE_BINARY_MIXED_F32(binary_##OP_NAME##_f32_f16_f32, F32, F16, OP, UNROLL)   \
-    DEFINE_BINARY_MIXED_F32(binary_##OP_NAME##_f16_f16_f32, F16, F16, OP, UNROLL)   \
     DEFINE_BINARY_MIXED_F16(binary_##OP_NAME##_f32_f32_f16, F32, F32, OP, UNROLL)
 
-DEFINE_BINARY_MIXED_OP(add, BINARY_OP_ADD, _Pragma("unroll(2)"))
-DEFINE_BINARY_MIXED_OP(sub, BINARY_OP_SUB, _Pragma("unroll(2)"))
-DEFINE_BINARY_MIXED_OP(mul, BINARY_OP_MUL, _Pragma("unroll(2)"))
+#define DEFINE_BINARY_MIXED_OP(OP_NAME, OP, UNROLL)                                 \
+    DEFINE_BINARY_MIXED_OP_NO_F16_F16_F32(OP_NAME, OP, UNROLL)                      \
+    DEFINE_BINARY_MIXED_F32(binary_##OP_NAME##_f16_f16_f32, F16, F16, OP, UNROLL)
+
+DEFINE_BINARY_MIXED_OP_NO_F16_F16_F32(add, BINARY_OP_ADD, _Pragma("unroll(2)"))
+DEFINE_BINARY_MIXED_OP_NO_F16_F16_F32(sub, BINARY_OP_SUB, _Pragma("unroll(2)"))
+DEFINE_BINARY_MIXED_OP_NO_F16_F16_F32(mul, BINARY_OP_MUL, _Pragma("unroll(2)"))
 DEFINE_BINARY_MIXED_OP(div, BINARY_OP_DIV, )
-DEFINE_BINARY_MIXED_F16_F16_F16(binary_add_f16_f16_f16, BINARY_OP_ADD)
-DEFINE_BINARY_MIXED_F16_F16_F16(binary_mul_f16_f16_f16, BINARY_OP_MUL)
+DEFINE_BINARY_MIXED_F16_F16_F16(binary_add_f16_f16_f16, BINARY_OP_ADD, hvx_vec_add_f16_f16)
+DEFINE_BINARY_MIXED_F16_F16_F16(binary_mul_f16_f16_f16, BINARY_OP_MUL, hvx_vec_mul_f16_f16)
 
 #define DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, TYPES)                                                     \
     DEFINE_COMPUTE_SAME_SHAPE(OP_NAME##_##TYPES, binary_##OP_NAME##_##TYPES)                            \
@@ -854,9 +1001,9 @@ typedef void (*compute_add_id_t)(
     uint32_t i01, uint32_t i02, uint32_t ne01, uint32_t src1_stride,
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00);
 
-#define DEFINE_ADD_ID_COPY(NAME, STMT)                                           \
-static void add_id_copy_##NAME(uint8_t * dst, const uint8_t * src, uint32_t n) { \
-    STMT;                                                                        \
+#define DEFINE_ADD_ID_COPY(NAME, STMT)                                                                  \
+static __attribute__((noinline)) void add_id_copy_##NAME(uint8_t * dst, const uint8_t * src, uint32_t n) { \
+    STMT;                                                                                               \
 }
 
 DEFINE_ADD_ID_COPY(f16_f16, hvx_copy_f16_aa(dst, src, n))
@@ -869,9 +1016,20 @@ static void compute_add_id_##NAME(                                              
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1_data, const int32_t * src2_ids, \
     uint32_t i01, uint32_t i02, uint32_t ne01, uint32_t src1_stride,                          \
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                  \
+    const int32_t * row_ids = src2_ids + i02 * ne01 + i01;                                    \
+    int32_t neg_mask = 0;                                                                     \
     for (uint32_t r = 0; r < n_rows; r++) {                                                   \
-        const uint32_t r_i01 = i01 + r;                                                       \
-        const int32_t idx = src2_ids[i02 * ne01 + r_i01];                                     \
+        neg_mask |= row_ids[r];                                                               \
+    }                                                                                         \
+    if (__builtin_expect(neg_mask >= 0, 1)) {                                                 \
+        for (uint32_t r = 0; r < n_rows; r++) {                                               \
+            ADD_FN(dst + r * dst_stride, src0 + r * src0_stride,                              \
+                   src1_data + row_ids[r] * src1_stride, ne00);                               \
+        }                                                                                     \
+        return;                                                                               \
+    }                                                                                         \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                   \
+        const int32_t idx = row_ids[r];                                                       \
         const uint8_t * r_src0 = src0 + r * src0_stride;                                      \
         uint8_t * r_dst = dst + r * dst_stride;                                               \
         if (idx < 0) {                                                                        \
@@ -884,7 +1042,7 @@ static void compute_add_id_##NAME(                                              
 }
 
 DEFINE_COMPUTE_ADD_ID(f16_f16_f16, binary_add_f16_f16_f16,     add_id_copy_f16_f16)
-DEFINE_COMPUTE_ADD_ID(f32_f32_f32, hvx_add_f32_aaa,             add_id_copy_f32_f32)
+DEFINE_COMPUTE_ADD_ID(f32_f32_f32, hvx_add_f32_aaa,             hvx_copy_f32_aa)
 DEFINE_COMPUTE_ADD_ID(f16_f16_f32, binary_add_f16_f16_f32,     add_id_copy_f16_f32)
 DEFINE_COMPUTE_ADD_ID(f16_f32_f16, binary_add_f16_f32_f16,     add_id_copy_f16_f16)
 DEFINE_COMPUTE_ADD_ID(f16_f32_f32, binary_add_f16_f32_f32,     add_id_copy_f16_f32)
@@ -897,9 +1055,20 @@ static void compute_mul_id_##NAME(                                              
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1_data, const int32_t * src2_ids, \
     uint32_t i01, uint32_t i02, uint32_t ne01, uint32_t src1_stride,                          \
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                  \
+    const int32_t * row_ids = src2_ids + i02 * ne01 + i01;                                    \
+    int32_t neg_mask = 0;                                                                     \
     for (uint32_t r = 0; r < n_rows; r++) {                                                   \
-        const uint32_t r_i01 = i01 + r;                                                       \
-        const int32_t idx = src2_ids[i02 * ne01 + r_i01];                                     \
+        neg_mask |= row_ids[r];                                                               \
+    }                                                                                         \
+    if (__builtin_expect(neg_mask >= 0, 1)) {                                                 \
+        for (uint32_t r = 0; r < n_rows; r++) {                                               \
+            MUL_FN(dst + r * dst_stride, src0 + r * src0_stride,                              \
+                   src1_data + row_ids[r] * src1_stride, ne00);                               \
+        }                                                                                     \
+        return;                                                                               \
+    }                                                                                         \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                   \
+        const int32_t idx = row_ids[r];                                                       \
         const uint8_t * r_src0 = src0 + r * src0_stride;                                      \
         uint8_t * r_dst = dst + r * dst_stride;                                               \
         if (idx < 0) {                                                                        \
@@ -912,7 +1081,7 @@ static void compute_mul_id_##NAME(                                              
 }
 
 DEFINE_COMPUTE_MUL_ID(f16_f16_f16, binary_mul_f16_f16_f16, add_id_copy_f16_f16)
-DEFINE_COMPUTE_MUL_ID(f32_f32_f32, hvx_mul_f32_aaa,        add_id_copy_f32_f32)
+DEFINE_COMPUTE_MUL_ID(f32_f32_f32, hvx_mul_f32_aaa,        hvx_copy_f32_aa)
 DEFINE_COMPUTE_MUL_ID(f16_f16_f32, binary_mul_f16_f16_f32, add_id_copy_f16_f32)
 DEFINE_COMPUTE_MUL_ID(f16_f32_f16, binary_mul_f16_f32_f16, add_id_copy_f16_f16)
 DEFINE_COMPUTE_MUL_ID(f16_f32_f32, binary_mul_f16_f32_f32, add_id_copy_f16_f32)
@@ -927,9 +1096,19 @@ static void compute_mul_id_scalar_##NAME(                                       
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                  \
     (void) src1_stride;                                                                       \
     const TYPE * table = (const TYPE *) src1_data;                                            \
+    const int32_t * row_ids = src2_ids + i02 * ne01 + i01;                                    \
+    int32_t neg_mask = 0;                                                                     \
     for (uint32_t r = 0; r < n_rows; r++) {                                                   \
-        const uint32_t r_i01 = i01 + r;                                                       \
-        const int32_t idx = src2_ids[i02 * ne01 + r_i01];                                     \
+        neg_mask |= row_ids[r];                                                               \
+    }                                                                                         \
+    if (__builtin_expect(neg_mask >= 0, 1)) {                                                 \
+        for (uint32_t r = 0; r < n_rows; r++) {                                               \
+            MUL_FN(dst + r * dst_stride, src0 + r * src0_stride, table[row_ids[r]], ne00);    \
+        }                                                                                     \
+        return;                                                                               \
+    }                                                                                         \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                   \
+        const int32_t idx = row_ids[r];                                                       \
         const uint8_t * r_src0 = src0 + r * src0_stride;                                      \
         uint8_t * r_dst = dst + r * dst_stride;                                               \
         if (idx < 0) {                                                                        \
@@ -940,11 +1119,11 @@ static void compute_mul_id_scalar_##NAME(                                       
     }                                                                                         \
 }
 
-DEFINE_COMPUTE_MUL_ID_SCALAR(f16_f16_f16, _Float16, hvx_mul_scalar_f16_aa,   add_id_copy_f16_f16)
+DEFINE_COMPUTE_MUL_ID_SCALAR(f16_f16_f16, _Float16, hvx_mul_scalar_f16_aa,   hvx_copy_f16_aa)
 DEFINE_COMPUTE_MUL_ID_SCALAR(f16_f32_f16, float,    binary_scalar_mul_f16_f16, add_id_copy_f16_f16)
 DEFINE_COMPUTE_MUL_ID_SCALAR(f16_f32_f32, float,    binary_scalar_mul_f16_f32, add_id_copy_f16_f32)
 DEFINE_COMPUTE_MUL_ID_SCALAR(f32_f32_f16, float,    binary_scalar_mul_f32_f16, add_id_copy_f32_f16)
-DEFINE_COMPUTE_MUL_ID_SCALAR(f32_f32_f32, float,    hvx_mul_scalar_f32_aa,   add_id_copy_f32_f32)
+DEFINE_COMPUTE_MUL_ID_SCALAR(f32_f32_f32, float,    hvx_mul_scalar_f32_aa,   hvx_copy_f32_aa)
 
 struct binary_io_pipe_state {
     const struct htp_binary_context * bctx;
