@@ -1629,6 +1629,57 @@ static void tq_block_encode(const uint8_t * codes, block_tq1_0 & y) {
     }
 }
 
+static void tq_block_decode(const block_ptq1_0 & x, uint8_t * codes) {
+    static const size_t stages[3] = { 32, 16, 8 };
+    size_t j = 0;
+    size_t o = 0;
+    for (size_t s = 0; s < 3; ++s) {
+        const size_t c = stages[s];
+        for (; j + c <= sizeof(x.qs); j += c) {
+            for (size_t n = 0; n < 5; ++n) {
+                for (size_t m = 0; m < c; ++m) {
+                    const uint8_t q = (uint8_t) (x.qs[j + m] * tq1_0_pow3[n]);
+                    codes[o++] = (uint8_t) (((uint16_t) q * 3) >> 8);
+                }
+            }
+        }
+    }
+    for (size_t n = 0; n < 4; ++n) {
+        for (size_t h = 0; h < sizeof(x.qh); ++h) {
+            const uint8_t q = (uint8_t) (x.qh[h] * tq1_0_pow3[n]);
+            codes[o++] = (uint8_t) (((uint16_t) q * 3) >> 8);
+        }
+    }
+    GGML_ASSERT(o == QK_PTQ1_0);
+}
+
+static void tq_block_encode(const uint8_t * codes, block_ptq1_0 & y) {
+    static const size_t stages[3] = { 32, 16, 8 };
+    size_t j = 0;
+    const uint8_t * c_ptr = codes;
+    for (size_t s = 0; s < 3; ++s) {
+        const size_t c = stages[s];
+        for (; j + c <= sizeof(y.qs); j += c) {
+            for (size_t m = 0; m < c; ++m) {
+                uint8_t q = 0;
+                for (size_t n = 0; n < 5; ++n) {
+                    q = (uint8_t) (q * 3 + c_ptr[m + n * c]);
+                }
+                y.qs[j + m] = (uint8_t) (((uint16_t) q * 256 + (243 - 1)) / 243);
+            }
+            c_ptr += 5 * c;
+        }
+    }
+    for (size_t h = 0; h < sizeof(y.qh); ++h) {
+        uint8_t q = 0;
+        for (size_t m = 0; m < 4; ++m) {
+            q = (uint8_t) (q * 3 + c_ptr[h + m * sizeof(y.qh)]);
+        }
+        q = (uint8_t) (q * 3);
+        y.qh[h] = (uint8_t) (((uint16_t) q * 256 + (243 - 1)) / 243);
+    }
+}
+
 static ggml_tensor tq_as_q2_0(const ggml_tensor * t) {
     ggml_tensor r = *t;
     r.type  = GGML_TYPE_Q2_0;
@@ -1639,17 +1690,17 @@ static ggml_tensor tq_as_q2_0(const ggml_tensor * t) {
     return r;
 }
 
-template <typename BlockT>
+template <typename BlockT, int QkBlock = QK_K>
 static void repack_tq_tiled(ggml_tensor * t, const void * data, size_t size) {
     GGML_ASSERT(size == ggml_nbytes(t));
 
-    const int            n_sub = QK_K / QK2_0;
+    const int            n_sub = QkBlock / QK2_0;
     const int64_t        nb    = size / sizeof(BlockT);
     const BlockT *       src   = (const BlockT *) data;
     std::vector<block_q2_0> q2(nb * n_sub);
 
     repack_parallel_for_ct(size, (int) nb, [&](int ib0, int ib1) {
-        uint8_t codes[QK_K];
+        uint8_t codes[QkBlock];
         for (int ib = ib0; ib < ib1; ib++) {
             tq_block_decode(src[ib], codes);
             for (int is = 0; is < n_sub; is++) {
@@ -1667,9 +1718,9 @@ static void repack_tq_tiled(ggml_tensor * t, const void * data, size_t size) {
     repack_q2_0_tiled(&t_q2, q2.data(), 0, q2.size() * sizeof(block_q2_0));
 }
 
-template <typename BlockT>
+template <typename BlockT, int QkBlock = QK_K>
 static void repack_tiled_tq(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    const int    n_sub = QK_K / QK2_0;
+    const int    n_sub = QkBlock / QK2_0;
     const size_t ib0   = offset / sizeof(BlockT);
     const size_t ib1   = (offset + size + sizeof(BlockT) - 1) / sizeof(BlockT);
 
@@ -1679,8 +1730,8 @@ static void repack_tiled_tq(void * data, const ggml_tensor * t, size_t offset, s
 
     std::vector<BlockT> out(ib1 - ib0);
     for (size_t ib = 0; ib < out.size(); ib++) {
-        uint8_t codes[QK_K];
-        for (int i = 0; i < QK_K; i++) {
+        uint8_t codes[QkBlock];
+        for (int i = 0; i < QkBlock; i++) {
             codes[i] = (q2[ib * n_sub + i / QK2_0].qs[(i % QK2_0) / 4] >> (2 * (i % 4))) & 3;
         }
         tq_block_encode(codes, out[ib]);
@@ -2612,6 +2663,9 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
         case GGML_TYPE_TQ1_0:
             repack_tq_tiled<block_tq1_0>(tensor, data, size);
             break;
+        case GGML_TYPE_PTQ1_0:
+            repack_tq_tiled<block_ptq1_0, QK_PTQ1_0>(tensor, data, size);
+            break;
         case GGML_TYPE_Q2_K:
             repack_q2_K_tiled(tensor, data, 0, size);
             break;
@@ -2721,6 +2775,9 @@ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t off
             break;
         case GGML_TYPE_TQ1_0:
             repack_tiled_tq<block_tq1_0>(data, tensor, offset, size);
+            break;
+        case GGML_TYPE_PTQ1_0:
+            repack_tiled_tq<block_ptq1_0, QK_PTQ1_0>(data, tensor, offset, size);
             break;
         case GGML_TYPE_Q2_K:
             repack_tiled_q2_K(data, tensor, offset, size);
