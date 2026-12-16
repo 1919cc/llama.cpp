@@ -181,3 +181,75 @@ bool htp_ext_ring_allreduce_f32(
     std::vector<std::vector<float>> & rank_buffers,
     htp_ext_comp_mode wire_comp,
     uint64_t * out_wire_bytes = nullptr);
+
+// Mega-OPBATCH coalescer: amortizes PCIe/MHI doorbell RTT across chained device ops
+struct htp_ext_batch_op {
+    uint32_t          opcode          = 0;
+    uint64_t          src_dev_addr    = 0;
+    uint64_t          dst_dev_addr    = 0;
+    size_t            n_elems         = 0;
+    bool              needs_host_sync = false;
+    htp_ext_comp_mode comp            = HTP_EXT_COMP_NONE;
+};
+
+struct htp_ext_batch_stats {
+    uint64_t ops_enqueued    = 0;
+    uint64_t flushes         = 0;
+    uint64_t saved_doorbells = 0;
+    double   est_rtt_saved_us = 0.0;
+};
+
+class htp_ext_mega_opbatch {
+public:
+    explicit htp_ext_mega_opbatch(htp_ext_loopback_device & dev, uint32_t max_ops = 128);
+
+    bool     enqueue(const htp_ext_batch_op & op);
+    uint64_t flush();
+
+    uint32_t pending_ops() const { return (uint32_t) queue_.size(); }
+    const htp_ext_batch_stats & stats() const { return stats_; }
+
+private:
+    htp_ext_loopback_device &    dev_;
+    uint32_t                     max_ops_;
+    std::vector<htp_ext_batch_op> queue_;
+    htp_ext_batch_stats          stats_;
+};
+
+// Discrete VRAM weight-resident LRU cache (supports pinned dense layers + evictable MoE experts)
+struct htp_ext_wcache_stats {
+    uint64_t hits        = 0;
+    uint64_t misses      = 0;
+    uint64_t evictions   = 0;
+    uint64_t bytes_saved = 0;
+    uint64_t resident_bytes = 0;
+};
+
+class htp_ext_weight_cache {
+public:
+    explicit htp_ext_weight_cache(htp_ext_loopback_device & dev, uint64_t budget_bytes);
+    ~htp_ext_weight_cache();
+
+    uint64_t get_or_upload(uint64_t tensor_id, const void * host_data, size_t nbytes, bool pinned = false);
+    bool     contains(uint64_t tensor_id) const;
+    void     clear();
+
+    const htp_ext_wcache_stats & stats() const { return stats_; }
+
+private:
+    struct entry {
+        uint64_t tensor_id = 0;
+        uint64_t dev_addr  = 0;
+        uint64_t size      = 0;
+        uint64_t last_use  = 0;
+        bool     pinned    = false;
+    };
+
+    bool evict_one_lru();
+
+    htp_ext_loopback_device & dev_;
+    uint64_t                  budget_bytes_ = 0;
+    uint64_t                  clock_        = 0;
+    std::vector<entry>        entries_;
+    htp_ext_wcache_stats      stats_;
+};

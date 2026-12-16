@@ -189,12 +189,79 @@ static int test_ring_allreduce() {
     return 0;
 }
 
+static int test_mega_opbatch_coalescing() {
+    const auto caps = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 0, true);
+    htp_ext_loopback_device dev(caps, 1u << 20);
+    htp_ext_mega_opbatch batch(dev, 64);
+
+    // 60 chained device ops coalesce into 0 premature flushes, then 1 doorbell on manual flush
+    for (uint32_t i = 0; i < 60; ++i) {
+        htp_ext_batch_op op;
+        op.opcode  = i;
+        op.n_elems = 1024;
+        CHECK(batch.enqueue(op));
+    }
+    CHECK(batch.pending_ops() == 60);
+    CHECK(batch.stats().flushes == 0);
+    CHECK(batch.flush() == 1);
+    CHECK(batch.pending_ops() == 0);
+    CHECK(batch.stats().saved_doorbells == 59);
+    CHECK(std::fabs(batch.stats().est_rtt_saved_us - 59.0 * (double) caps.link_rtt_us) < 1e-6);
+
+    // Host-sync barrier forces immediate flush
+    htp_ext_batch_op sync_op;
+    sync_op.opcode          = 99;
+    sync_op.needs_host_sync = true;
+    CHECK(batch.enqueue(sync_op));
+    CHECK(batch.pending_ops() == 0);
+    CHECK(batch.stats().flushes == 2);
+    return 0;
+}
+
+static int test_weight_resident_lru_cache() {
+    const auto caps = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_MOBILE_COMPANION, 0, true);
+    htp_ext_loopback_device dev(caps, 256u * 1024u);
+    htp_ext_weight_cache cache(dev, 128u * 1024u);
+
+    std::vector<uint8_t> dense_w(48u * 1024u, 0xA5);
+    std::vector<uint8_t> exp0(32u * 1024u, 0x11);
+    std::vector<uint8_t> exp1(32u * 1024u, 0x22);
+    std::vector<uint8_t> exp2(32u * 1024u, 0x33);
+
+    // Pin dense layer weight (48 KB) + load exp0 (32 KB) + exp1 (32 KB) = 112 KB <= 128 KB
+    const uint64_t a_dense = cache.get_or_upload(100, dense_w.data(), dense_w.size(), true);
+    const uint64_t a_e0    = cache.get_or_upload(200, exp0.data(),    exp0.size(),    false);
+    const uint64_t a_e1    = cache.get_or_upload(201, exp1.data(),    exp1.size(),    false);
+    CHECK(a_dense != 0 && a_e0 != 0 && a_e1 != 0);
+    CHECK(cache.stats().misses == 3 && cache.stats().hits == 0);
+
+    // Touch exp0 so exp1 becomes LRU; upload exp2 (32 KB) -> evicts exp1, keeps pinned dense_w & hot exp0
+    CHECK(cache.get_or_upload(200, exp0.data(), exp0.size(), false) == a_e0);
+    CHECK(cache.stats().hits == 1);
+    const uint64_t a_e2 = cache.get_or_upload(202, exp2.data(), exp2.size(), false);
+    CHECK(a_e2 != 0);
+    CHECK(cache.stats().evictions == 1);
+    CHECK(cache.contains(100));
+    CHECK(cache.contains(200));
+    CHECK(!cache.contains(201));
+    CHECK(cache.contains(202));
+
+    // Bit-exact D2H readback of cached exp2
+    std::vector<uint8_t> rb(exp2.size(), 0);
+    const uint64_t t = dev.submit_d2h_raw(rb.data(), a_e2, rb.size());
+    CHECK(t != 0 && dev.wait_ticket(t));
+    CHECK(std::memcmp(rb.data(), exp2.data(), rb.size()) == 0);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
     if (test_loopback_and_compression() != 0) return 1;
     if (test_cost_model_and_split() != 0) return 1;
     if (test_ring_allreduce() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 5 SUITES PASSED\n");
+    if (test_mega_opbatch_coalescing() != 0) return 1;
+    if (test_weight_resident_lru_cache() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 7 SUITES PASSED\n");
     return 0;
 }

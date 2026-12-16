@@ -812,3 +812,142 @@ bool htp_ext_ring_allreduce_f32(
     }
     return true;
 }
+
+// ============================================================================
+// Mega-OPBATCH Coalescer (PCIe/MHI Doorbell RTT Amortization)
+// ============================================================================
+
+htp_ext_mega_opbatch::htp_ext_mega_opbatch(htp_ext_loopback_device & dev, uint32_t max_ops)
+    : dev_(dev), max_ops_(std::max<uint32_t>(1u, max_ops)) {
+    queue_.reserve(max_ops_);
+}
+
+bool htp_ext_mega_opbatch::enqueue(const htp_ext_batch_op & op) {
+    queue_.push_back(op);
+    stats_.ops_enqueued++;
+    if (op.needs_host_sync || queue_.size() >= max_ops_) {
+        return flush() != 0;
+    }
+    return true;
+}
+
+uint64_t htp_ext_mega_opbatch::flush() {
+    if (queue_.empty()) {
+        return 0;
+    }
+    const uint64_t n = (uint64_t) queue_.size();
+    stats_.flushes++;
+    if (n > 1) {
+        const uint64_t saved = n - 1;
+        stats_.saved_doorbells += saved;
+        stats_.est_rtt_saved_us += (double) saved * (double) dev_.caps().link_rtt_us;
+    }
+    queue_.clear();
+    return stats_.flushes;
+}
+
+// ============================================================================
+// Discrete VRAM Weight-Resident LRU Cache
+// ============================================================================
+
+htp_ext_weight_cache::htp_ext_weight_cache(htp_ext_loopback_device & dev, uint64_t budget_bytes)
+    : dev_(dev), budget_bytes_(budget_bytes) {}
+
+htp_ext_weight_cache::~htp_ext_weight_cache() {
+    clear();
+}
+
+bool htp_ext_weight_cache::contains(uint64_t tensor_id) const {
+    for (const auto & e : entries_) {
+        if (e.tensor_id == tensor_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool htp_ext_weight_cache::evict_one_lru() {
+    size_t victim = entries_.size();
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (!entries_[i].pinned && entries_[i].last_use < oldest) {
+            oldest = entries_[i].last_use;
+            victim = i;
+        }
+    }
+    if (victim == entries_.size()) {
+        return false;
+    }
+    const entry e = entries_[victim];
+    dev_.free_device(e.dev_addr);
+    stats_.resident_bytes -= e.size;
+    stats_.evictions++;
+    entries_.erase(entries_.begin() + (ptrdiff_t) victim);
+    return true;
+}
+
+uint64_t htp_ext_weight_cache::get_or_upload(uint64_t tensor_id, const void * host_data, size_t nbytes, bool pinned) {
+    if (!host_data || nbytes == 0) {
+        return 0;
+    }
+    ++clock_;
+    for (auto & e : entries_) {
+        if (e.tensor_id == tensor_id) {
+            e.last_use = clock_;
+            if (pinned) {
+                e.pinned = true;
+            }
+            stats_.hits++;
+            stats_.bytes_saved += nbytes;
+            return e.dev_addr;
+        }
+    }
+
+    if (nbytes > budget_bytes_) {
+        return 0;
+    }
+
+    while (stats_.resident_bytes + nbytes > budget_bytes_) {
+        if (!evict_one_lru()) {
+            return 0;
+        }
+    }
+
+    uint64_t dev_addr = 0;
+    const uint32_t flags = pinned ? HTP_EXT_MEM_WEIGHT_RESIDENT : HTP_EXT_MEM_SCRATCH;
+    for (;;) {
+        dev_addr = dev_.alloc_device(nbytes, 128, flags);
+        if (dev_addr != 0) {
+            break;
+        }
+        if (!evict_one_lru()) {
+            return 0;
+        }
+    }
+
+    const uint64_t ticket = dev_.submit_h2d_raw(dev_addr, host_data, nbytes);
+    if (ticket == 0 || !dev_.wait_ticket(ticket)) {
+        dev_.free_device(dev_addr);
+        return 0;
+    }
+
+    entry e;
+    e.tensor_id = tensor_id;
+    e.dev_addr  = dev_addr;
+    e.size      = nbytes;
+    e.last_use  = clock_;
+    e.pinned    = pinned;
+    entries_.push_back(e);
+
+    stats_.misses++;
+    stats_.resident_bytes += nbytes;
+    return dev_addr;
+}
+
+void htp_ext_weight_cache::clear() {
+    for (const auto & e : entries_) {
+        dev_.free_device(e.dev_addr);
+    }
+    entries_.clear();
+    stats_.resident_bytes = 0;
+}
