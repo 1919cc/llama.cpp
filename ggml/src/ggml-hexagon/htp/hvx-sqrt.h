@@ -9,7 +9,7 @@
 #include "hvx-base.h"
 
 #define RSQRT_CONST        0x5f3759df  // Constant for fast inverse square root calculation
-#define RSQRT_ONE_HALF     0x3f000000  // 0.5
+#define RSQRT_NEG_ONE_HALF 0xbf000000  // -0.5
 #define RSQRT_THREE_HALVES 0x3fc00000  // 1.5
 
 #if __HVX_ARCH__ < 79
@@ -19,48 +19,30 @@
 #endif
 
 static inline HVX_Vector hvx_vec_rsqrt_f32(HVX_Vector in_vec) {
-    //Algorithm :
-    //  x2 = input*0.5
-    //  y  = * (long *) &input
-    //  y  = 0x5f3759df - (y>>1)
-    //  y  = y*(threehalfs - x2*y*y)
-
+    // 3-step Newton-Raphson in QFloat32 using (-0.5 * x) * y^2 + 1.5 to stay in Vqf32
     HVX_Vector rsqrtconst = Q6_V_vsplat_R(RSQRT_CONST);
-    HVX_Vector onehalf    = Q6_V_vsplat_R(RSQRT_ONE_HALF);
+    HVX_Vector neg_half   = Q6_V_vsplat_R(RSQRT_NEG_ONE_HALF);
     HVX_Vector threehalfs = Q6_V_vsplat_R(RSQRT_THREE_HALVES);
 
-    HVX_Vector x2, y, ypower2, temp;
-
-    x2 = Q6_Vqf32_vmpy_VsfVsf(in_vec, onehalf);
-    x2 = Q6_Vqf32_vadd_Vqf32Vsf(x2, Q6_V_vzero());
-
-    y = Q6_Vw_vasr_VwR(in_vec, 1);
-    y = Q6_Vw_vsub_VwVw(rsqrtconst, y);
+    HVX_Vector neg_x2 = Q6_Vqf32_vmpy_VsfVsf(in_vec, neg_half);
+    HVX_Vector y0     = Q6_Vw_vsub_VwVw(rsqrtconst, Q6_Vw_vasr_VwR(in_vec, 1));
 
     // 1st iteration
-    ypower2 = Q6_Vqf32_vmpy_VsfVsf(y, y);
-    ypower2 = Q6_Vqf32_vadd_Vqf32Vsf(ypower2, Q6_V_vzero());
-    temp    = Q6_Vqf32_vmpy_Vqf32Vqf32(x2, ypower2);
-    temp    = Q6_Vqf32_vsub_VsfVsf(threehalfs, Q6_Vsf_equals_Vqf32(temp));
-    temp    = Q6_Vqf32_vmpy_VsfVsf(y, Q6_Vsf_equals_Vqf32(temp));
+    HVX_Vector y2 = Q6_Vqf32_vmpy_VsfVsf(y0, y0);
+    HVX_Vector r  = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(neg_x2, y2), threehalfs);
+    HVX_Vector y  = Q6_Vqf32_vmpy_VsfVsf(y0, Q6_Vsf_equals_Vqf32(r));
 
     // 2nd iteration
-    y       = Q6_Vqf32_vadd_Vqf32Vsf(temp, Q6_V_vzero());
-    ypower2 = Q6_Vqf32_vmpy_Vqf32Vqf32(y, y);
-    ypower2 = Q6_Vqf32_vadd_Vqf32Vsf(ypower2, Q6_V_vzero());
-    temp    = Q6_Vqf32_vmpy_Vqf32Vqf32(x2, ypower2);
-    temp    = Q6_Vqf32_vsub_VsfVsf(threehalfs, Q6_Vsf_equals_Vqf32(temp));
-    temp    = Q6_Vqf32_vmpy_Vqf32Vqf32(y, temp);
+    y2 = Q6_Vqf32_vmpy_Vqf32Vqf32(y, y);
+    r  = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(neg_x2, y2), threehalfs);
+    y  = Q6_Vqf32_vmpy_Vqf32Vqf32(y, r);
 
     // 3rd iteration
-    y       = Q6_Vqf32_vadd_Vqf32Vsf(temp, Q6_V_vzero());
-    ypower2 = Q6_Vqf32_vmpy_Vqf32Vqf32(y, y);
-    ypower2 = Q6_Vqf32_vadd_Vqf32Vsf(ypower2, Q6_V_vzero());
-    temp    = Q6_Vqf32_vmpy_Vqf32Vqf32(x2, ypower2);
-    temp    = Q6_Vqf32_vsub_VsfVsf(threehalfs, Q6_Vsf_equals_Vqf32(temp));
-    temp    = Q6_Vqf32_vmpy_Vqf32Vqf32(y, temp);
+    y2 = Q6_Vqf32_vmpy_Vqf32Vqf32(y, y);
+    r  = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(neg_x2, y2), threehalfs);
+    y  = Q6_Vqf32_vmpy_Vqf32Vqf32(y, r);
 
-    return Q6_Vsf_equals_Vqf32(temp);
+    return Q6_Vsf_equals_Vqf32(y);
 }
 
 // Compute sqrt(x) as x*inv_sqrt(x)
