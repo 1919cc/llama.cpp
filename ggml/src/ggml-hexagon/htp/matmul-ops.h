@@ -329,10 +329,12 @@ static inline enum htp_mm_hvx_act_format htp_mm_get_hvx_act_format(int weight_ty
 }
 
 static inline bool htp_mm_hvx_is_packed_tile_type(int wtype) {
-    return wtype == HTP_TYPE_Q4_0   ||
-           wtype == HTP_TYPE_IQ4_NL ||
-           wtype == HTP_TYPE_IQ4_XS ||
-           wtype == HTP_TYPE_Q8_0   ||
+    return wtype == HTP_TYPE_Q4_0    ||
+           wtype == HTP_TYPE_IQ4_NL  ||
+           wtype == HTP_TYPE_IQ4_XS  ||
+           wtype == HTP_TYPE_IQ3_XXS ||
+           wtype == HTP_TYPE_IQ3_S   ||
+           wtype == HTP_TYPE_Q8_0    ||
            wtype == HTP_TYPE_Q2_0;
 }
 
