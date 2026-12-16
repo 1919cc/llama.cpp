@@ -9,6 +9,8 @@
 #include "htp-ctx.h"
 #include "htp-ops.h"
 #include "hvx-utils.h"
+#include "hvx-arith.h"
+#include "hvx-quant.h"
 #include "htp-tensor.h"
 #include "dma-queue.h"
 #include "htp-trace.h"
@@ -32,6 +34,233 @@ struct htp_allreduce_context {
     uint8_t * dst_spad_base;
     uint8_t * res_spad_base;
 };
+
+static inline HVX_Vector hvx_ar_add_f16(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 85
+    return Q6_Vhf_vadd_VhfVhf(a, b);
+#else
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a, b));
+#endif
+}
+
+static inline HVX_Vector hvx_ar_add_f32(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vadd_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+#endif
+}
+
+#define DEFINE_HVX_ALLREDUCE_FUSED_SUM(SUFFIX, TYPE, VLEN_ELEMS, ADD_OP, FALLBACK_FN)                           \
+static __attribute__((noinline)) void hvx_allreduce_sum_##SUFFIX(                                               \
+    uint8_t * restrict d,                                                                                       \
+    const uint8_t * const * srcs,                                                                               \
+    uint32_t n_ranks,                                                                                           \
+    const uint8_t * restrict res,                                                                               \
+    uint32_t n                                                                                                  \
+) {                                                                                                             \
+    HVX_Vector * restrict vd        = (HVX_Vector *) d;                                                         \
+    const HVX_Vector * restrict vs0 = (const HVX_Vector *) srcs[0];                                             \
+    const HVX_Vector * restrict vs1 = (const HVX_Vector *) srcs[1];                                             \
+    const uint32_t nvec = n / (VLEN_ELEMS);                                                                     \
+    const uint32_t nloe = n % (VLEN_ELEMS);                                                                     \
+    if (n_ranks == 2 && !res) {                                                                                 \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                   \
+            vd[i] = ADD_OP(vs0[i], vs1[i]);                                                                     \
+        }                                                                                                       \
+        if (nloe) {                                                                                             \
+            hvx_vec_store_a(&vd[nvec], nloe * sizeof(TYPE), ADD_OP(vs0[nvec], vs1[nvec]));                      \
+        }                                                                                                       \
+        return;                                                                                                 \
+    }                                                                                                           \
+    if (n_ranks == 2 && res) {                                                                                  \
+        const HVX_Vector * restrict vr = (const HVX_Vector *) res;                                              \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                   \
+            vd[i] = ADD_OP(ADD_OP(vs0[i], vs1[i]), vr[i]);                                                      \
+        }                                                                                                       \
+        if (nloe) {                                                                                             \
+            hvx_vec_store_a(&vd[nvec], nloe * sizeof(TYPE), ADD_OP(ADD_OP(vs0[nvec], vs1[nvec]), vr[nvec]));    \
+        }                                                                                                       \
+        return;                                                                                                 \
+    }                                                                                                           \
+    if (n_ranks == 3 && !res) {                                                                                 \
+        const HVX_Vector * restrict vs2 = (const HVX_Vector *) srcs[2];                                         \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                   \
+            vd[i] = ADD_OP(ADD_OP(vs0[i], vs1[i]), vs2[i]);                                                     \
+        }                                                                                                       \
+        if (nloe) {                                                                                             \
+            hvx_vec_store_a(&vd[nvec], nloe * sizeof(TYPE), ADD_OP(ADD_OP(vs0[nvec], vs1[nvec]), vs2[nvec]));   \
+        }                                                                                                       \
+        return;                                                                                                 \
+    }                                                                                                           \
+    if (n_ranks == 3 && res) {                                                                                  \
+        const HVX_Vector * restrict vs2 = (const HVX_Vector *) srcs[2];                                         \
+        const HVX_Vector * restrict vr  = (const HVX_Vector *) res;                                             \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                   \
+            HVX_Vector a = ADD_OP(vs0[i], vs1[i]);                                                              \
+            HVX_Vector b = ADD_OP(vs2[i], vr[i]);                                                               \
+            vd[i] = ADD_OP(a, b);                                                                               \
+        }                                                                                                       \
+        if (nloe) {                                                                                             \
+            HVX_Vector a = ADD_OP(vs0[nvec], vs1[nvec]);                                                        \
+            HVX_Vector b = ADD_OP(vs2[nvec], vr[nvec]);                                                         \
+            hvx_vec_store_a(&vd[nvec], nloe * sizeof(TYPE), ADD_OP(a, b));                                      \
+        }                                                                                                       \
+        return;                                                                                                 \
+    }                                                                                                           \
+    if (n_ranks == 4 && !res) {                                                                                 \
+        const HVX_Vector * restrict vs2 = (const HVX_Vector *) srcs[2];                                         \
+        const HVX_Vector * restrict vs3 = (const HVX_Vector *) srcs[3];                                         \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                   \
+            HVX_Vector a = ADD_OP(vs0[i], vs1[i]);                                                              \
+            HVX_Vector b = ADD_OP(vs2[i], vs3[i]);                                                              \
+            vd[i] = ADD_OP(a, b);                                                                               \
+        }                                                                                                       \
+        if (nloe) {                                                                                             \
+            HVX_Vector a = ADD_OP(vs0[nvec], vs1[nvec]);                                                        \
+            HVX_Vector b = ADD_OP(vs2[nvec], vs3[nvec]);                                                        \
+            hvx_vec_store_a(&vd[nvec], nloe * sizeof(TYPE), ADD_OP(a, b));                                      \
+        }                                                                                                       \
+        return;                                                                                                 \
+    }                                                                                                           \
+    if (n_ranks == 4 && res) {                                                                                  \
+        const HVX_Vector * restrict vs2 = (const HVX_Vector *) srcs[2];                                         \
+        const HVX_Vector * restrict vs3 = (const HVX_Vector *) srcs[3];                                         \
+        const HVX_Vector * restrict vr  = (const HVX_Vector *) res;                                             \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                   \
+            HVX_Vector a = ADD_OP(vs0[i], vs1[i]);                                                              \
+            HVX_Vector b = ADD_OP(vs2[i], vs3[i]);                                                              \
+            vd[i] = ADD_OP(ADD_OP(a, b), vr[i]);                                                                \
+        }                                                                                                       \
+        if (nloe) {                                                                                             \
+            HVX_Vector a = ADD_OP(vs0[nvec], vs1[nvec]);                                                        \
+            HVX_Vector b = ADD_OP(vs2[nvec], vs3[nvec]);                                                        \
+            hvx_vec_store_a(&vd[nvec], nloe * sizeof(TYPE), ADD_OP(ADD_OP(a, b), vr[nvec]));                    \
+        }                                                                                                       \
+        return;                                                                                                 \
+    }                                                                                                           \
+    FALLBACK_FN(d, srcs[0], srcs[1], n);                                                                        \
+    for (uint32_t s = 2; s < n_ranks; s++) {                                                                    \
+        FALLBACK_FN(d, d, srcs[s], n);                                                                          \
+    }                                                                                                           \
+    if (res) {                                                                                                  \
+        FALLBACK_FN(d, d, res, n);                                                                              \
+    }                                                                                                           \
+}
+
+DEFINE_HVX_ALLREDUCE_FUSED_SUM(f16, __fp16, VLEN_FP16, hvx_ar_add_f16, hvx_add_f16_aaa)
+DEFINE_HVX_ALLREDUCE_FUSED_SUM(f32, float,  VLEN_FP32, hvx_ar_add_f32, hvx_add_f32_aaa)
+
+static __attribute__((noinline)) void hvx_allreduce_sum_q8_f32(
+    float * restrict dst,
+    const uint8_t * const * srcs,
+    uint32_t n_ranks,
+    const float * restrict res,
+    uint32_t n
+) {
+    const uint32_t nb = n / QK8_0;
+    for (uint32_t b = 0; b < nb; b++) {
+        HVX_Vector acc = res ? hvx_vmem(res + b * 32) : Q6_V_vzero();
+        for (uint32_t r = 0; r < n_ranks; r++) {
+            const block_q8_0 * blk = ((const block_q8_0 *) srcs[r]) + b;
+            HVX_Vector vd_f16 = Q6_Vh_vsplat_R(*(const int16_t *) &blk->d);
+            HVX_Vector vd     = Q6_V_lo_W(hvx_vec_f16_to_f32(vd_f16));
+            HVX_Vector vq     = *(const HVX_UVector *) blk->qs;
+            HVX_Vector v32    = Q6_V_lo_W(Q6_Ww_vunpack_Vh(Q6_V_lo_W(Q6_Wh_vunpack_Vb(vq))));
+            HVX_Vector vf     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v32), vd));
+            acc = hvx_ar_add_f32(acc, vf);
+        }
+        hvx_vmem(dst + b * 32) = acc;
+    }
+}
+
+#define DEFINE_ALLREDUCE_THREAD_DMA_1D_Q8(SUFFIX, HAS_ADD)                                                        \
+static void allreduce_thread_dma_1d_q8_##SUFFIX(const htp_thread_t * th, unsigned int nth, unsigned int ith,      \
+                                                void * data) {                                                    \
+    (void) nth;                                                                                                   \
+    struct htp_allreduce_context * actx = (struct htp_allreduce_context *) data;                                  \
+    struct htp_ops_context * octx = actx->octx;                                                                   \
+    const uint32_t n_ranks     = actx->n_ranks;                                                                   \
+    const uint32_t n_dsts      = actx->n_dsts;                                                                    \
+    const uint32_t block_elems = actx->block_elems;                                                               \
+    const uint32_t dr  = actx->elems_per_hvx;                                                                     \
+    const uint32_t ir0 = actx->rank_elem_start + dr * ith;                                                        \
+    const uint32_t ir1 = MIN(ir0 + dr, actx->rank_elem_start + actx->rank_nelem);                                 \
+    if (ir0 >= ir1) return;                                                                                       \
+    struct htp_thread_trace * tr = th->trace;                                                                     \
+    dma_queue * dma_q = th->dma_q;                                                                                \
+    const size_t vtcm_hvx_offset = ith * actx->vtcm_size_per_hvx;                                                 \
+    uint8_t * dst_spad_base = actx->dst_spad_base + vtcm_hvx_offset;                                              \
+    uint8_t * res_spad_base = HAS_ADD ? (actx->res_spad_base + vtcm_hvx_offset) : NULL;                           \
+    const size_t spad_half = actx->vtcm_size_per_hvx / 2;                                                         \
+    uint32_t ir_prefetch = ir0;                                                                                   \
+    int spad_idx = 0;                                                                                             \
+    for (int k = 0; k < 2 && ir_prefetch < ir1; k++) {                                                            \
+        uint32_t cur_elems = MIN(block_elems, ir1 - ir_prefetch);                                                 \
+        size_t   dst_bytes = cur_elems * sizeof(float);                                                           \
+        size_t   q8_bytes  = (cur_elems / QK8_0) * sizeof(block_q8_0);                                            \
+        uint8_t * d_spad   = dst_spad_base + spad_idx * spad_half;                                                \
+        for (uint32_t d = 0; d < n_dsts; d++) {                                                                   \
+            dma_addr_t d_ddr = octx->dsts[d]->data + ir_prefetch * sizeof(float);                                 \
+            dma_queue_push(dma_q, dma_make_data(d_ddr, d_spad), dst_bytes, dst_bytes, dst_bytes, 0);              \
+        }                                                                                                         \
+        for (uint32_t s = 0; s < n_ranks; s++) {                                                                  \
+            uint8_t * s_spad = actx->src_spad_base[s] + vtcm_hvx_offset + spad_idx * spad_half;                   \
+            const dma_addr_t s_ddr = octx->src[s]->data + (ir_prefetch / QK8_0) * sizeof(block_q8_0);             \
+            dma_queue_push(dma_q, dma_make_data(s_spad, s_ddr), q8_bytes, q8_bytes, q8_bytes, 1);                 \
+        }                                                                                                         \
+        if (HAS_ADD) {                                                                                            \
+            uint8_t * r_spad = res_spad_base + spad_idx * spad_half;                                              \
+            const dma_addr_t r_ddr = octx->src[2 * n_ranks]->data + ir_prefetch * sizeof(float);                  \
+            dma_queue_push(dma_q, dma_make_data(r_spad, r_ddr), dst_bytes, dst_bytes, dst_bytes, 1);              \
+        }                                                                                                         \
+        ir_prefetch += cur_elems;                                                                                 \
+        spad_idx ^= 1;                                                                                            \
+    }                                                                                                             \
+    int comp_spad_idx = 0;                                                                                        \
+    for (uint32_t ir = ir0; ir < ir1; ) {                                                                         \
+        uint32_t cur_elems = MIN(block_elems, ir1 - ir);                                                          \
+        size_t   dst_bytes = cur_elems * sizeof(float);                                                           \
+        for (uint32_t d = 0; d < n_dsts; d++) { dma_queue_pop(dma_q); }                                           \
+        for (uint32_t s = 0; s < n_ranks; s++) { dma_queue_pop(dma_q); }                                          \
+        if (HAS_ADD) { dma_queue_pop(dma_q); }                                                                    \
+        uint8_t * d_spad = dst_spad_base + comp_spad_idx * spad_half;                                             \
+        const uint8_t * s_ptrs[HTP_ALLREDUCE_MAX_RANKS];                                                          \
+        for (uint32_t s = 0; s < n_ranks; s++) {                                                                  \
+            s_ptrs[s] = actx->src_spad_base[s] + vtcm_hvx_offset + comp_spad_idx * spad_half;                     \
+        }                                                                                                         \
+        const float * r_spad = HAS_ADD ? (const float *) (res_spad_base + comp_spad_idx * spad_half) : NULL;      \
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);                                         \
+        hvx_allreduce_sum_q8_f32((float *) d_spad, s_ptrs, n_ranks, r_spad, cur_elems);                           \
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);                                          \
+        for (uint32_t d = 0; d < n_dsts; d++) {                                                                   \
+            dma_addr_t d_ddr = octx->dsts[d]->data + ir * sizeof(float);                                          \
+            dma_queue_push(dma_q, dma_make_data(d_ddr, d_spad), dst_bytes, dst_bytes, dst_bytes, 1);              \
+        }                                                                                                         \
+        if (ir_prefetch < ir1) {                                                                                  \
+            uint32_t next_elems = MIN(block_elems, ir1 - ir_prefetch);                                            \
+            size_t   next_dst   = next_elems * sizeof(float);                                                     \
+            size_t   next_q8    = (next_elems / QK8_0) * sizeof(block_q8_0);                                      \
+            for (uint32_t s = 0; s < n_ranks; s++) {                                                              \
+                uint8_t * s_spad = actx->src_spad_base[s] + vtcm_hvx_offset + comp_spad_idx * spad_half;          \
+                const dma_addr_t s_next = octx->src[s]->data + (ir_prefetch / QK8_0) * sizeof(block_q8_0);        \
+                dma_queue_push(dma_q, dma_make_data(s_spad, s_next), next_q8, next_q8, next_q8, 1);               \
+            }                                                                                                     \
+            if (HAS_ADD) {                                                                                        \
+                uint8_t * r_spad_next = res_spad_base + comp_spad_idx * spad_half;                                \
+                const dma_addr_t r_next = octx->src[2 * n_ranks]->data + ir_prefetch * sizeof(float);             \
+                dma_queue_push(dma_q, dma_make_data(r_spad_next, r_next), next_dst, next_dst, next_dst, 1);       \
+            }                                                                                                     \
+            ir_prefetch += next_elems;                                                                            \
+        }                                                                                                         \
+        comp_spad_idx ^= 1;                                                                                       \
+        ir += cur_elems;                                                                                          \
+    }                                                                                                             \
+    dma_queue_flush(dma_q);                                                                                       \
+}
+
+DEFINE_ALLREDUCE_THREAD_DMA_1D_Q8(f32, 0)
+DEFINE_ALLREDUCE_THREAD_DMA_1D_Q8(add_f32, 1)
 
 #define DEFINE_ALLREDUCE_THREAD_DMA_1D(SUFFIX, TYPE, HVX_ADD_FN, HAS_ADD)                                         \
 static void allreduce_thread_dma_1d_##SUFFIX(const htp_thread_t * th, unsigned int nth, unsigned int ith,         \
@@ -94,19 +323,14 @@ static void allreduce_thread_dma_1d_##SUFFIX(const htp_thread_t * th, unsigned i
         if (HAS_ADD) {                                                                                            \
             dma_queue_pop(dma_q);                                                                                 \
         }                                                                                                         \
-        uint8_t * d_spad  = dst_spad_base + comp_spad_idx * spad_half;                                            \
-        uint8_t * s0_spad = actx->src_spad_base[0] + vtcm_hvx_offset + comp_spad_idx * spad_half;                 \
-        uint8_t * s1_spad = actx->src_spad_base[1] + vtcm_hvx_offset + comp_spad_idx * spad_half;                 \
-        uint8_t * r_spad  = HAS_ADD ? (res_spad_base + comp_spad_idx * spad_half) : NULL;                         \
+        uint8_t * d_spad = dst_spad_base + comp_spad_idx * spad_half;                                             \
+        const uint8_t * s_ptrs[HTP_ALLREDUCE_MAX_RANKS];                                                          \
+        for (uint32_t s = 0; s < n_ranks; s++) {                                                                  \
+            s_ptrs[s] = actx->src_spad_base[s] + vtcm_hvx_offset + comp_spad_idx * spad_half;                     \
+        }                                                                                                         \
+        const uint8_t * r_spad = HAS_ADD ? (res_spad_base + comp_spad_idx * spad_half) : NULL;                    \
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);                                         \
-        HVX_ADD_FN(d_spad, s0_spad, s1_spad, cur_elems);                                                          \
-        for (uint32_t s = 2; s < n_ranks; s++) {                                                                  \
-            uint8_t * ss_spad = actx->src_spad_base[s] + vtcm_hvx_offset + comp_spad_idx * spad_half;             \
-            HVX_ADD_FN(d_spad, d_spad, ss_spad, cur_elems);                                                       \
-        }                                                                                                         \
-        if (HAS_ADD) {                                                                                            \
-            HVX_ADD_FN(d_spad, d_spad, r_spad, cur_elems);                                                        \
-        }                                                                                                         \
+        HVX_ADD_FN(d_spad, s_ptrs, n_ranks, r_spad, cur_elems);                                                   \
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);                                          \
         for (uint32_t d = 0; d < n_dsts; d++) {                                                                   \
             dma_addr_t d_ddr = octx->dsts[d]->data + ir * sizeof(TYPE);                                           \
@@ -133,10 +357,10 @@ static void allreduce_thread_dma_1d_##SUFFIX(const htp_thread_t * th, unsigned i
     dma_queue_flush(dma_q);                                                                                       \
 }
 
-DEFINE_ALLREDUCE_THREAD_DMA_1D(f16,     __fp16, hvx_add_f16_aaa, 0)
-DEFINE_ALLREDUCE_THREAD_DMA_1D(f32,     float,  hvx_add_f32_aaa, 0)
-DEFINE_ALLREDUCE_THREAD_DMA_1D(add_f16, __fp16, hvx_add_f16_aaa, 1)
-DEFINE_ALLREDUCE_THREAD_DMA_1D(add_f32, float,  hvx_add_f32_aaa, 1)
+DEFINE_ALLREDUCE_THREAD_DMA_1D(f16,     __fp16, hvx_allreduce_sum_f16, 0)
+DEFINE_ALLREDUCE_THREAD_DMA_1D(f32,     float,  hvx_allreduce_sum_f32, 0)
+DEFINE_ALLREDUCE_THREAD_DMA_1D(add_f16, __fp16, hvx_allreduce_sum_f16, 1)
+DEFINE_ALLREDUCE_THREAD_DMA_1D(add_f32, float,  hvx_allreduce_sum_f32, 1)
 
 #define DEFINE_ALLREDUCE_THREAD_DMA_2D(SUFFIX, TYPE, HVX_ADD_FN, HAS_ADD, IS_ROW_BCAST)                                                           \
 static void allreduce_thread_dma_2d_##SUFFIX(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {                          \
@@ -199,24 +423,17 @@ static void allreduce_thread_dma_2d_##SUFFIX(const htp_thread_t * th, unsigned i
         if (HAS_ADD && !IS_ROW_BCAST) {                                                                                                           \
             dma_queue_pop(dma_q);                                                                                                                 \
         }                                                                                                                                         \
-        uint8_t * d_spad  = dst_spad_base + comp_spad_idx * spad_half;                                                                            \
-        uint8_t * s0_spad = actx->src_spad_base[0] + vtcm_hvx_offset + comp_spad_idx * spad_half;                                                 \
-        uint8_t * s1_spad = actx->src_spad_base[1] + vtcm_hvx_offset + comp_spad_idx * spad_half;                                                 \
-        uint8_t * r_spad  = (HAS_ADD && !IS_ROW_BCAST) ? (res_spad_base + comp_spad_idx * spad_half) : NULL;                                      \
+        uint8_t * d_spad = dst_spad_base + comp_spad_idx * spad_half;                                                                             \
+        uint8_t * r_spad = (HAS_ADD && !IS_ROW_BCAST) ? (res_spad_base + comp_spad_idx * spad_half) : NULL;                                       \
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);                                                                          \
         for (uint32_t row = 0; row < cur_rows; row++) {                                                                                           \
             uint8_t * d_row = d_spad + row * row_size_aligned;                                                                                    \
-            const uint8_t * s0_row = s0_spad + row * row_size_aligned;                                                                            \
-            const uint8_t * s1_row = s1_spad + row * row_size_aligned;                                                                            \
-            HVX_ADD_FN(d_row, s0_row, s1_row, ne0);                                                                                               \
-            for (uint32_t s = 2; s < n_ranks; s++) {                                                                                              \
-                const uint8_t * ss_row = actx->src_spad_base[s] + vtcm_hvx_offset + comp_spad_idx * spad_half + row * row_size_aligned;           \
-                HVX_ADD_FN(d_row, d_row, ss_row, ne0);                                                                                            \
+            const uint8_t * s_rows[HTP_ALLREDUCE_MAX_RANKS];                                                                                      \
+            for (uint32_t s = 0; s < n_ranks; s++) {                                                                                              \
+                s_rows[s] = actx->src_spad_base[s] + vtcm_hvx_offset + comp_spad_idx * spad_half + row * row_size_aligned;                        \
             }                                                                                                                                     \
-            if (HAS_ADD) {                                                                                                                        \
-                const uint8_t * res_row = IS_ROW_BCAST ? res_spad_base : (r_spad + row * row_size_aligned);                                       \
-                HVX_ADD_FN(d_row, d_row, res_row, ne0);                                                                                           \
-            }                                                                                                                                     \
+            const uint8_t * res_row = HAS_ADD ? (IS_ROW_BCAST ? res_spad_base : (r_spad + row * row_size_aligned)) : NULL;                        \
+            HVX_ADD_FN(d_row, s_rows, n_ranks, res_row, ne0);                                                                                     \
         }                                                                                                                                         \
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);                                                                           \
         for (uint32_t d = 0; d < n_dsts; d++) {                                                                                                   \
@@ -243,12 +460,12 @@ static void allreduce_thread_dma_2d_##SUFFIX(const htp_thread_t * th, unsigned i
     dma_queue_flush(dma_q);                                                                                                                       \
 }
 
-DEFINE_ALLREDUCE_THREAD_DMA_2D(f16,           __fp16, hvx_add_f16_aaa, 0, 0)
-DEFINE_ALLREDUCE_THREAD_DMA_2D(f32,           float,  hvx_add_f32_aaa, 0, 0)
-DEFINE_ALLREDUCE_THREAD_DMA_2D(add_f16,       __fp16, hvx_add_f16_aaa, 1, 0)
-DEFINE_ALLREDUCE_THREAD_DMA_2D(add_f32,       float,  hvx_add_f32_aaa, 1, 0)
-DEFINE_ALLREDUCE_THREAD_DMA_2D(add_bcast_f16, __fp16, hvx_add_f16_aaa, 1, 1)
-DEFINE_ALLREDUCE_THREAD_DMA_2D(add_bcast_f32, float,  hvx_add_f32_aaa, 1, 1)
+DEFINE_ALLREDUCE_THREAD_DMA_2D(f16,           __fp16, hvx_allreduce_sum_f16, 0, 0)
+DEFINE_ALLREDUCE_THREAD_DMA_2D(f32,           float,  hvx_allreduce_sum_f32, 0, 0)
+DEFINE_ALLREDUCE_THREAD_DMA_2D(add_f16,       __fp16, hvx_allreduce_sum_f16, 1, 0)
+DEFINE_ALLREDUCE_THREAD_DMA_2D(add_f32,       float,  hvx_allreduce_sum_f32, 1, 0)
+DEFINE_ALLREDUCE_THREAD_DMA_2D(add_bcast_f16, __fp16, hvx_allreduce_sum_f16, 1, 1)
+DEFINE_ALLREDUCE_THREAD_DMA_2D(add_bcast_f32, float,  hvx_allreduce_sum_f32, 1, 1)
 
 int op_allreduce(struct htp_ops_context * octx) {
     if (octx->ctx->mdev.count > 1 && octx->ctx->mdev.idx > 0) {
@@ -340,9 +557,12 @@ int op_allreduce(struct htp_ops_context * octx) {
         actx.is_row_bcast         = (kparams->flags & HTP_ALLREDUCE_FLAG_ROW_BCAST) != 0;
 
         work_queue_func_t reduce_fun = NULL;
+        const bool compressed_q8 = (kparams->flags & HTP_ALLREDUCE_FLAG_COMPRESSED_Q8) != 0;
         switch (kparams->kernel_type) {
             case HTP_ALLREDUCE_KERNEL_DMA_1D:
-                if (has_add) {
+                if (compressed_q8 && dst->type == HTP_TYPE_F32) {
+                    reduce_fun = has_add ? allreduce_thread_dma_1d_q8_add_f32 : allreduce_thread_dma_1d_q8_f32;
+                } else if (has_add) {
                     reduce_fun = (dst->type == HTP_TYPE_F16) ? allreduce_thread_dma_1d_add_f16 : allreduce_thread_dma_1d_add_f32;
                 } else {
                     reduce_fun = (dst->type == HTP_TYPE_F16) ? allreduce_thread_dma_1d_f16 : allreduce_thread_dma_1d_f32;
