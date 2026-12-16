@@ -774,10 +774,9 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    if damage == "many_checkpoints":
-        assert res.body["timings"]["prompt_n"] == n_live
-    else:
-        assert res.body["timings"]["prompt_n"] > n_live
+    # the prompts fit in the SWA window of the model, so the restored state is reused as it is,
+    # with or without the checkpoints of the appendix
+    assert res.body["timings"]["prompt_n"] == n_live
 
 
 # the draft blobs of the checkpoint appendix are not covered by the main payload checks,

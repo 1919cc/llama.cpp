@@ -818,10 +818,11 @@ def test_completion_checkpoint_kept_after_restore():
     # 4 tokens: the checkpoint 4 tokens before the end of the prompt holds exactly the prefix
     cache_n(prefix + suffixes[0][:4])
 
-    # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
+    # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix. The prompts fit in the SWA window
+    # of the model, so the live state still holds the prefix and is reused, ahead of the restored checkpoint
     for suffix in suffixes[1:]:
         assert len(suffix) > server.n_ubatch + 4
-        assert cache_n(prefix + suffix) == len(prefix) - 1
+        assert cache_n(prefix + suffix) == len(prefix)
 
 
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away

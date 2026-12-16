@@ -330,6 +330,23 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
     });
+
+    t.test("swa, prompt shorter than the window", [&](testing & t) {
+        // n_swa is 512: nothing has left the window yet, the live state still starts at 0
+        const auto prompt = make_prompt({});
+
+        auto res = prompt.get_reuse(104, true, 512, 0);
+        t.assert_true("cut at 104, live state", res.ckpt == nullptr);
+        t.assert_equal("cut at 104, n_past", 104, res.n_past);
+        t.assert_equal("cut at 104, pos_next", 104, res.pos_next);
+
+        res = prompt.get_reuse(110, false, 512, 0);
+        t.assert_equal("same prompt, n_past", 110, res.n_past);
+
+        // a token at 104 left the window: the state is no use
+        res = prompt.get_reuse(104, true, 512, 1);
+        t.assert_equal("pos_min 1, n_past", 0, res.n_past);
+    });
 }
 
 static void test_lora_helpers(testing & t) {
