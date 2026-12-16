@@ -154,65 +154,60 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const block_q8_0 * GGML_RESTRICT y = vy;
 
 #if defined(__ARM_NEON)
-    float32x4_t sumv = vdupq_n_f32(0.0f);
+    static const uint8_t k_idx0[16] = {  0,  0,  0,  0,  0,  0,  0,  0,   1,  1,  1,  1,  1,  1,  1,  1 };
+    static const uint8_t k_idx1[16] = {  2,  2,  2,  2,  2,  2,  2,  2,   3,  3,  3,  3,  3,  3,  3,  3 };
+    static const uint8_t k_idx2[16] = {  4,  4,  4,  4,  4,  4,  4,  4,   5,  5,  5,  5,  5,  5,  5,  5 };
+    static const uint8_t k_idx3[16] = {  6,  6,  6,  6,  6,  6,  6,  6,   7,  7,  7,  7,  7,  7,  7,  7 };
+    static const uint8_t k_idx4[16] = {  8,  8,  8,  8,  8,  8,  8,  8,   9,  9,  9,  9,  9,  9,  9,  9 };
+    static const uint8_t k_idx5[16] = { 10, 10, 10, 10, 10, 10, 10, 10,  11, 11, 11, 11, 11, 11, 11, 11 };
+    static const uint8_t k_idx6[16] = { 12, 12, 12, 12, 12, 12, 12, 12,  13, 13, 13, 13, 13, 13, 13, 13 };
+    static const uint8_t k_idx7[16] = { 14, 14, 14, 14, 14, 14, 14, 14,  15, 15, 15, 15, 15, 15, 15, 15 };
+    static const uint8_t k_bmask[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+
+    const uint8x16_t idx0   = vld1q_u8(k_idx0);
+    const uint8x16_t idx1   = vld1q_u8(k_idx1);
+    const uint8x16_t idx2   = vld1q_u8(k_idx2);
+    const uint8x16_t idx3   = vld1q_u8(k_idx3);
+    const uint8x16_t idx4   = vld1q_u8(k_idx4);
+    const uint8x16_t idx5   = vld1q_u8(k_idx5);
+    const uint8x16_t idx6   = vld1q_u8(k_idx6);
+    const uint8x16_t idx7   = vld1q_u8(k_idx7);
+    const uint8x16_t bmask  = vld1q_u8(k_bmask);
+    const uint8x16_t one_u8 = vdupq_n_u8(1);
+
+    float32x4_t sumv0 = vdupq_n_f32(0.0f);
+    float32x4_t sumv1 = vdupq_n_f32(0.0f);
 
     for (int i = 0; i < nb; i++) {
-        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        // vtstq_u8 | 1 yields -1 for bit=1 and +1 for bit=0 (exact negative of signs); negate d0 to restore sign
+        const float neg_d0 = -GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint8x16_t raw = vld1q_u8(x[i].qs);
+        const block_q8_0 * GGML_RESTRICT yb = &y[i * 4];
 
-        // Process 4 Q8_0 blocks (each has 32 elements)
-        for (int k = 0; k < 4; k++) {
-            const block_q8_0 * GGML_RESTRICT yb = &y[i * 4 + k];
-            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+        const int8x16_t s0 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx0), bmask), one_u8));
+        const int8x16_t s1 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx1), bmask), one_u8));
+        const int8x16_t s2 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx2), bmask), one_u8));
+        const int8x16_t s3 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx3), bmask), one_u8));
+        const int8x16_t s4 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx4), bmask), one_u8));
+        const int8x16_t s5 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx5), bmask), one_u8));
+        const int8x16_t s6 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx6), bmask), one_u8));
+        const int8x16_t s7 = vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(ggml_vqtbl1q_u8(raw, idx7), bmask), one_u8));
 
-            // Get the 4 bytes of bits for this Q8_0 block (32 bits = 4 bytes)
-            // Bits are at offset k*4 bytes in x[i].qs
-            const uint8_t * bits = &x[i].qs[k * 4];
+        const int32x4_t p0 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), s0, vld1q_s8(yb[0].qs)), s1, vld1q_s8(yb[0].qs + 16));
+        const int32x4_t p1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), s2, vld1q_s8(yb[1].qs)), s3, vld1q_s8(yb[1].qs + 16));
+        const int32x4_t p2 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), s4, vld1q_s8(yb[2].qs)), s5, vld1q_s8(yb[2].qs + 16));
+        const int32x4_t p3 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), s6, vld1q_s8(yb[3].qs)), s7, vld1q_s8(yb[3].qs + 16));
 
-            // Load 32 int8 values from y
-            const int8x16_t y0 = vld1q_s8(yb->qs);
-            const int8x16_t y1 = vld1q_s8(yb->qs + 16);
+        float32x4_t a0 = vmulq_n_f32(vcvtq_f32_s32(p0), GGML_CPU_FP16_TO_FP32(yb[0].d));
+        float32x4_t a1 = vmulq_n_f32(vcvtq_f32_s32(p1), GGML_CPU_FP16_TO_FP32(yb[1].d));
+        a0 = vmlaq_n_f32(a0, vcvtq_f32_s32(p2), GGML_CPU_FP16_TO_FP32(yb[2].d));
+        a1 = vmlaq_n_f32(a1, vcvtq_f32_s32(p3), GGML_CPU_FP16_TO_FP32(yb[3].d));
 
-            // Byte 0-1: bits for y0[0..15]
-            const uint64_t expand0 = table_b2b_0[bits[0]];
-            const uint64_t expand1 = table_b2b_0[bits[1]];
-            // Byte 2-3: bits for y1[0..15]
-            const uint64_t expand2 = table_b2b_0[bits[2]];
-            const uint64_t expand3 = table_b2b_0[bits[3]];
-
-            // Build the sign vectors by reinterpreting the table values
-            uint8x8_t e0 = vcreate_u8(expand0);
-            uint8x8_t e1 = vcreate_u8(expand1);
-            uint8x8_t e2 = vcreate_u8(expand2);
-            uint8x8_t e3 = vcreate_u8(expand3);
-
-            // Shift right by 4 to get 0 or 1
-            int8x8_t s0 = vreinterpret_s8_u8(vshr_n_u8(e0, 4));
-            int8x8_t s1 = vreinterpret_s8_u8(vshr_n_u8(e1, 4));
-            int8x8_t s2 = vreinterpret_s8_u8(vshr_n_u8(e2, 4));
-            int8x8_t s3 = vreinterpret_s8_u8(vshr_n_u8(e3, 4));
-
-            // Convert 0/1 to -1/+1: sign = 2*val - 1
-            int8x8_t one = vdup_n_s8(1);
-            s0 = vsub_s8(vadd_s8(s0, s0), one);  // 2*s0 - 1
-            s1 = vsub_s8(vadd_s8(s1, s1), one);
-            s2 = vsub_s8(vadd_s8(s2, s2), one);
-            s3 = vsub_s8(vadd_s8(s3, s3), one);
-
-            // Combine into 16-element vectors
-            int8x16_t signs0 = vcombine_s8(s0, s1);
-            int8x16_t signs1 = vcombine_s8(s2, s3);
-
-            // Multiply signs with y values and accumulate
-            // dot(signs, y) where signs are +1/-1
-            int32x4_t p0 = ggml_vdotq_s32(vdupq_n_s32(0), signs0, y0);
-            int32x4_t p1 = ggml_vdotq_s32(p0, signs1, y1);
-
-            // Scale by d1 and accumulate
-            sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p1), d0 * d1);
-        }
+        sumv0 = vmlaq_n_f32(sumv0, a0, neg_d0);
+        sumv1 = vmlaq_n_f32(sumv1, a1, neg_d0);
     }
 
-    *s = vaddvq_f32(sumv);
+    *s = vaddvq_f32(vaddq_f32(sumv0, sumv1));
 #else
     UNUSED(nb);
     UNUSED(x);
@@ -238,56 +233,41 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     float sumf = 0.0f;
 
 #if defined(__ARM_NEON)
-    // Replicate pattern: each byte repeated 4 times
-    static const uint8_t tbl_idx_lo[16] = {0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3};
-    static const uint8_t tbl_idx_hi[16] = {4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7};
-    // Right-shift amounts: 0,2,4,6 repeated for each group of 4
-    static const int8_t shift_vals[16] = {0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6};
+    static const uint8_t k_idx0[16] = {  0,  0,  0,  0,   1,  1,  1,  1,   2,  2,  2,  2,   3,  3,  3,  3 };
+    static const uint8_t k_idx1[16] = {  4,  4,  4,  4,   5,  5,  5,  5,   6,  6,  6,  6,   7,  7,  7,  7 };
+    static const uint8_t k_idx2[16] = {  8,  8,  8,  8,   9,  9,  9,  9,  10, 10, 10, 10,  11, 11, 11, 11 };
+    static const uint8_t k_idx3[16] = { 12, 12, 12, 12,  13, 13, 13, 13,  14, 14, 14, 14,  15, 15, 15, 15 };
+    static const int8_t  shift_vals[16] = { 0, -2, -4, -6,  0, -2, -4, -6,  0, -2, -4, -6,  0, -2, -4, -6 };
 
-    const uint8x16_t idx_lo  = vld1q_u8(tbl_idx_lo);
-    const uint8x16_t idx_hi  = vld1q_u8(tbl_idx_hi);
-    const int8x16_t  shifts  = vld1q_s8(shift_vals);
-    const uint8x16_t mask2   = vdupq_n_u8(0x03);
-    const int8x16_t  one     = vdupq_n_s8(1);
+    const uint8x16_t idx0   = vld1q_u8(k_idx0);
+    const uint8x16_t idx1   = vld1q_u8(k_idx1);
+    const uint8x16_t idx2   = vld1q_u8(k_idx2);
+    const uint8x16_t idx3   = vld1q_u8(k_idx3);
+    const int8x16_t  shifts = vld1q_s8(shift_vals);
+    const uint8x16_t mask2  = vdupq_n_u8(0x03);
+    const int8x16_t  one    = vdupq_n_s8(1);
 
-    float32x4_t sumv = vdupq_n_f32(0.0f);
+    float32x4_t sumv0 = vdupq_n_f32(0.0f);
+    float32x4_t sumv1 = vdupq_n_f32(0.0f);
 
     for (int i = 0; i < nb; i++) {
         const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint8x16_t raw = vld1q_u8(x[i].qs);
+        const block_q8_0 * GGML_RESTRICT yb = &y[i * 2];
 
-        // group 64: one Q2_0 block (64 weights) maps to two Q8_0 blocks (2 * 32 = 64)
-        for (int k = 0; k < 2; k++) {
-            const block_q8_0 * GGML_RESTRICT yb = &y[i * 2 + k];
-            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+        const int8x16_t qv0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshlq_u8(ggml_vqtbl1q_u8(raw, idx0), shifts), mask2)), one);
+        const int8x16_t qv1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshlq_u8(ggml_vqtbl1q_u8(raw, idx1), shifts), mask2)), one);
+        const int8x16_t qv2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshlq_u8(ggml_vqtbl1q_u8(raw, idx2), shifts), mask2)), one);
+        const int8x16_t qv3 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshlq_u8(ggml_vqtbl1q_u8(raw, idx3), shifts), mask2)), one);
 
-            // Load 8 bytes of packed 2-bit values
-            const uint8x8_t raw = vld1_u8(&x[i].qs[k * 8]);
-            const uint8x16_t raw16 = vcombine_u8(raw, raw);
+        const int32x4_t p0 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), qv0, vld1q_s8(yb[0].qs)), qv1, vld1q_s8(yb[0].qs + 16));
+        const int32x4_t p1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), qv2, vld1q_s8(yb[1].qs)), qv3, vld1q_s8(yb[1].qs + 16));
 
-            // First 16 elements: replicate bytes 0-3, shift, mask, subtract 1
-            uint8x16_t bytes0 = ggml_vqtbl1q_u8(raw16, idx_lo);
-            int8x16_t qv0 = vsubq_s8(
-                vreinterpretq_s8_u8(vandq_u8(vshlq_u8(bytes0, shifts), mask2)),
-                one);
-
-            // Second 16 elements: replicate bytes 4-7, shift, mask, subtract 1
-            uint8x16_t bytes1 = ggml_vqtbl1q_u8(raw16, idx_hi);
-            int8x16_t qv1 = vsubq_s8(
-                vreinterpretq_s8_u8(vandq_u8(vshlq_u8(bytes1, shifts), mask2)),
-                one);
-
-            // Load Q8_0 values and dot product
-            const int8x16_t y0 = vld1q_s8(yb->qs);
-            const int8x16_t y1 = vld1q_s8(yb->qs + 16);
-
-            int32x4_t p0 = ggml_vdotq_s32(vdupq_n_s32(0), qv0, y0);
-            int32x4_t p1 = ggml_vdotq_s32(p0, qv1, y1);
-
-            sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p1), d0 * d1);
-        }
+        sumv0 = vmlaq_n_f32(sumv0, vcvtq_f32_s32(p0), d0 * GGML_CPU_FP16_TO_FP32(yb[0].d));
+        sumv1 = vmlaq_n_f32(sumv1, vcvtq_f32_s32(p1), d0 * GGML_CPU_FP16_TO_FP32(yb[1].d));
     }
 
-    sumf = vaddvq_f32(sumv);
+    sumf = vaddvq_f32(vaddq_f32(sumv0, sumv1));
 #else
     UNUSED(nb);
     UNUSED(x);
