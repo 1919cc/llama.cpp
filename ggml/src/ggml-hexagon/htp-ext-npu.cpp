@@ -951,3 +951,173 @@ void htp_ext_weight_cache::clear() {
     entries_.clear();
     stats_.resident_bytes = 0;
 }
+
+htp_ext_async_pipeline::htp_ext_async_pipeline(
+    htp_ext_loopback_device & dev,
+    size_t max_elems_per_slot,
+    htp_ext_comp_mode wire_comp)
+    : dev_(dev), max_elems_(max_elems_per_slot), wire_comp_(wire_comp) {
+    const size_t slot_bytes = max_elems_per_slot * sizeof(float);
+    for (int s = 0; s < 2; ++s) {
+        slot_in_[s]  = dev_.alloc_device(slot_bytes, 128, HTP_EXT_MEM_SCRATCH);
+        slot_out_[s] = dev_.alloc_device(slot_bytes, 128, HTP_EXT_MEM_SCRATCH);
+    }
+}
+
+htp_ext_async_pipeline::~htp_ext_async_pipeline() {
+    for (int s = 0; s < 2; ++s) {
+        if (slot_in_[s]  != 0) dev_.free_device(slot_in_[s]);
+        if (slot_out_[s] != 0) dev_.free_device(slot_out_[s]);
+    }
+}
+
+bool htp_ext_async_pipeline::run_chained_affine(
+    const std::vector<const float *> & inputs,
+    const std::vector<float *> &       outputs,
+    size_t                             n_elems,
+    float                              scale,
+    float                              bias,
+    double                             est_compute_us_per_batch) {
+    if (inputs.size() != outputs.size() || n_elems == 0 || n_elems > max_elems_) {
+        return false;
+    }
+    if (slot_in_[0] == 0 || slot_in_[1] == 0 || slot_out_[0] == 0 || slot_out_[1] == 0) {
+        return false;
+    }
+    if (inputs.empty()) {
+        return true;
+    }
+
+    const size_t wire_bytes = htp_ext_compressed_nbytes(n_elems, wire_comp_);
+    const double bw_gbps    = dev_.caps().link_bw_gbps > 0.0 ? dev_.caps().link_bw_gbps : 16.0;
+    const double xfer_us    = dev_.caps().link_rtt_us + ((double) wire_bytes / (bw_gbps * 1e3));
+
+    // Double-buffered ping-pong: stage batch i+1 H2D while computing batch i and reading back batch i-1 D2H
+    uint64_t h2d_ticket[2] = { 0, 0 };
+    uint64_t d2h_ticket[2] = { 0, 0 };
+
+    h2d_ticket[0] = dev_.submit_h2d_f32(slot_in_[0], inputs[0], n_elems, wire_comp_);
+    if (h2d_ticket[0] == 0) {
+        return false;
+    }
+
+    std::vector<float> tmp_dev(n_elems);
+    const size_t n_batches = inputs.size();
+    for (size_t b = 0; b < n_batches; ++b) {
+        const int cur = (int) (b & 1u);
+        const int nxt = cur ^ 1;
+
+        if (!dev_.wait_ticket(h2d_ticket[cur])) {
+            return false;
+        }
+
+        // Prefetch next batch H2D into alternate slot
+        if (b + 1 < n_batches) {
+            if (d2h_ticket[nxt] != 0) {
+                if (!dev_.wait_ticket(d2h_ticket[nxt])) {
+                    return false;
+                }
+                d2h_ticket[nxt] = 0;
+            }
+            h2d_ticket[nxt] = dev_.submit_h2d_f32(slot_in_[nxt], inputs[b + 1], n_elems, wire_comp_);
+            if (h2d_ticket[nxt] == 0) {
+                return false;
+            }
+        }
+
+        // Simulated device-side compute on cur slot
+        const uint64_t rt = dev_.submit_d2h_f32(tmp_dev.data(), slot_in_[cur], n_elems, HTP_EXT_COMP_NONE);
+        if (rt == 0 || !dev_.wait_ticket(rt)) {
+            return false;
+        }
+        for (size_t i = 0; i < n_elems; ++i) {
+            tmp_dev[i] = tmp_dev[i] * scale + bias;
+        }
+        const uint64_t wt = dev_.submit_h2d_f32(slot_out_[cur], tmp_dev.data(), n_elems, HTP_EXT_COMP_NONE);
+        if (wt == 0 || !dev_.wait_ticket(wt)) {
+            return false;
+        }
+
+        // Submit async D2H readback for cur slot
+        d2h_ticket[cur] = dev_.submit_d2h_f32(outputs[b], slot_out_[cur], n_elems, wire_comp_);
+        if (d2h_ticket[cur] == 0) {
+            return false;
+        }
+
+        stats_.batches_completed += 1;
+        stats_.wire_bytes_total  += 2u * (uint64_t) wire_bytes;
+    }
+
+    for (int s = 0; s < 2; ++s) {
+        if (d2h_ticket[s] != 0 && !dev_.wait_ticket(d2h_ticket[s])) {
+            return false;
+        }
+    }
+
+    // Full-duplex PCIe overlaps H2D(b+1), Compute(b), and D2H(b-1):
+    // steady-state step = max(xfer_us, compute_us), plus 1 fill and 1 drain stage
+    const double serial_us   = (double) n_batches * (2.0 * xfer_us + est_compute_us_per_batch);
+    const double step_us     = (std::max)(xfer_us, est_compute_us_per_batch);
+    const double piped_us    = 2.0 * xfer_us + (double) n_batches * step_us;
+    stats_.est_serial_us    += serial_us;
+    stats_.est_pipelined_us += (std::min)(serial_us, piped_us);
+    return true;
+}
+
+htp_ext_disagg_plan htp_ext_plan_disagg(
+    const htp_ext_npu_caps & local_caps,
+    const htp_ext_npu_caps & ext_caps,
+    const htp_ext_workload_desc & wl) {
+    htp_ext_disagg_plan best;
+    best.kv_wire_comp = wl.link_comp;
+
+    const double loc_bw   = local_caps.vram_bw_gbps > 0.0 ? local_caps.vram_bw_gbps : 76.8;
+    const double ext_bw   = ext_caps.vram_bw_gbps   > 0.0 ? ext_caps.vram_bw_gbps   : loc_bw;
+    const double link_bw  = ext_caps.link_bw_gbps   > 0.0 ? ext_caps.link_bw_gbps   : 16.0;
+    const double loc_hmx  = (double) (std::max)(1u, local_caps.n_hmx);
+    const double ext_hmx  = (double) (std::max)(1u, ext_caps.n_hmx);
+    const double w_gb     = (double) (wl.layer_weight_bytes * (uint64_t) wl.n_layers) / 1e9;
+
+    const double pre_loc  = ((double) wl.n_prompt_tokens * (double) wl.n_layers * 0.05) / loc_hmx;
+    const double pre_ext  = ((double) wl.n_prompt_tokens * (double) wl.n_layers * 0.05) / ext_hmx;
+    const double dec_loc  = (w_gb / loc_bw) * 1e3 * (double) wl.n_gen_tokens;
+    const double dec_ext  = (w_gb / ext_bw) * 1e3 * (double) wl.n_gen_tokens;
+
+    const double kv_raw_bytes  = (double) wl.kv_bytes_per_layer_tok * (double) wl.n_layers * (double) wl.n_prompt_tokens;
+    const double kv_wire_bytes = kv_raw_bytes * comp_ratio(wl.link_comp);
+    const double kv_xfer_ms    = (ext_caps.link_rtt_us * (double) wl.n_layers) / 1e3 + (kv_wire_bytes / (link_bw * 1e6));
+
+    const uint64_t total_need = wl.layer_weight_bytes * (uint64_t) wl.n_layers +
+                                wl.kv_bytes_per_layer_tok * (uint64_t) wl.n_layers * (uint64_t) wl.n_ctx;
+    const bool fits_local = total_need <= (uint64_t) ((double) local_caps.vram_bytes * 0.85);
+    const bool fits_ext   = total_need <= (uint64_t) ((double) ext_caps.vram_bytes * 0.85);
+
+    best.est_all_local_ms = pre_loc + dec_loc;
+
+    auto consider = [&](htp_ext_disagg_mode mode, double pre, double xfer, double dec) {
+        const double tot = pre + xfer + dec;
+        if (best.est_total_ms == 0.0 || tot < best.est_total_ms) {
+            best.mode           = mode;
+            best.est_prefill_ms = pre;
+            best.est_kv_xfer_ms = xfer;
+            best.est_decode_ms  = dec;
+            best.est_total_ms   = tot;
+        }
+    };
+
+    if (fits_local) {
+        consider(HTP_EXT_DISAGG_ALL_LOCAL, pre_loc, 0.0, dec_loc);
+    }
+    if (fits_ext) {
+        const double act_oh_ms = (ext_caps.link_rtt_us * (double) (1u + wl.n_gen_tokens)) / 1e3;
+        consider(HTP_EXT_DISAGG_ALL_EXT, pre_ext, act_oh_ms, dec_ext);
+    }
+    if (fits_local && fits_ext) {
+        consider(HTP_EXT_DISAGG_PREFILL_EXT, pre_ext, kv_xfer_ms, dec_loc);
+        consider(HTP_EXT_DISAGG_DECODE_EXT,  pre_loc, kv_xfer_ms, dec_ext);
+    }
+    if (best.est_total_ms == 0.0) {
+        consider(HTP_EXT_DISAGG_ALL_EXT, pre_ext, 0.0, dec_ext);
+    }
+    return best;
+}

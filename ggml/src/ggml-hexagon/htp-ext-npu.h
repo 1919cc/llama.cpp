@@ -253,3 +253,58 @@ private:
     std::vector<entry>        entries_;
     htp_ext_wcache_stats      stats_;
 };
+
+// Double-buffered async H2D / Compute / D2H pipeline controller
+struct htp_ext_pipe_stats {
+    uint64_t batches_completed = 0;
+    uint64_t wire_bytes_total  = 0;
+    double   est_serial_us     = 0.0;
+    double   est_pipelined_us  = 0.0;
+};
+
+class htp_ext_async_pipeline {
+public:
+    htp_ext_async_pipeline(htp_ext_loopback_device & dev, size_t max_elems_per_slot, htp_ext_comp_mode wire_comp);
+    ~htp_ext_async_pipeline();
+
+    bool run_chained_affine(
+        const std::vector<const float *> & inputs,
+        const std::vector<float *> &       outputs,
+        size_t                             n_elems,
+        float                              scale,
+        float                              bias,
+        double                             est_compute_us_per_batch);
+
+    const htp_ext_pipe_stats & stats() const { return stats_; }
+
+private:
+    htp_ext_loopback_device & dev_;
+    size_t                    max_elems_ = 0;
+    htp_ext_comp_mode         wire_comp_ = HTP_EXT_COMP_NONE;
+    uint64_t                  slot_in_[2]  = { 0, 0 };
+    uint64_t                  slot_out_[2] = { 0, 0 };
+    htp_ext_pipe_stats        stats_;
+};
+
+// Prefill/decode disaggregation planner between local SoC HTP0 and discrete external NPU
+enum htp_ext_disagg_mode {
+    HTP_EXT_DISAGG_ALL_LOCAL     = 0,
+    HTP_EXT_DISAGG_ALL_EXT       = 1,
+    HTP_EXT_DISAGG_PREFILL_EXT   = 2, // prefill on high-TOPS eNPU, transfer compressed KV, decode on SoC
+    HTP_EXT_DISAGG_DECODE_EXT    = 3, // prefill on SoC, decode on high-BW discrete LPDDR5X/HBC eNPU
+};
+
+struct htp_ext_disagg_plan {
+    htp_ext_disagg_mode mode              = HTP_EXT_DISAGG_ALL_LOCAL;
+    htp_ext_comp_mode   kv_wire_comp      = HTP_EXT_COMP_NONE;
+    double              est_prefill_ms    = 0.0;
+    double              est_kv_xfer_ms    = 0.0;
+    double              est_decode_ms     = 0.0;
+    double              est_total_ms      = 0.0;
+    double              est_all_local_ms  = 0.0;
+};
+
+htp_ext_disagg_plan htp_ext_plan_disagg(
+    const htp_ext_npu_caps & local_caps,
+    const htp_ext_npu_caps & ext_caps,
+    const htp_ext_workload_desc & wl);

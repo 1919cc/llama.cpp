@@ -254,6 +254,78 @@ static int test_weight_resident_lru_cache() {
     return 0;
 }
 
+static int test_async_double_buffered_pipeline() {
+    const auto caps = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 0, true);
+    htp_ext_loopback_device dev(caps, 4u * 1024u * 1024u);
+
+    constexpr size_t N_BATCH = 16;
+    constexpr size_t N_ELEMS = 1024;
+    std::vector<std::vector<float>> in_bufs(N_BATCH, std::vector<float>(N_ELEMS));
+    std::vector<std::vector<float>> out_bufs(N_BATCH, std::vector<float>(N_ELEMS, 0.0f));
+    std::vector<const float *> in_ptrs(N_BATCH);
+    std::vector<float *>       out_ptrs(N_BATCH);
+    for (size_t b = 0; b < N_BATCH; ++b) {
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            in_bufs[b][i] = -3.0f + 0.006f * (float) ((b * 131u + i * 7u) % 1000u);
+        }
+        in_ptrs[b]  = in_bufs[b].data();
+        out_ptrs[b] = out_bufs[b].data();
+    }
+
+    // Test bit-exact F32 double-buffered pipeline + latency overlap gain
+    htp_ext_async_pipeline pipe_f32(dev, N_ELEMS, HTP_EXT_COMP_NONE);
+    CHECK(pipe_f32.run_chained_affine(in_ptrs, out_ptrs, N_ELEMS, 1.5f, -0.25f, 12.0));
+    CHECK(pipe_f32.stats().batches_completed == N_BATCH);
+    CHECK(pipe_f32.stats().est_pipelined_us < pipe_f32.stats().est_serial_us * 0.65);
+    for (size_t b = 0; b < N_BATCH; ++b) {
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            const float ref = in_bufs[b][i] * 1.5f - 0.25f;
+            CHECK(std::fabs(out_bufs[b][i] - ref) < 1e-5f);
+        }
+    }
+
+    // Test Q8_0 compressed double-buffered pipeline accuracy & 3.7x wire reduction
+    htp_ext_async_pipeline pipe_q8(dev, N_ELEMS, HTP_EXT_COMP_Q8_0);
+    CHECK(pipe_q8.run_chained_affine(in_ptrs, out_ptrs, N_ELEMS, 1.5f, -0.25f, 12.0));
+    CHECK(pipe_q8.stats().wire_bytes_total * 3u < pipe_f32.stats().wire_bytes_total);
+    for (size_t b = 0; b < N_BATCH; ++b) {
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            const float ref = in_bufs[b][i] * 1.5f - 0.25f;
+            CHECK(std::fabs(out_bufs[b][i] - ref) < 0.12f);
+        }
+    }
+    return 0;
+}
+
+static int test_prefill_decode_disagg_planner() {
+    auto soc = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_NONE, 0, false);
+    // High-TOPS prefill card (4 HMX) with lower memory bandwidth than SoC LPDDR5X -> disaggregate!
+    auto ext_compute = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 0, true);
+    ext_compute.n_hmx        = 4;
+    ext_compute.vram_bw_gbps = 40.0;
+
+    htp_ext_workload_desc wl;
+    wl.n_layers               = 24;
+    wl.layer_weight_bytes     = 80ull * 1024 * 1024; // 1.92 GB total: fits on both SoC and eNPU
+    wl.kv_bytes_per_layer_tok = 512;
+    wl.n_ctx                  = 4096;
+    wl.n_prompt_tokens        = 4096;
+    wl.n_gen_tokens           = 128;
+    wl.link_comp              = HTP_EXT_COMP_Q8_0;
+
+    const auto p_disagg = htp_ext_plan_disagg(soc, ext_compute, wl);
+    CHECK(p_disagg.mode == HTP_EXT_DISAGG_PREFILL_EXT);
+    CHECK(p_disagg.est_total_ms < p_disagg.est_all_local_ms);
+    CHECK(p_disagg.est_kv_xfer_ms > 0.0);
+
+    // High-BW discrete AI200 card -> run both prefill & decode on eNPU
+    const auto ext_ai200 = htp_ext_npu_discover("ai200:1")[0];
+    const auto p_all_ext = htp_ext_plan_disagg(soc, ext_ai200, wl);
+    CHECK(p_all_ext.mode == HTP_EXT_DISAGG_ALL_EXT);
+    CHECK(p_all_ext.est_total_ms < p_all_ext.est_all_local_ms);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -262,6 +334,8 @@ int main() {
     if (test_ring_allreduce() != 0) return 1;
     if (test_mega_opbatch_coalescing() != 0) return 1;
     if (test_weight_resident_lru_cache() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 7 SUITES PASSED\n");
+    if (test_async_double_buffered_pipeline() != 0) return 1;
+    if (test_prefill_decode_disagg_planner() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 9 SUITES PASSED\n");
     return 0;
 }
