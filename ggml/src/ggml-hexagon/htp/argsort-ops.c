@@ -470,6 +470,228 @@ static inline void bitonic_sort_top_k_hvx(const float * restrict values, int32_t
     }
 }
 
+__attribute__((always_inline))
+static inline void bitonic_cas_32_i32_pair(
+    HVX_Vector * Va, HVX_Vector * Ia,
+    HVX_Vector * Vb, HVX_Vector * Ib,
+    int d, HVX_VectorPred qa, HVX_VectorPred qb
+) {
+    HVX_Vector Va_p, Ia_p, Vb_p, Ib_p;
+    if (d == 16) {
+        Va_p = Q6_V_vror_VR(*Va, 64);
+        Ia_p = Q6_V_vror_VR(*Ia, 64);
+        Vb_p = Q6_V_vror_VR(*Vb, 64);
+        Ib_p = Q6_V_vror_VR(*Ib, 64);
+    } else {
+        const HVX_Vector v_ctrl = Q6_Vb_vsplat_R(d << 2);
+        Va_p = Q6_V_vdelta_VV(*Va, v_ctrl);
+        Ia_p = Q6_V_vdelta_VV(*Ia, v_ctrl);
+        Vb_p = Q6_V_vdelta_VV(*Vb, v_ctrl);
+        Ib_p = Q6_V_vdelta_VV(*Ib, v_ctrl);
+    }
+
+    const HVX_VectorPred a_gt = Q6_Q_vcmp_gt_VwVw(*Va, Va_p);
+    const HVX_VectorPred a_eq = Q6_Q_vcmp_eq_VwVw(*Va, Va_p);
+    const HVX_VectorPred b_gt = Q6_Q_vcmp_gt_VwVw(*Vb, Vb_p);
+    const HVX_VectorPred b_eq = Q6_Q_vcmp_eq_VwVw(*Vb, Vb_p);
+
+    const HVX_VectorPred qa_swap = Q6_Q_and_QQn(Q6_Q_xor_QQ(a_gt, qa), a_eq);
+    const HVX_VectorPred qb_swap = Q6_Q_and_QQn(Q6_Q_xor_QQ(b_gt, qb), b_eq);
+
+    *Va = Q6_V_vmux_QVV(qa_swap, Va_p, *Va);
+    *Ia = Q6_V_vmux_QVV(qa_swap, Ia_p, *Ia);
+    *Vb = Q6_V_vmux_QVV(qb_swap, Vb_p, *Vb);
+    *Ib = Q6_V_vmux_QVV(qb_swap, Ib_p, *Ib);
+}
+
+__attribute__((always_inline))
+static inline void bitonic_sort32_pair_desc_asc(
+    HVX_Vector * Va, HVX_Vector * Ia,
+    HVX_Vector * Vb, HVX_Vector * Ib,
+    HVX_Vector idx_vec, HVX_Vector zero_vec
+) {
+    #pragma clang loop unroll(full)
+    for (int s = 1; s <= 5; s++) {
+        #pragma clang loop unroll(full)
+        for (int stage_d = s - 1; stage_d >= 0; stage_d--) {
+            const int d = 1 << stage_d;
+            const HVX_VectorPred q_asc  = bitonic_want_max_pred(s, stage_d, true, idx_vec, zero_vec);
+            const HVX_VectorPred q_desc = (s < 5) ? q_asc : Q6_Q_not_Q(q_asc);
+            bitonic_cas_32_i32_pair(Va, Ia, Vb, Ib, d, q_desc, q_asc);
+        }
+    }
+}
+
+__attribute__((always_inline))
+static inline void bitonic_merge32_pair_desc_asc(
+    HVX_Vector * Va, HVX_Vector * Ia,
+    HVX_Vector * Vb, HVX_Vector * Ib,
+    HVX_Vector idx_vec, HVX_Vector zero_vec
+) {
+    #pragma clang loop unroll(full)
+    for (int stage_d = 4; stage_d >= 0; stage_d--) {
+        const int d = 1 << stage_d;
+        const HVX_VectorPred q_asc  = bitonic_want_max_pred(5, stage_d, true, idx_vec, zero_vec);
+        const HVX_VectorPred q_desc = Q6_Q_not_Q(q_asc);
+        bitonic_cas_32_i32_pair(Va, Ia, Vb, Ib, d, q_desc, q_asc);
+    }
+}
+
+__attribute__((always_inline))
+static inline void bitonic_merge32_pair_same(
+    HVX_Vector * Va, HVX_Vector * Ia,
+    HVX_Vector * Vb, HVX_Vector * Ib,
+    bool asc, HVX_Vector idx_vec, HVX_Vector zero_vec
+) {
+    #pragma clang loop unroll(full)
+    for (int stage_d = 4; stage_d >= 0; stage_d--) {
+        const int d = 1 << stage_d;
+        const HVX_VectorPred q = bitonic_want_max_pred(5, stage_d, asc, idx_vec, zero_vec);
+        bitonic_cas_32_i32_pair(Va, Ia, Vb, Ib, d, q, q);
+    }
+}
+
+__attribute__((always_inline))
+static inline void bitonic_merge32_single(
+    HVX_Vector * V, HVX_Vector * I, bool asc,
+    HVX_Vector idx_vec, HVX_Vector zero_vec
+) {
+    #pragma clang loop unroll(full)
+    for (int stage_d = 4; stage_d >= 0; stage_d--) {
+        const int d = 1 << stage_d;
+        const HVX_VectorPred q = bitonic_want_max_pred(5, stage_d, asc, idx_vec, zero_vec);
+        bitonic_cas_32_i32_pred(V, I, d, q);
+    }
+}
+
+__attribute__((always_inline))
+static inline HVX_Vector load_ord_vec_padded(
+    const HVX_Vector * restrict vvals, uint32_t v, uint32_t n_full, uint32_t rem, HVX_Vector v_pad
+) {
+    if (v < n_full) {
+        return float_to_ord_key_vec(vvals[v]);
+    } else if (v == n_full && rem > 0u) {
+        const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(rem * sizeof(int32_t));
+        return Q6_V_vmux_QVV(q_tail, float_to_ord_key_vec(vvals[v]), v_pad);
+    }
+    return v_pad;
+}
+
+// Collapse 4 consecutive 32-element vectors into one 32-element bitonic sequence of their top-32.
+__attribute__((noinline))
+static void sort_top32_4vec_bitonic(
+    const float * restrict values, uint32_t v_base, uint32_t n_full, uint32_t rem,
+    HVX_Vector * out_V, HVX_Vector * out_I
+) {
+    const HVX_Vector * restrict vvals = (const HVX_Vector *) values;
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
+    const HVX_Vector v_pad    = Q6_V_vsplat_R((int32_t) 0x80000000u);
+
+    HVX_Vector v0 = load_ord_vec_padded(vvals, v_base + 0, n_full, rem, v_pad);
+    HVX_Vector i0 = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R((int32_t) ((v_base + 0) * 32)));
+    HVX_Vector v1 = load_ord_vec_padded(vvals, v_base + 1, n_full, rem, v_pad);
+    HVX_Vector i1 = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R((int32_t) ((v_base + 1) * 32)));
+    bitonic_sort32_pair_desc_asc(&v0, &i0, &v1, &i1, idx_vec, zero_vec);
+    vec_max_i32(&v0, &i0, v1, i1);
+
+    HVX_Vector v2 = load_ord_vec_padded(vvals, v_base + 2, n_full, rem, v_pad);
+    HVX_Vector i2 = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R((int32_t) ((v_base + 2) * 32)));
+    HVX_Vector v3 = load_ord_vec_padded(vvals, v_base + 3, n_full, rem, v_pad);
+    HVX_Vector i3 = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R((int32_t) ((v_base + 3) * 32)));
+    bitonic_sort32_pair_desc_asc(&v2, &i2, &v3, &i3, idx_vec, zero_vec);
+    vec_max_i32(&v2, &i2, v3, i3);
+
+    bitonic_merge32_pair_desc_asc(&v0, &i0, &v2, &i2, idx_vec, zero_vec);
+    vec_max_i32(&v0, &i0, v2, i2);
+
+    *out_V = v0;
+    *out_I = i0;
+}
+
+__attribute__((noinline))
+static void sort64_i32_block(
+    const float * restrict values, uint32_t v_base, uint32_t n_full, uint32_t rem,
+    bool asc, HVX_Vector * dst_V, HVX_Vector * dst_I
+) {
+    const HVX_Vector * restrict vvals = (const HVX_Vector *) values;
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
+    const HVX_Vector v_pad    = Q6_V_vsplat_R((int32_t) 0x80000000u);
+
+    HVX_Vector v0 = load_ord_vec_padded(vvals, v_base + 0, n_full, rem, v_pad);
+    HVX_Vector i0 = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R((int32_t) ((v_base + 0) * 32)));
+    HVX_Vector v1 = load_ord_vec_padded(vvals, v_base + 1, n_full, rem, v_pad);
+    HVX_Vector i1 = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R((int32_t) ((v_base + 1) * 32)));
+
+    bitonic_sort32_pair_desc_asc(&v1, &i1, &v0, &i0, idx_vec, zero_vec);
+    vec_cas_i32(&v0, &i0, &v1, &i1, asc);
+    bitonic_merge32_pair_same(&v0, &i0, &v1, &i1, asc, idx_vec, zero_vec);
+
+    dst_V[0] = v0;
+    dst_I[0] = i0;
+    dst_V[1] = v1;
+    dst_I[1] = i1;
+}
+
+__attribute__((noinline))
+static void merge128_i32_block(HVX_Vector * V, HVX_Vector * I, bool asc) {
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
+
+    HVX_Vector v0 = V[0], i0 = I[0], v1 = V[1], i1 = I[1];
+    HVX_Vector v2 = V[2], i2 = I[2], v3 = V[3], i3 = I[3];
+    vec_cas_i32(&v0, &i0, &v2, &i2, asc);
+    vec_cas_i32(&v1, &i1, &v3, &i3, asc);
+    vec_cas_i32(&v0, &i0, &v1, &i1, asc);
+    vec_cas_i32(&v2, &i2, &v3, &i3, asc);
+    bitonic_merge32_pair_same(&v0, &i0, &v1, &i1, asc, idx_vec, zero_vec);
+    bitonic_merge32_pair_same(&v2, &i2, &v3, &i3, asc, idx_vec, zero_vec);
+    V[0] = v0; I[0] = i0; V[1] = v1; I[1] = i1;
+    V[2] = v2; I[2] = i2; V[3] = v3; I[3] = i3;
+}
+
+__attribute__((noinline))
+static void merge_top_k_final_128(HVX_Vector * V, HVX_Vector * I, int32_t * restrict indices, uint32_t k_vecs) {
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
+
+    HVX_Vector v0 = V[0], i0 = I[0], v1 = V[1], i1 = I[1];
+    HVX_Vector v2 = V[2], i2 = I[2], v3 = V[3], i3 = I[3];
+    if (k_vecs <= 2u) {
+        vec_max_i32(&v0, &i0, v2, i2);
+        vec_max_i32(&v1, &i1, v3, i3);
+        vec_cas_i32(&v0, &i0, &v1, &i1, false);
+        bitonic_merge32_pair_same(&v0, &i0, &v1, &i1, false, idx_vec, zero_vec);
+        HVX_Vector * restrict vout = (HVX_Vector *) indices;
+        vout[0] = i0;
+        if (k_vecs > 1u) {
+            vout[1] = i1;
+        }
+        return;
+    }
+    vec_cas_i32(&v0, &i0, &v2, &i2, false);
+    vec_cas_i32(&v1, &i1, &v3, &i3, false);
+    vec_cas_i32(&v0, &i0, &v1, &i1, false);
+    if (k_vecs == 3u) {
+        vec_max_i32(&v2, &i2, v3, i3);
+    } else {
+        vec_cas_i32(&v2, &i2, &v3, &i3, false);
+    }
+    bitonic_merge32_pair_same(&v0, &i0, &v1, &i1, false, idx_vec, zero_vec);
+    HVX_Vector * restrict vout = (HVX_Vector *) indices;
+    vout[0] = i0;
+    vout[1] = i1;
+    if (k_vecs == 3u) {
+        bitonic_merge32_single(&v2, &i2, false, idx_vec, zero_vec);
+        vout[2] = i2;
+    } else {
+        bitonic_merge32_pair_same(&v2, &i2, &v3, &i3, false, idx_vec, zero_vec);
+        vout[2] = i2;
+        vout[3] = i3;
+    }
+}
+
 __attribute__((noinline))
 static void sort32_top_k_hvx(const float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
     bitonic_sort_top_k_hvx(values, indices, n, k, 1);
@@ -482,12 +704,60 @@ static void sort64_top_k_hvx(const float * restrict values, int32_t * restrict i
 
 __attribute__((noinline))
 static void sort128_top_k_hvx(const float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
-    bitonic_sort_top_k_hvx(values, indices, n, k, 4);
+    const uint32_t n_full = n >> 5;
+    const uint32_t rem    = n & 31u;
+    if (k <= 32u) {
+        HVX_Vector rv, ri;
+        sort_top32_4vec_bitonic(values, 0, n_full, rem, &rv, &ri);
+        bitonic_merge32_single(&rv, &ri, false, *(const HVX_Vector *) argsort_ramp_lut, Q6_V_vzero());
+        *(HVX_Vector *) indices = ri;
+        return;
+    }
+    HVX_Vector V[4] __attribute__((aligned(VLEN)));
+    HVX_Vector I[4] __attribute__((aligned(VLEN)));
+    sort64_i32_block(values, 0, n_full, rem, true,  &V[0], &I[0]);
+    sort64_i32_block(values, 2, n_full, rem, false, &V[2], &I[2]);
+    merge_top_k_final_128(V, I, indices, (k + 31u) >> 5);
 }
 
 __attribute__((noinline))
 static void sort256_top_k_hvx(const float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
-    bitonic_sort_top_k_hvx(values, indices, n, k, 8);
+    const uint32_t n_full = n >> 5;
+    const uint32_t rem    = n & 31u;
+    if (k <= 32u) {
+        const HVX_Vector zero_vec = Q6_V_vzero();
+        const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
+        HVX_Vector v0, i0, v1, i1;
+        sort_top32_4vec_bitonic(values, 0, n_full, rem, &v0, &i0);
+        sort_top32_4vec_bitonic(values, 4, n_full, rem, &v1, &i1);
+        bitonic_merge32_pair_desc_asc(&v0, &i0, &v1, &i1, idx_vec, zero_vec);
+        vec_max_i32(&v0, &i0, v1, i1);
+        bitonic_merge32_single(&v0, &i0, false, idx_vec, zero_vec);
+        *(HVX_Vector *) indices = i0;
+        return;
+    }
+    HVX_Vector V[8] __attribute__((aligned(VLEN)));
+    HVX_Vector I[8] __attribute__((aligned(VLEN)));
+    sort64_i32_block(values, 0, n_full, rem, true,  &V[0], &I[0]);
+    sort64_i32_block(values, 2, n_full, rem, false, &V[2], &I[2]);
+    merge128_i32_block(&V[0], &I[0], true);
+    sort64_i32_block(values, 4, n_full, rem, true,  &V[4], &I[4]);
+    sort64_i32_block(values, 6, n_full, rem, false, &V[6], &I[6]);
+    merge128_i32_block(&V[4], &I[4], false);
+
+    const uint32_t k_vecs = (k + 31u) >> 5;
+    if (k_vecs <= 4u) {
+        for (int v = 0; v < 4; v++) {
+            vec_max_i32(&V[v], &I[v], V[v + 4], I[v + 4]);
+        }
+        merge_top_k_final_128(&V[0], &I[0], indices, k_vecs);
+        return;
+    }
+    for (int v = 0; v < 4; v++) {
+        vec_cas_i32(&V[v], &I[v], &V[v + 4], &I[v + 4], false);
+    }
+    merge_top_k_final_128(&V[0], &I[0], indices, 4u);
+    merge_top_k_final_128(&V[4], &I[4], indices + 128, k_vecs - 4u);
 }
 
 __attribute__((noinline))
