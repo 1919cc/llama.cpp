@@ -1,0 +1,183 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+enum htp_ext_link_type {
+    HTP_EXT_LINK_LOCAL_CDSP        = 0, // integrated on-SoC CDSP (unified RAM, 32-bit 3.8 GB vmem)
+    HTP_EXT_LINK_PCIE_MHI_FASTRPC  = 1, // discrete companion NPU over PCIe + MHI + remote FastRPC
+    HTP_EXT_LINK_PCIE_DMA_DIRECT   = 2, // discrete PCIe Gen5/6 card (AI200 LPDDR5X / AI250 HBC)
+    HTP_EXT_LINK_LOOPBACK_SIM      = 3, // host-backed deterministic external-NPU simulator
+};
+
+enum htp_ext_profile_id {
+    HTP_EXT_PROFILE_NONE               = 0,
+    HTP_EXT_PROFILE_MOBILE_COMPANION   = 1, // mobile/PC discrete companion eNPU (PCIe Gen4 x4, 16 GB LPDDR5X)
+    HTP_EXT_PROFILE_DRAGONWING_PCIE_M2 = 2, // Dragonwing IQ PCIe/M.2 card (PCIe Gen5 x4, 32 GB LPDDR5X)
+    HTP_EXT_PROFILE_AI200_LPDDR5X      = 3, // Qualcomm AI200 card (PCIe Gen6 x16, 768 GB LPDDR5X)
+    HTP_EXT_PROFILE_AI250_HBC          = 4, // Qualcomm AI250 near-memory HBC card (PCIe Gen6 x16, 133 TB/s)
+};
+
+enum htp_ext_comp_mode {
+    HTP_EXT_COMP_NONE = 0, // raw F32 (4 B/elem)
+    HTP_EXT_COMP_F16  = 1, // IEEE FP16 (2 B/elem, 2.0x link savings)
+    HTP_EXT_COMP_Q8_0 = 2, // symmetric block-32 INT8 + FP16 scale (34 B / 32 elems, 3.76x savings)
+};
+
+enum htp_ext_mem_flags {
+    HTP_EXT_MEM_SCRATCH         = 0,
+    HTP_EXT_MEM_WEIGHT_RESIDENT = 1 << 0,
+    HTP_EXT_MEM_KV_CACHE        = 1 << 1,
+};
+
+enum htp_ext_exec_mode {
+    HTP_EXT_MODE_LOCAL_ONLY     = 0,
+    HTP_EXT_MODE_OFFLOAD_ALL    = 1,
+    HTP_EXT_MODE_PIPELINE_SPLIT = 2,
+    HTP_EXT_MODE_PD_DISAGG      = 3,
+};
+
+struct htp_ext_npu_caps {
+    uint32_t           device_idx          = 0;
+    int32_t            domain_id           = -1;
+    htp_ext_link_type  link_type           = HTP_EXT_LINK_LOCAL_CDSP;
+    htp_ext_profile_id profile             = HTP_EXT_PROFILE_NONE;
+    uint32_t           arch_ver            = 85;
+    uint32_t           n_hvx               = 6;
+    uint32_t           n_hmx               = 1;
+    uint64_t           vtcm_bytes          = 8ULL * 1024 * 1024;
+    uint64_t           vram_bytes          = 0;
+    double             vram_bw_gbps        = 0.0;
+    double             link_bw_gbps        = 0.0;
+    double             link_rtt_us         = 0.0;
+    bool               is_discrete_mem     = false;
+    bool               supports_64bit_addr = false;
+    bool               supports_p2p_dma    = false;
+    uint32_t           peer_p2p_mask       = 0;
+    uint32_t           max_opbatch_ops     = 2048;
+    uint32_t           link_comp_mask      = (1u << HTP_EXT_COMP_NONE) | (1u << HTP_EXT_COMP_F16) | (1u << HTP_EXT_COMP_Q8_0);
+    std::string        name;
+};
+
+struct htp_ext_vram_block {
+    uint64_t addr  = 0;
+    uint64_t size  = 0;
+    uint32_t flags = 0;
+    bool     used  = false;
+};
+
+// 64-bit discrete VRAM allocator for external Hexagon NPUs (>3.8 GB CDSP ceiling)
+class htp_ext_vram_allocator {
+public:
+    htp_ext_vram_allocator(uint64_t base_addr, uint64_t total_bytes, uint64_t min_align = 128);
+
+    uint64_t alloc(uint64_t size, uint64_t align = 128, uint32_t flags = HTP_EXT_MEM_SCRATCH);
+    bool     free(uint64_t addr);
+    void     reset();
+
+    uint64_t total_bytes() const { return total_bytes_; }
+    uint64_t used_bytes() const { return used_bytes_; }
+    uint64_t peak_used_bytes() const { return peak_used_bytes_; }
+    uint64_t resident_weight_bytes() const { return resident_weight_bytes_; }
+    size_t   block_count() const { return blocks_.size(); }
+
+private:
+    uint64_t base_addr_             = 0;
+    uint64_t total_bytes_           = 0;
+    uint64_t min_align_             = 128;
+    uint64_t used_bytes_            = 0;
+    uint64_t peak_used_bytes_       = 0;
+    uint64_t resident_weight_bytes_ = 0;
+    std::vector<htp_ext_vram_block> blocks_;
+};
+
+struct htp_ext_transfer_stats {
+    uint64_t h2d_bytes        = 0;
+    uint64_t d2h_bytes        = 0;
+    uint64_t h2d_wire_bytes   = 0;
+    uint64_t d2h_wire_bytes   = 0;
+    uint64_t n_transfers      = 0;
+    double   est_link_time_us = 0.0;
+};
+
+struct htp_ext_staging_slot {
+    std::vector<uint8_t> buf;
+    uint64_t             ticket = 0;
+    bool                 in_use = false;
+};
+
+// Pinned staging ring + host-backed loopback transport for testing without external silicon
+class htp_ext_loopback_device {
+public:
+    explicit htp_ext_loopback_device(const htp_ext_npu_caps & caps, size_t sim_backing_bytes = 16 * 1024 * 1024, size_t n_slots = 4, size_t slot_bytes = 256 * 1024);
+
+    const htp_ext_npu_caps & caps() const { return caps_; }
+    htp_ext_vram_allocator & vram() { return vram_; }
+    const htp_ext_transfer_stats & stats() const { return stats_; }
+
+    uint64_t alloc_device(uint64_t size, uint64_t align = 128, uint32_t flags = HTP_EXT_MEM_SCRATCH);
+    bool     free_device(uint64_t dev_addr);
+
+    uint64_t submit_h2d_raw(uint64_t dev_addr, const void * host_src, size_t nbytes);
+    uint64_t submit_d2h_raw(void * host_dst, uint64_t dev_addr, size_t nbytes);
+
+    uint64_t submit_h2d_f32(uint64_t dev_addr, const float * host_src, size_t n_elems, htp_ext_comp_mode comp);
+    uint64_t submit_d2h_f32(float * host_dst, uint64_t dev_addr, size_t n_elems, htp_ext_comp_mode comp);
+
+    bool     wait_ticket(uint64_t ticket);
+
+private:
+    size_t   acquire_slot(size_t needed_bytes);
+    size_t   backing_offset(uint64_t dev_addr, size_t nbytes) const;
+
+    htp_ext_npu_caps                   caps_;
+    htp_ext_vram_allocator             vram_;
+    std::vector<uint8_t>               backing_;
+    std::vector<htp_ext_staging_slot>  ring_;
+    size_t                             next_slot_   = 0;
+    uint64_t                           next_ticket_ = 1;
+    htp_ext_transfer_stats             stats_;
+};
+
+struct htp_ext_workload_desc {
+    uint32_t          n_layers              = 0;
+    uint64_t          layer_weight_bytes    = 0;
+    uint64_t          act_bytes_per_token   = 0;
+    uint64_t          kv_bytes_per_layer_tok = 0;
+    uint32_t          n_prompt_tokens       = 512;
+    uint32_t          n_gen_tokens          = 128;
+    uint32_t          n_ctx                 = 4096;
+    htp_ext_comp_mode link_comp             = HTP_EXT_COMP_F16;
+};
+
+struct htp_ext_split_plan {
+    htp_ext_exec_mode     mode = HTP_EXT_MODE_LOCAL_ONLY;
+    uint32_t              local_layers = 0;
+    std::vector<uint32_t> ext_layers;
+    double                est_local_ms = 0.0;
+    double                est_plan_ms  = 0.0;
+    double                est_link_ms  = 0.0;
+};
+
+htp_ext_npu_caps htp_ext_npu_make_profile_caps(htp_ext_profile_id profile, uint32_t device_idx = 0, bool loopback_sim = false);
+
+// Discover configured external NPUs from env spec (GGML_HEXAGON_EXT_NPU / GGML_HEXAGON_EXT_NPU_SIM).
+// Empty spec returns 0 devices so default on-SoC HTP0 behavior is untouched.
+std::vector<htp_ext_npu_caps> htp_ext_npu_discover(const char * spec_override = nullptr);
+
+size_t htp_ext_compressed_nbytes(size_t n_elems, htp_ext_comp_mode mode);
+size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode mode, uint8_t * dst, size_t dst_cap);
+bool   htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elems, htp_ext_comp_mode mode, float * dst);
+
+htp_ext_split_plan htp_ext_plan_split(
+    const htp_ext_npu_caps & local_caps,
+    const std::vector<htp_ext_npu_caps> & ext_caps,
+    const htp_ext_workload_desc & wl);
+
+// Multi-NPU ring AllReduce over discrete links with optional FP16/Q8_0 wire compression
+bool htp_ext_ring_allreduce_f32(
+    std::vector<std::vector<float>> & rank_buffers,
+    htp_ext_comp_mode wire_comp,
+    uint64_t * out_wire_bytes = nullptr);

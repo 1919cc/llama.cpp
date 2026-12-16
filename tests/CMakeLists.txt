@@ -457,3 +457,8 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+if (GGML_HEXAGON)
+    llama_build_and_test(test-hexagon-ext-npu.cpp ../ggml/src/ggml-hexagon/htp-ext-npu.cpp LABEL "main behavior backend" LINK ggml)
+    target_include_directories(test-hexagon-ext-npu PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src/ggml-hexagon)
+endif()

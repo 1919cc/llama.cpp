@@ -13,6 +13,8 @@ set(HEXAGON_HOST_SOURCES
     htp-lower.h
     htp-repack.cpp
     htp-repack.h
+    htp-ext-npu.cpp
+    htp-ext-npu.h
     htp-drv.h
     ../../include/ggml-hexagon.h)
 

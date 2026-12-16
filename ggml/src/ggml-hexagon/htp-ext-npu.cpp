@@ -1,0 +1,814 @@
+#include "htp-ext-npu.h"
+
+#include "ggml.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+static uint64_t align_up_u64(uint64_t val, uint64_t align) {
+    if (align <= 1) {
+        return val;
+    }
+    return (val + align - 1) & ~(align - 1);
+}
+
+static uint64_t clamp_pow2_align(uint64_t align, uint64_t min_align) {
+    uint64_t a = align < min_align ? min_align : align;
+    if ((a & (a - 1)) != 0) {
+        uint64_t p = 1;
+        while (p < a && p < (1ULL << 62)) {
+            p <<= 1;
+        }
+        a = p;
+    }
+    return a;
+}
+
+htp_ext_npu_caps htp_ext_npu_make_profile_caps(htp_ext_profile_id profile, uint32_t device_idx, bool loopback_sim) {
+    htp_ext_npu_caps c;
+    c.device_idx = device_idx;
+    c.profile    = profile;
+
+    switch (profile) {
+        case HTP_EXT_PROFILE_MOBILE_COMPANION:
+            c.name                = "HTP_EXT" + std::to_string(device_idx) + "_COMPANION";
+            c.domain_id           = 2000 + (int32_t) device_idx;
+            c.link_type           = loopback_sim ? HTP_EXT_LINK_LOOPBACK_SIM : HTP_EXT_LINK_PCIE_MHI_FASTRPC;
+            c.arch_ver            = 85;
+            c.n_hvx               = 8;
+            c.n_hmx               = 2;
+            c.vtcm_bytes          = 16ULL * 1024 * 1024;
+            c.vram_bytes          = 16ULL * 1024 * 1024 * 1024;
+            c.vram_bw_gbps        = 136.0;
+            c.link_bw_gbps        = 8.0; // PCIe Gen4 x4 effective
+            c.link_rtt_us         = 12.0;
+            c.is_discrete_mem     = true;
+            c.supports_64bit_addr = true;
+            c.supports_p2p_dma    = false;
+            c.max_opbatch_ops     = 4096;
+            break;
+
+        case HTP_EXT_PROFILE_DRAGONWING_PCIE_M2:
+            c.name                = "HTP_EXT" + std::to_string(device_idx) + "_DRAGONWING";
+            c.domain_id           = 2100 + (int32_t) device_idx;
+            c.link_type           = loopback_sim ? HTP_EXT_LINK_LOOPBACK_SIM : HTP_EXT_LINK_PCIE_MHI_FASTRPC;
+            c.arch_ver            = 85;
+            c.n_hvx               = 12;
+            c.n_hmx               = 4;
+            c.vtcm_bytes          = 32ULL * 1024 * 1024;
+            c.vram_bytes          = 32ULL * 1024 * 1024 * 1024;
+            c.vram_bw_gbps        = 273.0;
+            c.link_bw_gbps        = 14.0; // PCIe Gen5 x4 effective
+            c.link_rtt_us         = 10.0;
+            c.is_discrete_mem     = true;
+            c.supports_64bit_addr = true;
+            c.supports_p2p_dma    = true;
+            c.max_opbatch_ops     = 4096;
+            break;
+
+        case HTP_EXT_PROFILE_AI200_LPDDR5X:
+            c.name                = "HTP_EXT" + std::to_string(device_idx) + "_AI200";
+            c.domain_id           = 2200 + (int32_t) device_idx;
+            c.link_type           = loopback_sim ? HTP_EXT_LINK_LOOPBACK_SIM : HTP_EXT_LINK_PCIE_DMA_DIRECT;
+            c.arch_ver            = 85;
+            c.n_hvx               = 16;
+            c.n_hmx               = 8;
+            c.vtcm_bytes          = 64ULL * 1024 * 1024;
+            c.vram_bytes          = 768ULL * 1024 * 1024 * 1024;
+            c.vram_bw_gbps        = 1200.0;
+            c.link_bw_gbps        = 110.0; // PCIe Gen6 x16 effective
+            c.link_rtt_us         = 6.0;
+            c.is_discrete_mem     = true;
+            c.supports_64bit_addr = true;
+            c.supports_p2p_dma    = true;
+            c.max_opbatch_ops     = 8192;
+            break;
+
+        case HTP_EXT_PROFILE_AI250_HBC:
+            c.name                = "HTP_EXT" + std::to_string(device_idx) + "_AI250";
+            c.domain_id           = 2300 + (int32_t) device_idx;
+            c.link_type           = loopback_sim ? HTP_EXT_LINK_LOOPBACK_SIM : HTP_EXT_LINK_PCIE_DMA_DIRECT;
+            c.arch_ver            = 85;
+            c.n_hvx               = 32;
+            c.n_hmx               = 16;
+            c.vtcm_bytes          = 128ULL * 1024 * 1024;
+            c.vram_bytes          = 768ULL * 1024 * 1024 * 1024;
+            c.vram_bw_gbps        = 133000.0; // HBC Gen1 near-memory bandwidth
+            c.link_bw_gbps        = 110.0;
+            c.link_rtt_us         = 5.0;
+            c.is_discrete_mem     = true;
+            c.supports_64bit_addr = true;
+            c.supports_p2p_dma    = true;
+            c.max_opbatch_ops     = 8192;
+            break;
+
+        case HTP_EXT_PROFILE_NONE:
+        default:
+            c.name                = "HTP" + std::to_string(device_idx);
+            c.domain_id           = 1000 + (int32_t) device_idx;
+            c.link_type           = HTP_EXT_LINK_LOCAL_CDSP;
+            c.arch_ver            = 85;
+            c.n_hvx               = 6;
+            c.n_hmx               = 1;
+            c.vtcm_bytes          = 8ULL * 1024 * 1024;
+            c.vram_bytes          = 3800ULL * 1024 * 1024; // 32-bit CDSP vmem ceiling
+            c.vram_bw_gbps        = 76.8;
+            c.link_bw_gbps        = 76.8;
+            c.link_rtt_us         = 3.0;
+            c.is_discrete_mem     = false;
+            c.supports_64bit_addr = false;
+            c.supports_p2p_dma    = false;
+            c.max_opbatch_ops     = 2048;
+            break;
+    }
+
+    return c;
+}
+
+static htp_ext_profile_id parse_profile_name(const std::string & s) {
+    if (s == "companion" || s == "enpu" || s == "mobile") {
+        return HTP_EXT_PROFILE_MOBILE_COMPANION;
+    }
+    if (s == "dragonwing" || s == "m2" || s == "pcie") {
+        return HTP_EXT_PROFILE_DRAGONWING_PCIE_M2;
+    }
+    if (s == "ai200") {
+        return HTP_EXT_PROFILE_AI200_LPDDR5X;
+    }
+    if (s == "ai250" || s == "hbc") {
+        return HTP_EXT_PROFILE_AI250_HBC;
+    }
+    if (s == "sim" || s == "loopback" || s == "1") {
+        return HTP_EXT_PROFILE_DRAGONWING_PCIE_M2;
+    }
+    return HTP_EXT_PROFILE_NONE;
+}
+
+std::vector<htp_ext_npu_caps> htp_ext_npu_discover(const char * spec_override) {
+    std::vector<htp_ext_npu_caps> out;
+
+    const char * spec = spec_override;
+    bool sim_flag = false;
+    if (!spec) {
+        spec = std::getenv("GGML_HEXAGON_EXT_NPU");
+        const char * sim_env = std::getenv("GGML_HEXAGON_EXT_NPU_SIM");
+        if (sim_env && sim_env[0] != '\0' && std::strcmp(sim_env, "0") != 0) {
+            sim_flag = true;
+            if (!spec || spec[0] == '\0') {
+                spec = "sim";
+            }
+        }
+    }
+
+    if (!spec || spec[0] == '\0' || std::strcmp(spec, "0") == 0 || std::strcmp(spec, "off") == 0) {
+        return out;
+    }
+
+    std::string raw(spec);
+    std::string prof_str = raw;
+    uint32_t count = 1;
+    const size_t colon = raw.find(':');
+    if (colon != std::string::npos) {
+        prof_str = raw.substr(0, colon);
+        const long parsed = std::strtol(raw.substr(colon + 1).c_str(), nullptr, 10);
+        if (parsed > 0 && parsed <= 16) {
+            count = (uint32_t) parsed;
+        }
+    }
+
+    if (prof_str == "sim" || prof_str == "loopback") {
+        sim_flag = true;
+    }
+
+    const htp_ext_profile_id prof = parse_profile_name(prof_str);
+    if (prof == HTP_EXT_PROFILE_NONE) {
+        return out;
+    }
+
+    const uint32_t peer_mask = count > 1 ? ((1u << count) - 1u) : 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        htp_ext_npu_caps c = htp_ext_npu_make_profile_caps(prof, i, sim_flag);
+        if (c.supports_p2p_dma && count > 1) {
+            c.peer_p2p_mask = peer_mask & ~(1u << i);
+        }
+        out.push_back(c);
+    }
+
+    return out;
+}
+
+htp_ext_vram_allocator::htp_ext_vram_allocator(uint64_t base_addr, uint64_t total_bytes, uint64_t min_align)
+    : base_addr_(base_addr), total_bytes_(total_bytes), min_align_(clamp_pow2_align(min_align, 128)) {
+    reset();
+}
+
+void htp_ext_vram_allocator::reset() {
+    blocks_.clear();
+    if (total_bytes_ > 0) {
+        htp_ext_vram_block b;
+        b.addr  = base_addr_;
+        b.size  = total_bytes_;
+        b.flags = 0;
+        b.used  = false;
+        blocks_.push_back(b);
+    }
+    used_bytes_            = 0;
+    peak_used_bytes_       = 0;
+    resident_weight_bytes_ = 0;
+}
+
+uint64_t htp_ext_vram_allocator::alloc(uint64_t size, uint64_t align, uint32_t flags) {
+    if (size == 0) {
+        return 0;
+    }
+    const uint64_t a        = clamp_pow2_align(align, min_align_);
+    const uint64_t req_size = align_up_u64(size, min_align_);
+
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        if (blocks_[i].used) {
+            continue;
+        }
+        const uint64_t blk_start = blocks_[i].addr;
+        const uint64_t blk_end   = blk_start + blocks_[i].size;
+        const uint64_t aligned   = align_up_u64(blk_start, a);
+        if (aligned < blk_start || aligned > blk_end || (blk_end - aligned) < req_size) {
+            continue;
+        }
+
+        const uint64_t prefix = aligned - blk_start;
+        const uint64_t suffix = blk_end - (aligned + req_size);
+
+        std::vector<htp_ext_vram_block> replacement;
+        if (prefix > 0) {
+            replacement.push_back({ blk_start, prefix, 0, false });
+        }
+        replacement.push_back({ aligned, req_size, flags, true });
+        if (suffix > 0) {
+            replacement.push_back({ aligned + req_size, suffix, 0, false });
+        }
+
+        blocks_.erase(blocks_.begin() + (ptrdiff_t) i);
+        blocks_.insert(blocks_.begin() + (ptrdiff_t) i, replacement.begin(), replacement.end());
+
+        used_bytes_ += req_size;
+        if (used_bytes_ > peak_used_bytes_) {
+            peak_used_bytes_ = used_bytes_;
+        }
+        if ((flags & HTP_EXT_MEM_WEIGHT_RESIDENT) != 0) {
+            resident_weight_bytes_ += req_size;
+        }
+        return aligned;
+    }
+
+    return 0;
+}
+
+bool htp_ext_vram_allocator::free(uint64_t addr) {
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        if (blocks_[i].used && blocks_[i].addr == addr) {
+            used_bytes_ -= blocks_[i].size;
+            if ((blocks_[i].flags & HTP_EXT_MEM_WEIGHT_RESIDENT) != 0) {
+                resident_weight_bytes_ -= blocks_[i].size;
+            }
+            blocks_[i].used  = false;
+            blocks_[i].flags = 0;
+
+            if (i + 1 < blocks_.size() && !blocks_[i + 1].used) {
+                blocks_[i].size += blocks_[i + 1].size;
+                blocks_.erase(blocks_.begin() + (ptrdiff_t) (i + 1));
+            }
+            if (i > 0 && !blocks_[i - 1].used) {
+                blocks_[i - 1].size += blocks_[i].size;
+                blocks_.erase(blocks_.begin() + (ptrdiff_t) i);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t htp_ext_compressed_nbytes(size_t n_elems, htp_ext_comp_mode mode) {
+    switch (mode) {
+        case HTP_EXT_COMP_F16:
+            return n_elems * sizeof(uint16_t);
+        case HTP_EXT_COMP_Q8_0: {
+            // 34 bytes per 32-element block: 2B fp16 scale + 32B int8 quants
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            return n_blocks * 34u;
+        }
+        case HTP_EXT_COMP_NONE:
+        default:
+            return n_elems * sizeof(float);
+    }
+}
+
+size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode mode, uint8_t * dst, size_t dst_cap) {
+    const size_t needed = htp_ext_compressed_nbytes(n_elems, mode);
+    if (!src || !dst || dst_cap < needed) {
+        return 0;
+    }
+
+    switch (mode) {
+        case HTP_EXT_COMP_NONE:
+            std::memcpy(dst, src, needed);
+            return needed;
+
+        case HTP_EXT_COMP_F16: {
+            uint16_t * out = reinterpret_cast<uint16_t *>(dst);
+            for (size_t i = 0; i < n_elems; ++i) {
+                out[i] = ggml_fp32_to_fp16(src[i]);
+            }
+            return needed;
+        }
+
+        case HTP_EXT_COMP_Q8_0: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                float amax = 0.0f;
+                for (size_t j = 0; j < cnt; ++j) {
+                    const float a = std::fabs(src[base + j]);
+                    if (a > amax) {
+                        amax = a;
+                    }
+                }
+                const float d  = amax / 127.0f;
+                const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+                const uint16_t d_fp16 = ggml_fp32_to_fp16(d);
+
+                uint8_t * blk = dst + b * 34u;
+                std::memcpy(blk, &d_fp16, sizeof(uint16_t));
+                int8_t * qs = reinterpret_cast<int8_t *>(blk + 2u);
+                for (size_t j = 0; j < cnt; ++j) {
+                    long q = std::lround(src[base + j] * id);
+                    if (q > 127) {
+                        q = 127;
+                    } else if (q < -127) {
+                        q = -127;
+                    }
+                    qs[j] = (int8_t) q;
+                }
+                for (size_t j = cnt; j < 32u; ++j) {
+                    qs[j] = 0;
+                }
+            }
+            return needed;
+        }
+
+        default:
+            return 0;
+    }
+}
+
+bool htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elems, htp_ext_comp_mode mode, float * dst) {
+    const size_t needed = htp_ext_compressed_nbytes(n_elems, mode);
+    if (!src || !dst || src_bytes < needed) {
+        return false;
+    }
+
+    switch (mode) {
+        case HTP_EXT_COMP_NONE:
+            std::memcpy(dst, src, needed);
+            return true;
+
+        case HTP_EXT_COMP_F16: {
+            const uint16_t * in = reinterpret_cast<const uint16_t *>(src);
+            for (size_t i = 0; i < n_elems; ++i) {
+                dst[i] = ggml_fp16_to_fp32(in[i]);
+            }
+            return true;
+        }
+
+        case HTP_EXT_COMP_Q8_0: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                const uint8_t * blk = src + b * 34u;
+                uint16_t d_fp16 = 0;
+                std::memcpy(&d_fp16, blk, sizeof(uint16_t));
+                const float d = ggml_fp16_to_fp32(d_fp16);
+                const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2u);
+                for (size_t j = 0; j < cnt; ++j) {
+                    dst[base + j] = (float) qs[j] * d;
+                }
+            }
+            return true;
+        }
+
+        default:
+            return false;
+    }
+}
+
+static constexpr uint64_t HTP_EXT_SIM_BASE_ADDR = 0x100000000ULL;
+
+htp_ext_loopback_device::htp_ext_loopback_device(
+    const htp_ext_npu_caps & caps,
+    size_t sim_backing_bytes,
+    size_t n_slots,
+    size_t slot_bytes)
+    : caps_(caps),
+      vram_(HTP_EXT_SIM_BASE_ADDR, sim_backing_bytes, 128),
+      backing_(sim_backing_bytes, 0),
+      ring_(n_slots > 0 ? n_slots : 1) {
+    for (auto & s : ring_) {
+        s.buf.resize(slot_bytes > 0 ? slot_bytes : 4096);
+    }
+}
+
+uint64_t htp_ext_loopback_device::alloc_device(uint64_t size, uint64_t align, uint32_t flags) {
+    return vram_.alloc(size, align, flags);
+}
+
+bool htp_ext_loopback_device::free_device(uint64_t dev_addr) {
+    return vram_.free(dev_addr);
+}
+
+size_t htp_ext_loopback_device::acquire_slot(size_t needed_bytes) {
+    const size_t idx = next_slot_ % ring_.size();
+    next_slot_++;
+    if (ring_[idx].buf.size() < needed_bytes) {
+        ring_[idx].buf.resize(align_up_u64(needed_bytes, 128));
+    }
+    ring_[idx].in_use = true;
+    ring_[idx].ticket = next_ticket_++;
+    return idx;
+}
+
+size_t htp_ext_loopback_device::backing_offset(uint64_t dev_addr, size_t nbytes) const {
+    if (dev_addr < HTP_EXT_SIM_BASE_ADDR) {
+        return SIZE_MAX;
+    }
+    const uint64_t off = dev_addr - HTP_EXT_SIM_BASE_ADDR;
+    if (off > backing_.size() || nbytes > backing_.size() - off) {
+        return SIZE_MAX;
+    }
+    return (size_t) off;
+}
+
+uint64_t htp_ext_loopback_device::submit_h2d_raw(uint64_t dev_addr, const void * host_src, size_t nbytes) {
+    const size_t off = backing_offset(dev_addr, nbytes);
+    if (!host_src || off == SIZE_MAX) {
+        return 0;
+    }
+    const size_t slot = acquire_slot(nbytes);
+    std::memcpy(ring_[slot].buf.data(), host_src, nbytes);
+    std::memcpy(backing_.data() + off, ring_[slot].buf.data(), nbytes);
+
+    stats_.h2d_bytes      += nbytes;
+    stats_.h2d_wire_bytes += nbytes;
+    stats_.n_transfers    += 1;
+    if (caps_.link_bw_gbps > 0.0) {
+        stats_.est_link_time_us += caps_.link_rtt_us + ((double) nbytes / (caps_.link_bw_gbps * 1e3));
+    }
+    return ring_[slot].ticket;
+}
+
+uint64_t htp_ext_loopback_device::submit_d2h_raw(void * host_dst, uint64_t dev_addr, size_t nbytes) {
+    const size_t off = backing_offset(dev_addr, nbytes);
+    if (!host_dst || off == SIZE_MAX) {
+        return 0;
+    }
+    const size_t slot = acquire_slot(nbytes);
+    std::memcpy(ring_[slot].buf.data(), backing_.data() + off, nbytes);
+    std::memcpy(host_dst, ring_[slot].buf.data(), nbytes);
+
+    stats_.d2h_bytes      += nbytes;
+    stats_.d2h_wire_bytes += nbytes;
+    stats_.n_transfers    += 1;
+    if (caps_.link_bw_gbps > 0.0) {
+        stats_.est_link_time_us += caps_.link_rtt_us + ((double) nbytes / (caps_.link_bw_gbps * 1e3));
+    }
+    return ring_[slot].ticket;
+}
+
+uint64_t htp_ext_loopback_device::submit_h2d_f32(uint64_t dev_addr, const float * host_src, size_t n_elems, htp_ext_comp_mode comp) {
+    const size_t raw_bytes  = n_elems * sizeof(float);
+    const size_t wire_bytes = htp_ext_compressed_nbytes(n_elems, comp);
+    const size_t off        = backing_offset(dev_addr, raw_bytes);
+    if (!host_src || off == SIZE_MAX) {
+        return 0;
+    }
+    const size_t slot = acquire_slot(wire_bytes);
+    if (htp_ext_compress_f32(host_src, n_elems, comp, ring_[slot].buf.data(), ring_[slot].buf.size()) != wire_bytes) {
+        return 0;
+    }
+    if (!htp_ext_decompress_f32(ring_[slot].buf.data(), wire_bytes, n_elems, comp, reinterpret_cast<float *>(backing_.data() + off))) {
+        return 0;
+    }
+
+    stats_.h2d_bytes      += raw_bytes;
+    stats_.h2d_wire_bytes += wire_bytes;
+    stats_.n_transfers    += 1;
+    if (caps_.link_bw_gbps > 0.0) {
+        stats_.est_link_time_us += caps_.link_rtt_us + ((double) wire_bytes / (caps_.link_bw_gbps * 1e3));
+    }
+    return ring_[slot].ticket;
+}
+
+uint64_t htp_ext_loopback_device::submit_d2h_f32(float * host_dst, uint64_t dev_addr, size_t n_elems, htp_ext_comp_mode comp) {
+    const size_t raw_bytes  = n_elems * sizeof(float);
+    const size_t wire_bytes = htp_ext_compressed_nbytes(n_elems, comp);
+    const size_t off        = backing_offset(dev_addr, raw_bytes);
+    if (!host_dst || off == SIZE_MAX) {
+        return 0;
+    }
+    const size_t slot = acquire_slot(wire_bytes);
+    if (htp_ext_compress_f32(reinterpret_cast<const float *>(backing_.data() + off), n_elems, comp, ring_[slot].buf.data(), ring_[slot].buf.size()) != wire_bytes) {
+        return 0;
+    }
+    if (!htp_ext_decompress_f32(ring_[slot].buf.data(), wire_bytes, n_elems, comp, host_dst)) {
+        return 0;
+    }
+
+    stats_.d2h_bytes      += raw_bytes;
+    stats_.d2h_wire_bytes += wire_bytes;
+    stats_.n_transfers    += 1;
+    if (caps_.link_bw_gbps > 0.0) {
+        stats_.est_link_time_us += caps_.link_rtt_us + ((double) wire_bytes / (caps_.link_bw_gbps * 1e3));
+    }
+    return ring_[slot].ticket;
+}
+
+bool htp_ext_loopback_device::wait_ticket(uint64_t ticket) {
+    if (ticket == 0) {
+        return false;
+    }
+    for (auto & s : ring_) {
+        if (s.ticket == ticket) {
+            s.in_use = false;
+            return true;
+        }
+    }
+    return ticket < next_ticket_;
+}
+
+static double comp_ratio(htp_ext_comp_mode mode) {
+    switch (mode) {
+        case HTP_EXT_COMP_F16:  return 0.5;
+        case HTP_EXT_COMP_Q8_0: return 34.0 / 128.0;
+        case HTP_EXT_COMP_NONE:
+        default:                return 1.0;
+    }
+}
+
+htp_ext_split_plan htp_ext_plan_split(
+    const htp_ext_npu_caps & local_caps,
+    const std::vector<htp_ext_npu_caps> & ext_caps,
+    const htp_ext_workload_desc & wl) {
+    htp_ext_split_plan plan;
+    plan.ext_layers.assign(ext_caps.size(), 0);
+    if (wl.n_layers == 0) {
+        return plan;
+    }
+
+    // Reserve 20% headroom for activations, scratch and runtime metadata
+    const uint64_t per_layer_bytes = wl.layer_weight_bytes + wl.kv_bytes_per_layer_tok * (uint64_t) wl.n_ctx;
+    const uint64_t local_budget    = (uint64_t) ((double) local_caps.vram_bytes * 0.80);
+    const uint32_t local_max_cap   = per_layer_bytes > 0 ? (uint32_t) (local_budget / per_layer_bytes) : wl.n_layers;
+
+    const double local_bw    = local_caps.vram_bw_gbps > 0.0 ? local_caps.vram_bw_gbps : 76.8;
+    const double total_w_gb  = (double) (wl.layer_weight_bytes * (uint64_t) wl.n_layers) / 1e9;
+    const double decode_loc  = (total_w_gb / local_bw) * 1e3 * (double) wl.n_gen_tokens;
+    const double prefill_loc = ((double) wl.n_prompt_tokens * (double) wl.n_layers * 0.05) / (double) (std::max)(1u, local_caps.n_hmx);
+    plan.est_local_ms        = decode_loc + prefill_loc;
+
+    if (ext_caps.empty()) {
+        plan.mode         = HTP_EXT_MODE_LOCAL_ONLY;
+        plan.local_layers = (std::min)(wl.n_layers, local_max_cap);
+        plan.est_plan_ms  = plan.est_local_ms;
+        return plan;
+    }
+
+    const double ratio = comp_ratio(wl.link_comp);
+    const double xfer_tokens = (double) (wl.n_prompt_tokens + wl.n_gen_tokens);
+    const double boundary_wire_bytes = (double) wl.act_bytes_per_token * ratio * xfer_tokens;
+
+    // Distribute all layers across external NPUs weighted by (VRAM capacity, decode bandwidth)
+    std::vector<uint32_t> ext_cap_layers(ext_caps.size(), 0);
+    double sum_bw = 0.0;
+    uint32_t total_ext_cap = 0;
+    for (size_t i = 0; i < ext_caps.size(); ++i) {
+        const uint64_t budget = (uint64_t) ((double) ext_caps[i].vram_bytes * 0.85);
+        ext_cap_layers[i] = per_layer_bytes > 0 ? (uint32_t) (budget / per_layer_bytes) : wl.n_layers;
+        total_ext_cap    += ext_cap_layers[i];
+        sum_bw           += ext_caps[i].vram_bw_gbps > 0.0 ? ext_caps[i].vram_bw_gbps : local_bw;
+    }
+
+    auto assign_ext_layers = [&](uint32_t n_to_ext, std::vector<uint32_t> & counts) {
+        counts.assign(ext_caps.size(), 0);
+        uint32_t rem = n_to_ext;
+        for (size_t i = 0; i < ext_caps.size() && rem > 0; ++i) {
+            const double w = (ext_caps[i].vram_bw_gbps > 0.0 ? ext_caps[i].vram_bw_gbps : local_bw) / sum_bw;
+            uint32_t want = (uint32_t) std::lround(w * (double) n_to_ext);
+            if (want > ext_cap_layers[i]) {
+                want = ext_cap_layers[i];
+            }
+            if (want > rem) {
+                want = rem;
+            }
+            counts[i] = want;
+            rem -= want;
+        }
+        for (size_t i = 0; i < ext_caps.size() && rem > 0; ++i) {
+            const uint32_t slack = ext_cap_layers[i] - counts[i];
+            const uint32_t add   = (std::min)(rem, slack);
+            counts[i] += add;
+            rem       -= add;
+        }
+        return rem == 0;
+    };
+
+    auto eval_split = [&](uint32_t n_local, const std::vector<uint32_t> & ext_n, double & out_link_ms) {
+        double ms = 0.0;
+        double link_ms = 0.0;
+        if (n_local > 0) {
+            const double w_gb = (double) (wl.layer_weight_bytes * (uint64_t) n_local) / 1e9;
+            ms += (w_gb / local_bw) * 1e3 * (double) wl.n_gen_tokens;
+            ms += ((double) wl.n_prompt_tokens * (double) n_local * 0.05) / (double) (std::max)(1u, local_caps.n_hmx);
+        }
+        uint32_t active_ext = 0;
+        for (size_t i = 0; i < ext_caps.size(); ++i) {
+            if (ext_n[i] == 0) {
+                continue;
+            }
+            active_ext++;
+            const double bw = ext_caps[i].vram_bw_gbps > 0.0 ? ext_caps[i].vram_bw_gbps : local_bw;
+            const double w_gb = (double) (wl.layer_weight_bytes * (uint64_t) ext_n[i]) / 1e9;
+            ms += (w_gb / bw) * 1e3 * (double) wl.n_gen_tokens;
+            ms += ((double) wl.n_prompt_tokens * (double) ext_n[i] * 0.05) / (double) (std::max)(1u, ext_caps[i].n_hmx);
+        }
+        if (active_ext > 0) {
+            // Two crossings (H2D entry + D2H return) plus inter-card hops if >1 external NPU
+            const uint32_t hops = active_ext + 1u;
+            const double link_bw = ext_caps[0].link_bw_gbps > 0.0 ? ext_caps[0].link_bw_gbps : 8.0;
+            const double rtt_ms  = (ext_caps[0].link_rtt_us * 1e-3) * (double) wl.n_gen_tokens;
+            link_ms = (double) hops * ((boundary_wire_bytes / (link_bw * 1e6)) + rtt_ms);
+            ms += link_ms;
+        }
+        out_link_ms = link_ms;
+        return ms;
+    };
+
+    const bool fits_local = (local_max_cap >= wl.n_layers);
+
+    // Candidate 1: local-only (only valid if model fits under local 3.8 GB ceiling)
+    double best_ms = fits_local ? plan.est_local_ms : 1e30;
+    plan.mode         = HTP_EXT_MODE_LOCAL_ONLY;
+    plan.local_layers = fits_local ? wl.n_layers : 0;
+    plan.est_plan_ms  = best_ms;
+    plan.est_link_ms  = 0.0;
+
+    // Candidate 2: offload all layers to external NPU(s)
+    if (total_ext_cap >= wl.n_layers) {
+        std::vector<uint32_t> cand_ext;
+        if (assign_ext_layers(wl.n_layers, cand_ext)) {
+            double link_ms = 0.0;
+            const double ms = eval_split(0, cand_ext, link_ms);
+            if (ms < best_ms) {
+                best_ms           = ms;
+                plan.mode         = (wl.n_prompt_tokens >= 1024 && ext_caps[0].n_hmx >= 4 * local_caps.n_hmx)
+                                    ? HTP_EXT_MODE_PD_DISAGG
+                                    : HTP_EXT_MODE_OFFLOAD_ALL;
+                plan.local_layers = 0;
+                plan.ext_layers   = cand_ext;
+                plan.est_plan_ms  = ms;
+                plan.est_link_ms  = link_ms;
+            }
+        }
+    }
+
+    // Candidate 3: pipeline split between local HTP0 and external NPU(s)
+    const uint32_t max_loc = (std::min)(local_max_cap, wl.n_layers > 1 ? wl.n_layers - 1 : 0);
+    for (uint32_t n_loc = 1; n_loc <= max_loc; ++n_loc) {
+        const uint32_t n_ext = wl.n_layers - n_loc;
+        if (n_ext > total_ext_cap) {
+            continue;
+        }
+        std::vector<uint32_t> cand_ext;
+        if (!assign_ext_layers(n_ext, cand_ext)) {
+            continue;
+        }
+        double link_ms = 0.0;
+        const double ms = eval_split(n_loc, cand_ext, link_ms);
+        if (ms < best_ms) {
+            best_ms           = ms;
+            plan.mode         = HTP_EXT_MODE_PIPELINE_SPLIT;
+            plan.local_layers = n_loc;
+            plan.ext_layers   = cand_ext;
+            plan.est_plan_ms  = ms;
+            plan.est_link_ms  = link_ms;
+        }
+    }
+
+    return plan;
+}
+
+bool htp_ext_ring_allreduce_f32(
+    std::vector<std::vector<float>> & rank_buffers,
+    htp_ext_comp_mode wire_comp,
+    uint64_t * out_wire_bytes) {
+    const size_t nranks = rank_buffers.size();
+    if (nranks == 0) {
+        return false;
+    }
+    const size_t n = rank_buffers[0].size();
+    for (size_t r = 1; r < nranks; ++r) {
+        if (rank_buffers[r].size() != n) {
+            return false;
+        }
+    }
+    if (out_wire_bytes) {
+        *out_wire_bytes = 0;
+    }
+    if (nranks == 1 || n == 0) {
+        return true;
+    }
+
+    // Partition [0, n) into nranks contiguous chunks
+    std::vector<size_t> chunk_start(nranks + 1, 0);
+    for (size_t r = 0; r < nranks; ++r) {
+        chunk_start[r + 1] = ((r + 1) * n) / nranks;
+    }
+
+    uint64_t wire_total = 0;
+    std::vector<uint8_t> wire_buf;
+    std::vector<float>   recv_f32;
+
+    // Phase 1: Ring Reduce-Scatter (nranks - 1 steps)
+    for (size_t step = 0; step + 1 < nranks; ++step) {
+        std::vector<std::vector<float>> incoming(nranks);
+        for (size_t r = 0; r < nranks; ++r) {
+            const size_t chunk = (r + nranks - step) % nranks;
+            const size_t beg   = chunk_start[chunk];
+            const size_t cnt   = chunk_start[chunk + 1] - beg;
+            if (cnt == 0) {
+                continue;
+            }
+            const size_t wbytes = htp_ext_compressed_nbytes(cnt, wire_comp);
+            wire_buf.resize(wbytes);
+            if (htp_ext_compress_f32(rank_buffers[r].data() + beg, cnt, wire_comp, wire_buf.data(), wire_buf.size()) != wbytes) {
+                return false;
+            }
+            wire_total += wbytes;
+
+            const size_t dst_rank = (r + 1) % nranks;
+            incoming[dst_rank].resize(cnt);
+            if (!htp_ext_decompress_f32(wire_buf.data(), wbytes, cnt, wire_comp, incoming[dst_rank].data())) {
+                return false;
+            }
+        }
+        for (size_t dst_rank = 0; dst_rank < nranks; ++dst_rank) {
+            const size_t src_rank = (dst_rank + nranks - 1) % nranks;
+            const size_t chunk    = (src_rank + nranks - step) % nranks;
+            const size_t beg      = chunk_start[chunk];
+            const size_t cnt      = chunk_start[chunk + 1] - beg;
+            for (size_t j = 0; j < cnt; ++j) {
+                rank_buffers[dst_rank][beg + j] += incoming[dst_rank][j];
+            }
+        }
+    }
+
+    // Phase 2: Ring All-Gather (nranks - 1 steps)
+    for (size_t step = 0; step + 1 < nranks; ++step) {
+        std::vector<std::vector<float>> incoming(nranks);
+        for (size_t r = 0; r < nranks; ++r) {
+            const size_t chunk = (r + 1 + nranks - step) % nranks;
+            const size_t beg   = chunk_start[chunk];
+            const size_t cnt   = chunk_start[chunk + 1] - beg;
+            if (cnt == 0) {
+                continue;
+            }
+            const size_t wbytes = htp_ext_compressed_nbytes(cnt, wire_comp);
+            wire_buf.resize(wbytes);
+            if (htp_ext_compress_f32(rank_buffers[r].data() + beg, cnt, wire_comp, wire_buf.data(), wire_buf.size()) != wbytes) {
+                return false;
+            }
+            wire_total += wbytes;
+
+            const size_t dst_rank = (r + 1) % nranks;
+            incoming[dst_rank].resize(cnt);
+            if (!htp_ext_decompress_f32(wire_buf.data(), wbytes, cnt, wire_comp, incoming[dst_rank].data())) {
+                return false;
+            }
+        }
+        for (size_t dst_rank = 0; dst_rank < nranks; ++dst_rank) {
+            const size_t src_rank = (dst_rank + nranks - 1) % nranks;
+            const size_t chunk    = (src_rank + 1 + nranks - step) % nranks;
+            const size_t beg      = chunk_start[chunk];
+            const size_t cnt      = chunk_start[chunk + 1] - beg;
+            if (cnt > 0) {
+                std::memcpy(rank_buffers[dst_rank].data() + beg, incoming[dst_rank].data(), cnt * sizeof(float));
+            }
+        }
+    }
+
+    if (out_wire_bytes) {
+        *out_wire_bytes = wire_total;
+    }
+    return true;
+}
