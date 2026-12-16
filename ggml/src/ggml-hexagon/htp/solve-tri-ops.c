@@ -50,12 +50,14 @@ static inline HVX_Vector solve_tri_vec_inv_f32(HVX_Vector v_sf) {
 }
 
 static inline HVX_Vector solve_tri_sub_qf(HVX_Vector b_v, HVX_Vector sum_qf) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(b_v, Q6_Vsf_equals_Vqf32(sum_qf)));
+    const HVX_Vector sign_mask = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    return Q6_V_vxor_VV(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vsf(sum_qf, b_v)), sign_mask);
 }
 
 static inline HVX_Vector solve_tri_sub_scale_qf(HVX_Vector b_v, HVX_Vector sum_qf, const uint32_t * inv_ptr) {
-    const HVX_Vector diff = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(b_v, Q6_Vsf_equals_Vqf32(sum_qf)));
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(diff, solve_tri_splat_u32_ptr(inv_ptr)));
+    const HVX_Vector neg_diff = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vsf(sum_qf, b_v));
+    const HVX_Vector neg_inv  = Q6_V_vsplat_R((int32_t) ((*inv_ptr) ^ 0x80000000u));
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(neg_diff, neg_inv));
 }
 
 static void __attribute__((noinline)) solve_tri_widen_bx_f16(HVX_Vector * restrict bx, uint32_t n) {
@@ -118,6 +120,19 @@ static inline HVX_Vector solve_tri_dot_row_qf4(
     HVX_Vector acc3 = Q6_V_vzero();
 
     const uint32_t n4 = row >> 2;
+#if __HVX_ARCH__ >= 85
+    // v85 dual-issues vsplat from 64-bit memd pairs, halving scalar VTCM loads
+    const uint64_t * restrict a_u64 = (const uint64_t *) a_u32;
+    for (uint32_t g = 0; g < n4; ++g) {
+        const uint32_t j  = g << 2;
+        const uint64_t p0 = a_u64[2u * g + 0u];
+        const uint64_t p1 = a_u64[2u * g + 1u];
+        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(bx[j + 0], Q6_V_vsplat_R((int32_t) (uint32_t) p0)));
+        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(bx[j + 1], Q6_V_vsplat_R((int32_t) (uint32_t) (p0 >> 32))));
+        acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(bx[j + 2], Q6_V_vsplat_R((int32_t) (uint32_t) p1)));
+        acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vmpy_VsfVsf(bx[j + 3], Q6_V_vsplat_R((int32_t) (uint32_t) (p1 >> 32))));
+    }
+#else
     for (uint32_t g = 0; g < n4; ++g) {
         const uint32_t j = g << 2;
         acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(bx[j + 0], solve_tri_splat_u32_ptr(a_u32 + j + 0)));
@@ -125,6 +140,7 @@ static inline HVX_Vector solve_tri_dot_row_qf4(
         acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(bx[j + 2], solve_tri_splat_u32_ptr(a_u32 + j + 2)));
         acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vmpy_VsfVsf(bx[j + 3], solve_tri_splat_u32_ptr(a_u32 + j + 3)));
     }
+#endif
 
     HVX_Vector sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(
         Q6_Vqf32_vadd_Vqf32Vqf32(acc0, acc1),
@@ -158,6 +174,33 @@ static void __attribute__((noinline)) solve_tri_blk4_unit_f32(
 
         // row is a multiple of 4, so j pairs cover [0, row) exactly
         const uint32_t n2 = row >> 1;
+#if __HVX_ARCH__ >= 85
+        const uint64_t * restrict a0_64 = (const uint64_t *) a0;
+        const uint64_t * restrict a1_64 = (const uint64_t *) a1;
+        const uint64_t * restrict a2_64 = (const uint64_t *) a2;
+        const uint64_t * restrict a3_64 = (const uint64_t *) a3;
+        for (uint32_t g = 0; g < n2; ++g) {
+            const uint32_t   j  = g << 1;
+            const HVX_Vector x0 = vtcm_bx[j + 0];
+            const HVX_Vector x1 = vtcm_bx[j + 1];
+            const uint64_t   p0 = a0_64[g];
+            const uint64_t   p1 = a1_64[g];
+            const uint64_t   p2 = a2_64[g];
+            const uint64_t   p3 = a3_64[g];
+            acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p0)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p0 >> 32)))));
+            acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p1)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p1 >> 32)))));
+            acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p2)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p2 >> 32)))));
+            acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p3)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p3 >> 32)))));
+        }
+#else
         for (uint32_t g = 0; g < n2; ++g) {
             const uint32_t   j  = g << 1;
             const HVX_Vector x0 = vtcm_bx[j + 0];
@@ -175,6 +218,7 @@ static void __attribute__((noinline)) solve_tri_blk4_unit_f32(
                 Q6_Vqf32_vmpy_VsfVsf(x0, solve_tri_splat_u32_ptr(a3 + j + 0)),
                 Q6_Vqf32_vmpy_VsfVsf(x1, solve_tri_splat_u32_ptr(a3 + j + 1))));
         }
+#endif
 
         const HVX_Vector x0 = solve_tri_sub_qf(vtcm_bx[row + 0u], acc0);
         vtcm_bx[row + 0u]   = x0;
@@ -223,6 +267,33 @@ static void __attribute__((noinline)) solve_tri_blk4_inv_f32(
         HVX_Vector acc3 = Q6_V_vzero();
 
         const uint32_t n2 = row >> 1;
+#if __HVX_ARCH__ >= 85
+        const uint64_t * restrict a0_64 = (const uint64_t *) a0;
+        const uint64_t * restrict a1_64 = (const uint64_t *) a1;
+        const uint64_t * restrict a2_64 = (const uint64_t *) a2;
+        const uint64_t * restrict a3_64 = (const uint64_t *) a3;
+        for (uint32_t g = 0; g < n2; ++g) {
+            const uint32_t   j  = g << 1;
+            const HVX_Vector x0 = vtcm_bx[j + 0];
+            const HVX_Vector x1 = vtcm_bx[j + 1];
+            const uint64_t   p0 = a0_64[g];
+            const uint64_t   p1 = a1_64[g];
+            const uint64_t   p2 = a2_64[g];
+            const uint64_t   p3 = a3_64[g];
+            acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p0)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p0 >> 32)))));
+            acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p1)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p1 >> 32)))));
+            acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p2)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p2 >> 32)))));
+            acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(x0, Q6_V_vsplat_R((int32_t) (uint32_t) p3)),
+                Q6_Vqf32_vmpy_VsfVsf(x1, Q6_V_vsplat_R((int32_t) (uint32_t) (p3 >> 32)))));
+        }
+#else
         for (uint32_t g = 0; g < n2; ++g) {
             const uint32_t   j  = g << 1;
             const HVX_Vector x0 = vtcm_bx[j + 0];
@@ -240,6 +311,7 @@ static void __attribute__((noinline)) solve_tri_blk4_inv_f32(
                 Q6_Vqf32_vmpy_VsfVsf(x0, solve_tri_splat_u32_ptr(a3 + j + 0)),
                 Q6_Vqf32_vmpy_VsfVsf(x1, solve_tri_splat_u32_ptr(a3 + j + 1))));
         }
+#endif
 
         const HVX_Vector x0 = solve_tri_sub_scale_qf(vtcm_bx[row + 0u], acc0, inv_bits + k0 + 0u);
         vtcm_bx[row + 0u]   = x0;
@@ -331,9 +403,9 @@ static void __attribute__((noinline)) solve_tri_solve_row_f32(
 
     float diag;
     memcpy(&diag, &d, sizeof(float));
-    const HVX_Vector diff       = solve_tri_sub_qf(vtcm_bx[row], sum_qf);
-    const HVX_Vector inv_diag_v = hvx_vec_splat_f32(1.0f / diag);
-    vtcm_bx[row] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(diff, inv_diag_v));
+    const float      neg_inv_diag = -1.0f / diag;
+    const HVX_Vector neg_diff     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vsf(sum_qf, vtcm_bx[row]));
+    vtcm_bx[row] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(neg_diff, hvx_vec_splat_f32(neg_inv_diag)));
 }
 
 static void solve_tri_col_chunk_a_full(
