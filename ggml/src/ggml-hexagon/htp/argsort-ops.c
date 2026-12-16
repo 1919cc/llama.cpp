@@ -131,6 +131,14 @@ static inline HVX_Vector float_to_ord_key_vec(HVX_Vector vf) {
     return Q6_V_vmux_QVV(q_nan, Q6_V_vsplat_R((int32_t) 0x80000001u), v_key);
 }
 
+static inline HVX_Vector ord_key_to_float_vec(HVX_Vector vk) {
+    const HVX_VectorPred q_nan = Q6_Q_vcmp_eq_VwVw(vk, Q6_V_vsplat_R((int32_t) 0x80000001u));
+    const HVX_Vector v_sign    = Q6_Vw_vasr_VwR(vk, 31);
+    const HVX_Vector v_flip    = Q6_Vuw_vlsr_VuwR(v_sign, 1);
+    const HVX_Vector vf        = Q6_V_vxor_VV(vk, v_flip);
+    return Q6_V_vmux_QVV(q_nan, Q6_V_vsplat_R(0x7fc00000), vf);
+}
+
 static inline float ord_key_to_float(int32_t key) {
     const uint32_t u = ((uint32_t) key == 0x80000001u)
                        ? 0x7fc00000u
@@ -1241,17 +1249,50 @@ static void sort32_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_o
 
 __attribute__((noinline))
 static void sort64_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
-    bitonic_sort_generic_hvx(values, indices, 2, order == GGML_SORT_ORDER_ASC);
+    const bool asc = (order == GGML_SORT_ORDER_ASC);
+    HVX_Vector * V = (HVX_Vector *) values;
+    HVX_Vector * I = (HVX_Vector *) indices;
+    sort64_i32_block((const float *) values, 0, 2, 0, asc, V, I);
+    V[0] = ord_key_to_float_vec(V[0]);
+    V[1] = ord_key_to_float_vec(V[1]);
 }
 
 __attribute__((noinline))
 static void sort128_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
-    bitonic_sort_generic_hvx(values, indices, 4, order == GGML_SORT_ORDER_ASC);
+    const bool asc = (order == GGML_SORT_ORDER_ASC);
+    HVX_Vector * V = (HVX_Vector *) values;
+    HVX_Vector * I = (HVX_Vector *) indices;
+    sort64_i32_block((const float *) values, 0, 4, 0, true,  V + 0, I + 0);
+    sort64_i32_block((const float *) values, 2, 4, 0, false, V + 2, I + 2);
+    merge128_i32_block(V, I, asc);
+    for (int v = 0; v < 4; v++) {
+        V[v] = ord_key_to_float_vec(V[v]);
+    }
 }
 
 __attribute__((noinline))
 static void sort256_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
-    bitonic_sort_generic_hvx(values, indices, 8, order == GGML_SORT_ORDER_ASC);
+    const bool asc = (order == GGML_SORT_ORDER_ASC);
+    HVX_Vector * V = (HVX_Vector *) values;
+    HVX_Vector * I = (HVX_Vector *) indices;
+    sort64_i32_block((const float *) values, 0, 8, 0, true,  V + 0, I + 0);
+    sort64_i32_block((const float *) values, 2, 8, 0, false, V + 2, I + 2);
+    merge128_i32_block(V + 0, I + 0, true);
+    sort64_i32_block((const float *) values, 4, 8, 0, true,  V + 4, I + 4);
+    sort64_i32_block((const float *) values, 6, 8, 0, false, V + 6, I + 6);
+    merge128_i32_block(V + 4, I + 4, false);
+    for (int v = 0; v < 4; v++) {
+        HVX_Vector va = V[v],     ia = I[v];
+        HVX_Vector vb = V[v + 4], ib = I[v + 4];
+        vec_cas_i32(&va, &ia, &vb, &ib, asc);
+        V[v] = va; I[v] = ia;
+        V[v + 4] = vb; I[v + 4] = ib;
+    }
+    merge128_i32_block(V + 0, I + 0, asc);
+    merge128_i32_block(V + 4, I + 4, asc);
+    for (int v = 0; v < 8; v++) {
+        V[v] = ord_key_to_float_vec(V[v]);
+    }
 }
 
 static void merge_runs(
