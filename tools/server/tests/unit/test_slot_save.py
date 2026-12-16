@@ -608,6 +608,7 @@ def swa_server():
     swa.cache_ram = 0
     # Keep the first prompt checkpoint before the divergence point.
     swa.n_ubatch = 32
+    swa.checkpoint_min_tokens = 0
     return swa
 
 

@@ -47,6 +47,24 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// whether the model can be offloaded to a GPU or an NPU (the devices of --device, or else all of them).
+// ACCEL devices such as BLAS only speed up the CPU.
+static bool server_has_offload_device(const common_params & params) {
+    auto is_offload = [](ggml_backend_dev_t dev) {
+        const auto type = ggml_backend_dev_type(dev);
+        return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    };
+    if (!params.devices.empty()) {
+        return std::any_of(params.devices.begin(), params.devices.end(), [&](ggml_backend_dev_t dev) { return dev && is_offload(dev); });
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        if (is_offload(ggml_backend_dev_get(i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -1138,6 +1156,9 @@ private:
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
 
+    // prompts are not split into another batch for a checkpoint of fewer tokens
+    int32_t n_ckpt_min_tokens = 0;
+
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
 
@@ -1658,9 +1679,23 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        n_ckpt_min_tokens = params_base.checkpoint_min_tokens;
+        if (n_ckpt_min_tokens < 0) {
+            // every batch reads all the weights, which costs about one decoded token. With the layers on a GPU or NPU
+            // that is the time to prefill many prompt tokens, so a checkpoint of a short prompt saves less than the
+            // extra batch costs. On the CPU, prefill is not much faster than decode and a checkpoint is cheap.
+            // With SWA only, the live state can be cut anywhere until positions leave the window, so checkpoints
+            // within the first n_swa positions are only needed after a reply longer than the window.
+            if (params_base.n_gpu_layers != 0 && server_has_offload_device(params_base)) {
+                n_ckpt_min_tokens = std::max(64, n_swa_reuse);
+            } else {
+                n_ckpt_min_tokens = 0;
+            }
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
-            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
-                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d, min tokens = %d\n",
+                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step, n_ckpt_min_tokens);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -4600,7 +4635,8 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (pos >= n_ckpt_min_tokens &&
+                                (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
@@ -4616,7 +4652,7 @@ private:
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last && slot.prompt.n_tokens() >= n_ckpt_min_tokens) {
                                     should_break = true;
                                     break;
                                 }

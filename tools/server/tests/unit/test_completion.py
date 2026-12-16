@@ -752,6 +752,7 @@ def test_completion_checkpoint_after_unrelated_prompt():
     server.n_slots = 1
     server.cache_ram = 0
     server.temperature = 0.0
+    server.checkpoint_min_tokens = 0 # short prompts, checkpoints on every backend
     server.start()
 
     def tokenize(content):
@@ -792,6 +793,7 @@ def test_completion_checkpoint_kept_after_restore():
     server.n_ubatch = 16
     server.cache_ram = 0
     server.temperature = 0.0
+    server.checkpoint_min_tokens = 0 # short prompts, checkpoints on every backend
     server.start()
 
     def tokenize(content):
@@ -836,6 +838,7 @@ def test_completion_checkpoint_hybrid_swa():
     server.n_ubatch = 1
     server.cache_ram = 0
     server.temperature = 0.0
+    server.checkpoint_min_tokens = 0 # short prompts, checkpoints on every backend
     server.start()
 
     def complete(prompt, cache_prompt=True, n_predict=4):
