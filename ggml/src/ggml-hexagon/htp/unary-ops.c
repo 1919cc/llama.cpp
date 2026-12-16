@@ -3688,23 +3688,74 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
         }                                                                                                              \
     }
 
+static inline void hvx_vec_tanh_pair_f16_f32(HVX_Vector u_lo,
+                                             HVX_Vector u_hi,
+                                             HVX_Vector * restrict y_lo,
+                                             HVX_Vector * restrict y_hi) {
+    HVX_VectorPair yp = hvx_vec_tanh_f32_pair(u_lo, u_hi);
+    *y_lo = Q6_V_lo_W(yp);
+    *y_hi = Q6_V_hi_W(yp);
+}
+
+static inline void hvx_vec_gelu_pair_f16_f32(HVX_Vector u_lo,
+                                             HVX_Vector u_hi,
+                                             HVX_Vector * restrict y_lo,
+                                             HVX_Vector * restrict y_hi) {
+    const HVX_Vector v_half = hvx_vec_splat_f32(0.5f);
+    const HVX_Vector v_one  = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_c    = hvx_vec_splat_f32(0.044715f);
+    const HVX_Vector v_s    = hvx_vec_splat_f32(0.7978845608028654f);
+    HVX_Vector in_lo = hvx_vec_mul_f32_f32(
+        hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(u_lo, u_lo), v_c), v_one), u_lo),
+        v_s);
+    HVX_Vector in_hi = hvx_vec_mul_f32_f32(
+        hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(u_hi, u_hi), v_c), v_one), u_hi),
+        v_s);
+    HVX_VectorPair tp = hvx_vec_tanh_f32_pair(in_lo, in_hi);
+    *y_lo = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(v_half, u_lo), hvx_vec_add_f32_f32(v_one, Q6_V_lo_W(tp)));
+    *y_hi = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(v_half, u_hi), hvx_vec_add_f32_f32(v_one, Q6_V_hi_W(tp)));
+}
+
 #define DEFINE_UNARY_SCALE_BIAS_F16_FN(NAME, PAIR_F16_FN)                                                              \
     static inline HVX_Vector unary_vec_##NAME##_scale_bias_f16(                                                        \
         HVX_Vector v,                                                                                                  \
-        HVX_Vector v_in_s,                                                                                             \
-        HVX_Vector v_in_b,                                                                                             \
-        HVX_Vector v_out_s,                                                                                            \
-        HVX_Vector v_out_b                                                                                             \
+        float in_s,                                                                                                    \
+        float in_b,                                                                                                    \
+        float out_s,                                                                                                   \
+        float out_b                                                                                                    \
     ) {                                                                                                                \
         HVX_VectorPair f32p = hvx_vec_f16_to_f32_shuff(v);                                                             \
-        HVX_Vector u_lo = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(f32p), v_in_s), v_in_b);                   \
-        HVX_Vector u_hi = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(f32p), v_in_s), v_in_b);                   \
+        HVX_Vector v_in_s   = hvx_vec_splat_f32(in_s);                                                                 \
+        HVX_Vector v_in_b   = hvx_vec_splat_f32(in_b);                                                                 \
+        HVX_Vector u_lo = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(f32p), v_in_s), v_in_b)); \
+        HVX_Vector u_hi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(f32p), v_in_s), v_in_b)); \
         HVX_Vector y_lo;                                                                                               \
         HVX_Vector y_hi;                                                                                               \
         PAIR_F16_FN(u_lo, u_hi, &y_lo, &y_hi);                                                                         \
-        HVX_Vector lo = hvx_vec_clamp_f16_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y_lo, v_out_s), v_out_b));       \
-        HVX_Vector hi = hvx_vec_clamp_f16_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y_hi, v_out_s), v_out_b));       \
+        HVX_Vector v_out_s = hvx_vec_splat_f32(out_s);                                                                 \
+        HVX_Vector v_out_b = hvx_vec_splat_f32(out_b);                                                                 \
+        HVX_Vector lo = hvx_vec_clamp_f16_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y_lo, v_out_s), v_out_b))); \
+        HVX_Vector hi = hvx_vec_clamp_f16_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y_hi, v_out_s), v_out_b))); \
         return hvx_vec_f32_to_f16_shuff(lo, hi);                                                                       \
+    }                                                                                                                  \
+    static __attribute__((noinline)) void unary_##NAME##_scale_bias_f16_loop(                                          \
+        HVX_Vector * restrict vdst,                                                                                    \
+        const HVX_Vector * restrict vsrc,                                                                              \
+        uint32_t nvec,                                                                                                 \
+        uint32_t nloe,                                                                                                 \
+        float in_s,                                                                                                    \
+        float in_b,                                                                                                    \
+        float out_s,                                                                                                   \
+        float out_b                                                                                                    \
+    ) {                                                                                                                \
+        _Pragma("clang loop pipeline(disable) unroll(disable)")                                                        \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                          \
+            vdst[i] = unary_vec_##NAME##_scale_bias_f16(vsrc[i], in_s, in_b, out_s, out_b);                            \
+        }                                                                                                              \
+        if (nloe) {                                                                                                    \
+            hvx_vec_store_a(&vdst[nvec], nloe * sizeof(_Float16),                                                      \
+                            unary_vec_##NAME##_scale_bias_f16(vsrc[nvec], in_s, in_b, out_s, out_b));                  \
+        }                                                                                                              \
     }                                                                                                                  \
     static void NAME##_scale_bias_f16(const void * restrict src,                                                       \
                                       void * restrict dst,                                                             \
@@ -3714,32 +3765,22 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
         const struct htp_unary_kernel_params * kp = uctx->kparams;                                                     \
         const size_t src0_row_size_aligned = uctx->src0_row_size_aligned;                                              \
         const size_t dst_row_size_aligned  = uctx->dst_row_size_aligned;                                               \
-        const HVX_Vector v_in_s  = hvx_vec_splat_f32(kp->in_scale);                                                    \
-        const HVX_Vector v_in_b  = hvx_vec_splat_f32(kp->in_bias);                                                     \
-        const HVX_Vector v_out_s = hvx_vec_splat_f32(kp->out_scale);                                                   \
-        const HVX_Vector v_out_b = hvx_vec_splat_f32(kp->out_bias);                                                    \
+        const float in_s  = kp->in_scale;                                                                              \
+        const float in_b  = kp->in_bias;                                                                               \
+        const float out_s = kp->out_scale;                                                                             \
+        const float out_b = kp->out_bias;                                                                              \
         const uint32_t nvec = ne0 / VLEN_FP16;                                                                         \
         const uint32_t nloe = ne0 % VLEN_FP16;                                                                         \
         if (nloe == 0) {                                                                                               \
-            const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;                                               \
-            HVX_Vector * restrict       vdst = (HVX_Vector *) dst;                                                     \
-            const uint32_t total_vec = num_rows * nvec;                                                                \
-            _Pragma("clang loop pipeline(disable) unroll(disable)")                                                    \
-            for (uint32_t i = 0; i < total_vec; i++) {                                                                 \
-                vdst[i] = unary_vec_##NAME##_scale_bias_f16(vsrc[i], v_in_s, v_in_b, v_out_s, v_out_b);                \
-            }                                                                                                          \
+            unary_##NAME##_scale_bias_f16_loop((HVX_Vector *) dst, (const HVX_Vector *) src, num_rows * nvec, 0,       \
+                                               in_s, in_b, out_s, out_b);                                              \
             return;                                                                                                    \
         }                                                                                                              \
         for (uint32_t ir = 0; ir < num_rows; ir++) {                                                                   \
             const HVX_Vector * restrict vsrc =                                                                         \
                     (const HVX_Vector *) ((const uint8_t *) src + ir * src0_row_size_aligned);                         \
             HVX_Vector * restrict       vdst = (HVX_Vector *) ((uint8_t *) dst + ir * dst_row_size_aligned);           \
-            _Pragma("clang loop pipeline(disable) unroll(disable)")                                                    \
-            for (uint32_t i = 0; i < nvec; i++) {                                                                      \
-                vdst[i] = unary_vec_##NAME##_scale_bias_f16(vsrc[i], v_in_s, v_in_b, v_out_s, v_out_b);                \
-            }                                                                                                          \
-            hvx_vec_store_a(&vdst[nvec], nloe * sizeof(_Float16),                                                      \
-                            unary_vec_##NAME##_scale_bias_f16(vsrc[nvec], v_in_s, v_in_b, v_out_s, v_out_b));          \
+            unary_##NAME##_scale_bias_f16_loop(vdst, vsrc, nvec, nloe, in_s, in_b, out_s, out_b);                      \
         }                                                                                                              \
     }
 
@@ -3748,33 +3789,23 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
     DEFINE_UNARY_SCALE_BIAS_F16_FN(NAME, PAIR_F16_FN)
 
 #define DEFINE_UNARY_SCALE_BIAS_FNS(NAME, F32_ATTR, F16_HELPER_ATTR, VEC_FN)                                           \
-    static F16_HELPER_ATTR HVX_Vector hvx_vec_##NAME##_f32_helper(HVX_Vector u) {                                      \
-        return VEC_FN(u);                                                                                              \
-    }                                                                                                                  \
     static inline void hvx_vec_##NAME##_pair_f32(HVX_Vector u_lo,                                                      \
                                                  HVX_Vector u_hi,                                                      \
                                                  HVX_Vector * restrict y_lo,                                           \
                                                  HVX_Vector * restrict y_hi) {                                         \
-        *y_lo = hvx_vec_##NAME##_f32_helper(u_lo);                                                                     \
-        *y_hi = hvx_vec_##NAME##_f32_helper(u_hi);                                                                     \
+        *y_lo = VEC_FN(u_lo);                                                                                          \
+        *y_hi = VEC_FN(u_hi);                                                                                          \
     }                                                                                                                  \
     DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, F32_ATTR, VEC_FN, hvx_vec_##NAME##_pair_f32)
 
-DEFINE_UNARY_SCALE_BIAS_FNS(exp,              __attribute__((noinline)), __attribute__((noinline)), hvx_vec_exp_clamped_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS_EX(sigmoid,       inline,                    hvx_vec_sigmoid_f32,          hvx_vec_sigmoid_pair_f16_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS_EX(silu,          inline,                    hvx_vec_silu_f32,             hvx_vec_silu_pair_f16_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS(gelu,             inline,                    __attribute__((noinline)), hvx_vec_gelu_f32_inline)
+DEFINE_UNARY_SCALE_BIAS_FNS(exp,              __attribute__((noinline)), inline, hvx_vec_exp_clamped_f32)
+DEFINE_UNARY_SCALE_BIAS_FNS_EX(sigmoid,       inline,                    hvx_vec_sigmoid_f32,           hvx_vec_sigmoid_pair_f16_f32)
+DEFINE_UNARY_SCALE_BIAS_FNS_EX(silu,          inline,                    hvx_vec_silu_f32,              hvx_vec_silu_pair_f16_f32)
+DEFINE_UNARY_SCALE_BIAS_FNS_EX(gelu,          inline,                    hvx_vec_gelu_f32_inline,       hvx_vec_gelu_pair_f16_f32)
 DEFINE_UNARY_SCALE_BIAS_FNS_EX(gelu_quick,    inline,                    hvx_vec_gelu_quick_f32_inline, hvx_vec_gelu_quick_pair_f16_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS(gelu_erf,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_gelu_erf_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS(softplus,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_softplus_f32_inline)
-static __attribute__((noinline)) HVX_Vector hvx_vec_tanh_f32_helper(HVX_Vector u) {
-    return hvx_vec_tanh_f32(u);
-}
-static inline void hvx_vec_tanh_pair_f32(HVX_Vector u_lo, HVX_Vector u_hi, HVX_Vector * restrict y_lo, HVX_Vector * restrict y_hi) {
-    *y_lo = hvx_vec_tanh_f32_helper(u_lo);
-    *y_hi = hvx_vec_tanh_f32_helper(u_hi);
-}
-DEFINE_UNARY_SCALE_BIAS_F16_FN(tanh, hvx_vec_tanh_pair_f32)
+DEFINE_UNARY_SCALE_BIAS_FNS(gelu_erf,         __attribute__((noinline)), inline, hvx_vec_gelu_erf_f32)
+DEFINE_UNARY_SCALE_BIAS_FNS(softplus,         __attribute__((noinline)), inline, hvx_vec_softplus_f32_inline)
+DEFINE_UNARY_SCALE_BIAS_F16_FN(tanh, hvx_vec_tanh_pair_f16_f32)
 
 // Fused affine + SWP tanh for FP32 softcap: out = (2*out_s)*sigmoid((2*in_s)*x + 2*in_b) + (out_b - out_s).
 static void tanh_scale_bias_f32(const void * restrict src,
