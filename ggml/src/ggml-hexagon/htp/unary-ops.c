@@ -3529,8 +3529,13 @@ static inline void unary_tanh_f32_aa(uint8_t * restrict dst, const uint8_t * res
 
     uint32_t i = 0;
     _Pragma("clang loop unroll(disable)")
-    for (; i < nvec; i++) {
-        vdst[i] = hvx_vec_tanh_f32(vsrc[i]);
+    for (; i + 1 < nvec; i += 2) {
+        HVX_VectorPair p = hvx_vec_tanh_f32_pair(vsrc[i], vsrc[i + 1]);
+        vdst[i]          = Q6_V_lo_W(p);
+        vdst[i + 1]      = Q6_V_hi_W(p);
+    }
+    if (i < nvec) {
+        vdst[i] = unary_vec_tanh_f32(vsrc[i]);
     }
     if (nloe) {
         hvx_vec_store_a(&vdst[nvec], nloe * sizeof(float), unary_vec_tanh_f32(vsrc[nvec]));
