@@ -2445,6 +2445,49 @@ static __attribute__((noinline)) void fa_k_transpose_32x64_l1d(
     }
 }
 
+static __attribute__((noinline)) void fa_k_dequant_group_q8_0(
+        HVX_Vector * restrict    tb,
+        const uint8_t * restrict s_grp,
+        size_t                   row_byte_stride,
+        uint32_t                 valid_rows);
+
+static __attribute__((noinline)) void fa_k_dequant_group_q4_0(
+        HVX_Vector * restrict    tb,
+        const uint8_t * restrict s_grp,
+        size_t                   row_byte_stride,
+        uint32_t                 valid_rows);
+
+static __attribute__((noinline)) void fa_k_dequant_group_q4_0_dk64(
+        HVX_Vector * restrict    tb,
+        const uint8_t * restrict s_tile,
+        size_t                   row_byte_stride,
+        uint32_t                 valid_rows) {
+    const HVX_Vector c_qs    = hvx_vmem(hvx_q4_0_qs_vrdelta);
+    const HVX_Vector c_s0123 = hvx_vmem(hvx_q4_0_s0123_vdelta);
+    const HVX_Vector v_lut   = hvx_vmem(hvx_q4_0_to_fp16_lut);
+    const HVX_Vector vzero   = Q6_V_vzero();
+    HVX_Vector       lo_buf[32];
+    const uint8_t *  p       = s_tile;
+
+    if (valid_rows == HMX_FP16_TILE_N_ROWS) {
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < HMX_FP16_TILE_N_ROWS; ++r) {
+            lo_buf[r] = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut));
+            p += row_byte_stride;
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (uint32_t r = 0u; r < valid_rows; ++r) {
+            lo_buf[r] = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut));
+            p += row_byte_stride;
+        }
+        for (uint32_t r = valid_rows; r < HMX_FP16_TILE_N_ROWS; ++r) {
+            lo_buf[r] = vzero;
+        }
+    }
+    fa_k_transpose_32x64_l1d(tb + 0, tb + 16, lo_buf);
+}
+
 static __attribute__((noinline)) void fa_k_dequant_interleave_q8_0(
         __fp16 * restrict        vtcm_dst,
         const uint8_t * restrict src_q8,
@@ -2454,15 +2497,8 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q8_0(
         uint32_t                 start_row,
         uint32_t                 end_row) {
     assert((start_row & 31u) == 0u && (end_row & 31u) == 0u);
-    const uint32_t       n_k_tiles = DK >> 5;
-    const uint32_t       n_groups  = DK >> 7;
-    const HVX_Vector     c_qs      = hvx_vmem(hvx_q8_0_qs_vrdelta);
-    const HVX_Vector     c_s01     = hvx_vmem(hvx_q8_0_s01_vdelta);
-    const HVX_Vector     c_s23     = hvx_vmem(hvx_q8_0_s23_vdelta);
-    const HVX_VectorPred q120      = Q6_Q_vsetq_R(120);
-    const HVX_Vector     vzero     = Q6_V_vzero();
-    HVX_Vector           lo_buf[32];
-    HVX_Vector           hi_buf[32];
+    const uint32_t n_k_tiles = DK >> 5;
+    const uint32_t n_groups  = DK >> 7;
 
     for (uint32_t r_base = start_row; r_base < end_row; r_base += HMX_FP16_TILE_N_ROWS) {
         const uint32_t  ct         = r_base >> 5;
@@ -2471,30 +2507,7 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q8_0(
         const uint8_t * s_tile     = src_q8 + (size_t) r_base * row_byte_stride;
 
         for (uint32_t g = 0u; g < n_groups; ++g) {
-            const uint8_t * p = s_tile + (size_t) g * 4u * sizeof(block_q8_0);
-            if (valid_rows == HMX_FP16_TILE_N_ROWS) {
-                #pragma clang loop unroll(disable)
-                for (uint32_t r = 0u; r < HMX_FP16_TILE_N_ROWS; ++r) {
-                    const HVX_VectorPair pa = hvx_dequant_q8_0_x4_f16(*(const HVX_UVector *) p, *(const HVX_UVector *) (p + VLEN), c_qs, c_s01, c_s23, q120);
-                    lo_buf[r] = Q6_V_lo_W(pa);
-                    hi_buf[r] = Q6_V_hi_W(pa);
-                    p += row_byte_stride;
-                }
-            } else {
-                #pragma clang loop unroll(disable)
-                for (uint32_t r = 0u; r < valid_rows; ++r) {
-                    const HVX_VectorPair pa = hvx_dequant_q8_0_x4_f16(*(const HVX_UVector *) p, *(const HVX_UVector *) (p + VLEN), c_qs, c_s01, c_s23, q120);
-                    lo_buf[r] = Q6_V_lo_W(pa);
-                    hi_buf[r] = Q6_V_hi_W(pa);
-                    p += row_byte_stride;
-                }
-                for (uint32_t r = valid_rows; r < HMX_FP16_TILE_N_ROWS; ++r) {
-                    lo_buf[r] = vzero;
-                    hi_buf[r] = vzero;
-                }
-            }
-            fa_k_transpose_32x64_l1d(tb +  0, tb + 16, lo_buf);
-            fa_k_transpose_32x64_l1d(tb + 32, tb + 48, hi_buf);
+            fa_k_dequant_group_q8_0(tb, s_tile + (size_t) g * 4u * sizeof(block_q8_0), row_byte_stride, valid_rows);
             tb += 64;
         }
     }
@@ -2509,14 +2522,8 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
         uint32_t                 start_row,
         uint32_t                 end_row) {
     assert((start_row & 31u) == 0u && (end_row & 31u) == 0u);
-    const uint32_t   n_k_tiles = DK >> 5;
-    const uint32_t   n_groups  = DK >> 7;
-    const HVX_Vector c_qs      = hvx_vmem(hvx_q4_0_qs_vrdelta);
-    const HVX_Vector c_s0123   = hvx_vmem(hvx_q4_0_s0123_vdelta);
-    const HVX_Vector v_lut     = hvx_vmem(hvx_q4_0_to_fp16_lut);
-    const HVX_Vector vzero     = Q6_V_vzero();
-    HVX_Vector       lo_buf[32];
-    HVX_Vector       hi_buf[32];
+    const uint32_t n_k_tiles = DK >> 5;
+    const uint32_t n_groups  = DK >> 7;
 
     for (uint32_t r_base = start_row; r_base < end_row; r_base += HMX_FP16_TILE_N_ROWS) {
         const uint32_t  ct         = r_base >> 5;
@@ -2525,52 +2532,12 @@ static __attribute__((noinline)) void fa_k_dequant_interleave_q4_0(
         const uint8_t * s_tile     = src_q4 + (size_t) r_base * row_byte_stride;
 
         if (n_groups == 0u) {
-            const uint8_t * p = s_tile;
-            if (valid_rows == HMX_FP16_TILE_N_ROWS) {
-                #pragma clang loop unroll(disable)
-                for (uint32_t r = 0u; r < HMX_FP16_TILE_N_ROWS; ++r) {
-                    lo_buf[r] = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut));
-                    p += row_byte_stride;
-                }
-            } else {
-                #pragma clang loop unroll(disable)
-                for (uint32_t r = 0u; r < valid_rows; ++r) {
-                    lo_buf[r] = Q6_V_lo_W(hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut));
-                    p += row_byte_stride;
-                }
-                for (uint32_t r = valid_rows; r < HMX_FP16_TILE_N_ROWS; ++r) {
-                    lo_buf[r] = vzero;
-                }
-            }
-            fa_k_transpose_32x64_l1d(tb + 0, tb + 16, lo_buf);
+            fa_k_dequant_group_q4_0_dk64(tb, s_tile, row_byte_stride, valid_rows);
             continue;
         }
 
         for (uint32_t g = 0u; g < n_groups; ++g) {
-            const uint8_t * p = s_tile + (size_t) g * 4u * sizeof(block_q4_0);
-            if (valid_rows == HMX_FP16_TILE_N_ROWS) {
-                #pragma clang loop unroll(disable)
-                for (uint32_t r = 0u; r < HMX_FP16_TILE_N_ROWS; ++r) {
-                    const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut);
-                    lo_buf[r] = Q6_V_lo_W(pa);
-                    hi_buf[r] = Q6_V_hi_W(pa);
-                    p += row_byte_stride;
-                }
-            } else {
-                #pragma clang loop unroll(disable)
-                for (uint32_t r = 0u; r < valid_rows; ++r) {
-                    const HVX_VectorPair pa = hvx_dequant_q4_0_x4_f16(*(const HVX_UVector *) p, c_qs, c_s0123, v_lut);
-                    lo_buf[r] = Q6_V_lo_W(pa);
-                    hi_buf[r] = Q6_V_hi_W(pa);
-                    p += row_byte_stride;
-                }
-                for (uint32_t r = valid_rows; r < HMX_FP16_TILE_N_ROWS; ++r) {
-                    lo_buf[r] = vzero;
-                    hi_buf[r] = vzero;
-                }
-            }
-            fa_k_transpose_32x64_l1d(tb +  0, tb + 16, lo_buf);
-            fa_k_transpose_32x64_l1d(tb + 32, tb + 48, hi_buf);
+            fa_k_dequant_group_q4_0(tb, s_tile + (size_t) g * 4u * sizeof(block_q4_0), row_byte_stride, valid_rows);
             tb += 64;
         }
     }
