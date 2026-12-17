@@ -191,59 +191,122 @@ static void smallk_push_out(
     }
 }
 
-// acc[q][v] = sum_k bc[q][k] * soa[k][v]. Called with a literal K so the k loops are fully unrolled and nothing spills.
-static inline __attribute__((always_inline)) void smallk_axpy(
+// Fused 2-vector-per-step AXPY using scalar S bits (Vqf32_vmpy_VsfRsf on v79+) and zero intermediate VTCM roundtrips.
+static inline __attribute__((always_inline)) void smallk_axpy_f32(
     const uint32_t K,
     const uint32_t Q,
-    const uint32_t nv,
+    const uint32_t np,
     const uint32_t CBv,
-    const HVX_Vector * soa,
-    const HVX_Vector * bc,
-    HVX_Vector * acc
+    const HVX_Vector * restrict soa,
+    const uint32_t * restrict s_bits,
+    HVX_Vector * restrict dst,
+    const bool dst_f16
 ) {
-    for (uint32_t v = 0; v < nv; v++) {
-        HVX_Vector x[HTP_MM_SMALLK_MAX_K];
+    const uint32_t   CBh  = CBv >> 1;
+    const HVX_Vector zero = Q6_V_vzero();
+    for (uint32_t p = 0; p < np; p++) {
+        HVX_Vector x0[HTP_MM_SMALLK_MAX_K], x1[HTP_MM_SMALLK_MAX_K];
         for (uint32_t k = 0; k < K; k++) {
-            x[k] = soa[k * CBv + v];
+            x0[k] = soa[k * CBv + 2 * p + 0];
+            x1[k] = soa[k * CBv + 2 * p + 1];
         }
         for (uint32_t q = 0; q < Q; q++) {
-#if __HVX_ARCH__ < 79
-            HVX_Vector a = Q6_Vqf32_vmpy_VsfVsf(x[0], bc[q * K]);
-            for (uint32_t k = 1; k < K; k++) {
-                a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_Vqf32_vmpy_VsfVsf(x[k], bc[q * K + k]));
+            const uint32_t * sq = s_bits + q * K;
+            HVX_Vector a0 = hvx_vec_qf32_mul_sf_scalar(x0[0], sq[0]);
+            HVX_Vector a1 = hvx_vec_qf32_mul_sf_scalar(x1[0], sq[0]);
+            if (K == 1 && dst_f16) {
+                // normalize unnormalized qf32 zero from vmpy before Vhf_equals_Wqf32
+                a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, zero);
+                a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, zero);
+            } else {
+                for (uint32_t k = 1; k < K; k++) {
+                    a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, hvx_vec_qf32_mul_sf_scalar(x0[k], sq[k]));
+                    a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, hvx_vec_qf32_mul_sf_scalar(x1[k], sq[k]));
+                }
             }
-            acc[q * CBv + v] = Q6_Vsf_equals_Vqf32(a);
-#else
-            HVX_Vector a = Q6_Vsf_vmpy_VsfVsf(x[0], bc[q * K]);
-            for (uint32_t k = 1; k < K; k++) {
-                a = Q6_Vsf_vadd_VsfVsf(a, Q6_Vsf_vmpy_VsfVsf(x[k], bc[q * K + k]));
+            if (dst_f16) {
+                dst[q * CBh + p] = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0)));
+            } else {
+                dst[q * CBv + 2 * p + 0] = Q6_Vsf_equals_Vqf32(a0);
+                dst[q * CBv + 2 * p + 1] = Q6_Vsf_equals_Vqf32(a1);
             }
-            acc[q * CBv + v] = a;
-#endif
         }
     }
 }
 
-static void __attribute__((noinline)) smallk_axpy_dispatch(
-    uint32_t K,
-    uint32_t Q,
-    uint32_t nv,
-    uint32_t CBv,
-    const HVX_Vector * soa,
-    const HVX_Vector * bc,
-    HVX_Vector * acc
+static inline __attribute__((always_inline)) void smallk_axpy_f16(
+    const uint32_t K,
+    const uint32_t Q,
+    const uint32_t np,
+    const uint32_t CBh,
+    const HVX_Vector * restrict xh,
+    const uint32_t * restrict s_bits,
+    HVX_Vector * restrict dst,
+    const bool dst_f16
 ) {
-    switch (K) {
-        case 1: smallk_axpy(1, Q, nv, CBv, soa, bc, acc); break;
-        case 2: smallk_axpy(2, Q, nv, CBv, soa, bc, acc); break;
-        case 3: smallk_axpy(3, Q, nv, CBv, soa, bc, acc); break;
-        case 4: smallk_axpy(4, Q, nv, CBv, soa, bc, acc); break;
-        case 5: smallk_axpy(5, Q, nv, CBv, soa, bc, acc); break;
-        case 6: smallk_axpy(6, Q, nv, CBv, soa, bc, acc); break;
-        case 7: smallk_axpy(7, Q, nv, CBv, soa, bc, acc); break;
-        default: smallk_axpy(8, Q, nv, CBv, soa, bc, acc); break;
+    const uint32_t   CBv    = CBh << 1;
+    const HVX_Vector zero   = Q6_V_vzero();
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
+#endif
+    for (uint32_t p = 0; p < np; p++) {
+        HVX_Vector xe[HTP_MM_SMALLK_MAX_K], xo[HTP_MM_SMALLK_MAX_K];
+        for (uint32_t k = 0; k < K; k++) {
+#if __HVX_ARCH__ >= 79
+            const HVX_VectorPair xw = Q6_Wsf_vmpy_VhfVhf(xh[k * CBh + p], one_hf);
+#else
+            const HVX_VectorPair xw = hvx_vec_f16_to_f32_shuff(xh[k * CBh + p]);
+#endif
+            xe[k] = Q6_V_lo_W(xw);
+            xo[k] = Q6_V_hi_W(xw);
+        }
+        for (uint32_t q = 0; q < Q; q++) {
+            const uint32_t * sq = s_bits + q * K;
+            HVX_Vector ae = hvx_vec_qf32_mul_sf_scalar(xe[0], sq[0]);
+            HVX_Vector ao = hvx_vec_qf32_mul_sf_scalar(xo[0], sq[0]);
+            if (K == 1 && dst_f16) {
+                ae = Q6_Vqf32_vadd_Vqf32Vqf32(ae, zero);
+                ao = Q6_Vqf32_vadd_Vqf32Vqf32(ao, zero);
+            } else {
+                for (uint32_t k = 1; k < K; k++) {
+                    ae = Q6_Vqf32_vadd_Vqf32Vqf32(ae, hvx_vec_qf32_mul_sf_scalar(xe[k], sq[k]));
+                    ao = Q6_Vqf32_vadd_Vqf32Vqf32(ao, hvx_vec_qf32_mul_sf_scalar(xo[k], sq[k]));
+                }
+            }
+            if (dst_f16) {
+                dst[q * CBh + p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(ao, ae));
+            } else {
+                const HVX_VectorPair sp = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(ao), Q6_Vsf_equals_Vqf32(ae), -4);
+                dst[q * CBv + 2 * p + 0] = Q6_V_lo_W(sp);
+                dst[q * CBv + 2 * p + 1] = Q6_V_hi_W(sp);
+            }
+        }
     }
 }
+
+#define SMALLK_DEFINE_DISPATCH(NAME, FN, DST_F16)                                                 \
+static void __attribute__((noinline)) NAME(                                                       \
+    uint32_t K, uint32_t Q, uint32_t np, uint32_t stride_v,                                       \
+    const HVX_Vector * restrict in_l, const uint32_t * restrict s_bits, HVX_Vector * restrict dst \
+) {                                                                                               \
+    switch (K) {                                                                                  \
+        case 1: FN(1, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        case 2: FN(2, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        case 3: FN(3, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        case 4: FN(4, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        case 5: FN(5, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        case 6: FN(6, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        case 7: FN(7, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        default: FN(8, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                       \
+    }                                                                                             \
+}
+
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f32_f32_dispatch, smallk_axpy_f32, false)
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f32_f16_dispatch, smallk_axpy_f32, true)
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f16_f32_dispatch, smallk_axpy_f16, false)
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f16_f16_dispatch, smallk_axpy_f16, true)
+
+#undef SMALLK_DEFINE_DISPATCH
 
 static inline __attribute__((always_inline)) void smallk_compute_impl(
     void * ctx,
@@ -261,92 +324,82 @@ static inline __attribute__((always_inline)) void smallk_compute_impl(
     const uint32_t Q   = s->Q;
     const uint32_t CB  = s->CB;
     const uint32_t CBv = CB / 32;
+    const uint32_t CBh = CBv / 2;
     const uint32_t len = task->len;
     const uint32_t nv  = ((len + 63) / 64) * 2;   // 32-column vectors covering len, always even (F16 packs pairs)
+    const uint32_t np  = nv / 2;
 
     const uint8_t * x_tile = (const uint8_t *) in0_spad;
     const uint8_t * s_tile = (const uint8_t *) in1_spad;
 
     HVX_Vector * soa = (HVX_Vector *) s->soa;
-    HVX_Vector * bc  = (HVX_Vector *) s->bc;
+    HVX_Vector * xh  = (HVX_Vector *) s->xh;
+    const HVX_Vector * l_in;
 
-    // 1. K-contiguous L columns -> one vector per (k, 32 columns); S values -> full vectors.
-    // A 32-column F32 tile and a 64-column F16 tile both span K * 128 bytes, so the tile is walked in K * 128 steps.
-    const uint32_t x_mu = K * 128 - 1;
-    HVX_Vector *   xh   = (HVX_Vector *) s->xh;
-    const uint32_t CBh  = CBv / 2;
-
-    const HVX_Vector off_base = s->tables->off_base;
-    if (l_f16) {
-        for (uint32_t p = 0; p < nv / 2; p++) {
-            const uint8_t * xp = x_tile + (size_t) p * K * 128;
-            for (uint32_t k = 0; k < K; k++) {
-                const HVX_Vector off = Q6_Vh_vadd_VhVh(off_base, Q6_Vh_vsplat_R((int) (2 * k)));
-                Q6_vgather_ARMVh(&xh[k * CBh + p], (size_t) xp, x_mu, off);
-            }
-        }
-    } else {
-        for (uint32_t v = 0; v < nv; v++) {
-            const uint8_t * xv = x_tile + (size_t) v * K * 128;
-            for (uint32_t k = 0; k < K; k++) {
-                const HVX_Vector off = Q6_Vw_vadd_VwVw(off_base, Q6_V_vsplat_R(4 * k));
-                Q6_vgather_ARMVw(&soa[k * CBv + v], (size_t) xv, x_mu, off);
-            }
-        }
-    }
-
-    if (s_f16) {
-        for (uint32_t i = 0; i < Q * K; i++) {
-            Q6_vgather_ARMVh(&bc[i], (size_t) s_tile, 127, Q6_Vh_vsplat_R((int) (2 * i)));
-        }
-    } else {
-        for (uint32_t i = 0; i < Q * K; i++) {
-            Q6_vgather_ARMVw(&bc[i], (size_t) s_tile, 127, Q6_V_vsplat_R(4 * i));
-        }
-    }
-    hvx_gather_sync(bc);
-
-    // Widen F16 operands to F32 (lo = first 32 lanes, hi = last 32 lanes).
-    if (l_f16) {
+    // 1. Gather-transpose L columns into SoA (K == 1 is already contiguous in x_tile).
+    if (K == 1) {
+        l_in = (const HVX_Vector *) x_tile;
+    } else if (l_f16) {
+        const uint32_t x_mu = K * 128 - 1;
+        const HVX_Vector off_base = s->tables->off_base;
         for (uint32_t k = 0; k < K; k++) {
-            for (uint32_t p = 0; p < nv / 2; p++) {
-                const HVX_VectorPair w = hvx_vec_f16_to_f32(xh[k * CBh + p]);
-                soa[k * CBv + 2 * p + 0] = Q6_V_lo_W(w);
-                soa[k * CBv + 2 * p + 1] = Q6_V_hi_W(w);
+            const HVX_Vector off = Q6_Vh_vadd_VhVh(off_base, Q6_Vh_vsplat_R((int) (2 * k)));
+            for (uint32_t p = 0; p < np; p++) {
+                Q6_vgather_ARMVh(&xh[k * CBh + p], (size_t) (x_tile + (size_t) p * K * 128), x_mu, off);
             }
         }
-    }
-    if (s_f16) {
-        for (uint32_t i = 0; i < Q * K; i++) {
-            bc[i] = Q6_V_lo_W(hvx_vec_f16_to_f32(bc[i]));  // every lane holds the same value
+        l_in = xh;
+    } else {
+        const uint32_t x_mu = K * 128 - 1;
+        const HVX_Vector off_base = s->tables->off_base;
+        for (uint32_t k = 0; k < K; k++) {
+            const HVX_Vector off = Q6_Vw_vadd_VwVw(off_base, Q6_V_vsplat_R(4 * k));
+            for (uint32_t v = 0; v < nv; v++) {
+                Q6_vgather_ARMVw(&soa[k * CBv + v], (size_t) (x_tile + (size_t) v * K * 128), x_mu, off);
+            }
         }
+        l_in = soa;
     }
 
-    // 2. results go straight into the output tile when its rows are the result rows (Q == 1, or one dst row per q)
+    // Stage S (Q * K <= 32) in VTCM s->bc when F16 (or read s_tile directly when F32) while L gathers complete.
+    const uint32_t * s_bits;
+    if (s_f16) {
+        *(HVX_Vector *) s->bc = Q6_V_lo_W(hvx_vec_f16_to_f32(*(const HVX_Vector *) s_tile));
+        s_bits = (const uint32_t *) s->bc;
+    } else {
+        s_bits = (const uint32_t *) s_tile;
+    }
+
+    if (K > 1) {
+        hvx_gather_sync(l_f16 ? (void *) &xh[(K - 1) * CBh + np - 1] : (void *) &soa[(K - 1) * CBv + nv - 1]);
+    }
+
+    // 2. Fused AXPY directly into output (or h16/acc before interleaved gather).
     const bool direct = (Q == 1) || s->swap;
 
     HVX_Vector * out_v = (HVX_Vector *) out_spad;
-    HVX_Vector * acc_v = (HVX_Vector *) ((dst_f16 || !direct) ? s->acc : (uint8_t *) out_spad);
-
-    smallk_axpy_dispatch(K, Q, nv, CBv, soa, bc, acc_v);
-
-    // 3. F16 conversion; two 32-column F32 vectors become one 64-column F16 vector
-    HVX_Vector * res_v = acc_v;
+    HVX_Vector * res_v;
     if (dst_f16) {
-        HVX_Vector * h_v = (HVX_Vector *) (direct ? (uint8_t *) out_spad : s->h16);
-        for (uint32_t q = 0; q < Q; q++) {
-            for (uint32_t p = 0; p < nv / 2; p++) {
-                h_v[q * CBh + p] = hvx_vec_f32_to_f16(acc_v[q * CBv + 2 * p], acc_v[q * CBv + 2 * p + 1]);
-            }
+        res_v = (HVX_Vector *) (direct ? (uint8_t *) out_spad : s->h16);
+        if (l_f16) {
+            smallk_axpy_f16_f16_dispatch(K, Q, np, CBh, l_in, s_bits, res_v);
+        } else {
+            smallk_axpy_f32_f16_dispatch(K, Q, np, CBv, l_in, s_bits, res_v);
         }
-        res_v = h_v;
+    } else {
+        res_v = (HVX_Vector *) (direct ? (uint8_t *) out_spad : s->acc);
+        if (l_f16) {
+            smallk_axpy_f16_f32_dispatch(K, Q, np, CBh, l_in, s_bits, res_v);
+        } else {
+            smallk_axpy_f32_f32_dispatch(K, Q, np, CBv, l_in, s_bits, res_v);
+        }
     }
 
     if (direct) {
         return;
     }
 
-    // 4. interleave [q][n] rows into [n * Q + q] via gathers (barrier keeps stores above before gathers).
+    // 3. interleave [q][n] rows into [n * Q + q] via gathers (barrier keeps stores above before gathers).
     __asm__ volatile("" ::: "memory");
 
     const HVX_Vector * tab = s->tables->tab;
