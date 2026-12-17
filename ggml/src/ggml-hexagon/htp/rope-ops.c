@@ -622,10 +622,53 @@ static inline void hvx_rope_f32_aa(float * restrict dst, const float * restrict 
 static __attribute__((noinline)) void rope_basic_f32_inplace(const struct htp_rope_context * rctx, uint8_t * src,
                    uint32_t nr, const float * restrict theta_cache) {
     const uint32_t n_offs = rctx->n_offs;
+    const uint32_t ne     = (uint32_t) rctx->n_dims;
+    const size_t   stride = rctx->src0_row_size_aligned;
+
+    if ((n_offs & 31u) == 0u && (ne & 63u) == 0u && ne > 0u) {
+        const HVX_Vector * restrict vt = (const HVX_Vector *) theta_cache;
+        const uint32_t nvec            = ne >> 6;
+        const size_t   off_b           = (size_t) n_offs * sizeof(float);
+
+        for (uint32_t b = 0; b < nvec; b++) {
+            const HVX_Vector vcos = vt[b * 2u + 0u];
+            const HVX_Vector vsin = vt[b * 2u + 1u];
+            uint8_t * p           = src + off_b + (size_t) b * 256u;
+            uint32_t  i           = 0;
+
+            for (; i + 1u < nr; i += 2u) {
+                HVX_Vector * restrict pa = (HVX_Vector *) p;
+                HVX_Vector * restrict pb = (HVX_Vector *) (p + stride);
+                HVX_VectorPair va = Q6_W_vdeal_VVR(pa[1], pa[0], -4);
+                HVX_VectorPair vb = Q6_W_vdeal_VVR(pb[1], pb[0], -4);
+                HVX_Vector qa0, qa1, qb0, qb1;
+                hvx_rope_neox_mul_q(Q6_V_lo_W(va), Q6_V_hi_W(va), vcos, vsin, &qa0, &qa1);
+                hvx_rope_neox_mul_q(Q6_V_lo_W(vb), Q6_V_hi_W(vb), vcos, vsin, &qb0, &qb1);
+                HVX_VectorPair sa = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(qa1), Q6_Vsf_equals_Vqf32(qa0), -4);
+                HVX_VectorPair sb = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(qb1), Q6_Vsf_equals_Vqf32(qb0), -4);
+                pa[0] = Q6_V_lo_W(sa);
+                pa[1] = Q6_V_hi_W(sa);
+                pb[0] = Q6_V_lo_W(sb);
+                pb[1] = Q6_V_hi_W(sb);
+                p += 2u * stride;
+            }
+            if (i < nr) {
+                HVX_Vector * restrict pa = (HVX_Vector *) p;
+                HVX_VectorPair va = Q6_W_vdeal_VVR(pa[1], pa[0], -4);
+                HVX_Vector qa0, qa1;
+                hvx_rope_neox_mul_q(Q6_V_lo_W(va), Q6_V_hi_W(va), vcos, vsin, &qa0, &qa1);
+                HVX_VectorPair sa = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(qa1), Q6_Vsf_equals_Vqf32(qa0), -4);
+                pa[0] = Q6_V_lo_W(sa);
+                pa[1] = Q6_V_hi_W(sa);
+            }
+        }
+        return;
+    }
+
     #pragma unroll(4)
     for (uint32_t i = 0; i < nr; i++) {
-        float * s = (float *) (src + i * rctx->src0_row_size_aligned);
-        hvx_rope_f32_aa(s + n_offs, s + n_offs, rctx->n_dims, theta_cache);
+        float * s = (float *) (src + i * stride);
+        hvx_rope_f32_aa(s + n_offs, s + n_offs, ne, theta_cache);
     }
 }
 
@@ -633,9 +676,85 @@ static __attribute__((noinline)) void rope_neox_f32_inplace(const struct htp_rop
                    uint32_t nr, const float * restrict theta_cache) {
     const uint32_t n_offs = rctx->n_offs;
     const uint32_t ne     = rctx->ne_rot;
+    const size_t   stride = rctx->src0_row_size_aligned;
+
+    if ((n_offs & 31u) == 0u) {
+        const HVX_Vector * restrict vt = (const HVX_Vector *) theta_cache;
+        const size_t off_b             = (size_t) n_offs * sizeof(float);
+
+        if (ne == 128u) {
+            const HVX_Vector vcos0 = vt[0];
+            const HVX_Vector vsin0 = vt[1];
+            const HVX_Vector vcos1 = vt[2];
+            const HVX_Vector vsin1 = vt[3];
+            uint32_t i = 0;
+
+            for (; i + 1u < nr; i += 2u) {
+                HVX_Vector * restrict vp_a = (HVX_Vector *) (src + (size_t) i * stride + off_b);
+                HVX_Vector * restrict vp_b = (HVX_Vector *) (src + (size_t) (i + 1u) * stride + off_b);
+                HVX_Vector oa0, oa1, oa2, oa3, ob0, ob1, ob2, ob3;
+                hvx_rope_neox_mul(vp_a[0], vp_a[2], vcos0, vsin0, &oa0, &oa2);
+                hvx_rope_neox_mul(vp_b[0], vp_b[2], vcos0, vsin0, &ob0, &ob2);
+                hvx_rope_neox_mul(vp_a[1], vp_a[3], vcos1, vsin1, &oa1, &oa3);
+                hvx_rope_neox_mul(vp_b[1], vp_b[3], vcos1, vsin1, &ob1, &ob3);
+                vp_a[0] = oa0;
+                vp_a[2] = oa2;
+                vp_a[1] = oa1;
+                vp_a[3] = oa3;
+                vp_b[0] = ob0;
+                vp_b[2] = ob2;
+                vp_b[1] = ob1;
+                vp_b[3] = ob3;
+            }
+            if (i < nr) {
+                HVX_Vector * restrict vp = (HVX_Vector *) (src + (size_t) i * stride + off_b);
+                HVX_Vector o0, o1, o2, o3;
+                hvx_rope_neox_mul(vp[0], vp[2], vcos0, vsin0, &o0, &o2);
+                hvx_rope_neox_mul(vp[1], vp[3], vcos1, vsin1, &o1, &o3);
+                vp[0] = o0;
+                vp[2] = o2;
+                vp[1] = o1;
+                vp[3] = o3;
+            }
+            return;
+        }
+
+        if ((ne & 63u) == 0u && ne > 0u) {
+            const uint32_t nvec     = ne >> 6;
+            const size_t   half_off = (size_t) nvec * 128u;
+
+            for (uint32_t b = 0; b < nvec; b++) {
+                const HVX_Vector vcos = vt[b * 2u + 0u];
+                const HVX_Vector vsin = vt[b * 2u + 1u];
+                uint8_t * p0          = src + off_b + (size_t) b * 128u;
+                uint8_t * p1          = p0 + half_off;
+                uint32_t  i           = 0;
+
+                for (; i + 1u < nr; i += 2u) {
+                    HVX_Vector oa0, oa1, ob0, ob1;
+                    hvx_rope_neox_mul(*(const HVX_Vector *) p0, *(const HVX_Vector *) p1, vcos, vsin, &oa0, &oa1);
+                    hvx_rope_neox_mul(*(const HVX_Vector *) (p0 + stride), *(const HVX_Vector *) (p1 + stride), vcos, vsin, &ob0, &ob1);
+                    *(HVX_Vector *) p0            = oa0;
+                    *(HVX_Vector *) p1            = oa1;
+                    *(HVX_Vector *) (p0 + stride) = ob0;
+                    *(HVX_Vector *) (p1 + stride) = ob1;
+                    p0 += 2u * stride;
+                    p1 += 2u * stride;
+                }
+                if (i < nr) {
+                    HVX_Vector o0, o1;
+                    hvx_rope_neox_mul(*(const HVX_Vector *) p0, *(const HVX_Vector *) p1, vcos, vsin, &o0, &o1);
+                    *(HVX_Vector *) p0 = o0;
+                    *(HVX_Vector *) p1 = o1;
+                }
+            }
+            return;
+        }
+    }
+
     #pragma unroll(4)
     for (uint32_t i = 0; i < nr; i++) {
-        float * s = (float *) (src + i * rctx->src0_row_size_aligned);
+        float * s = (float *) (src + i * stride);
         hvx_rope_neox_f32_aa(s + n_offs, s + n_offs, ne, theta_cache);
     }
 }
