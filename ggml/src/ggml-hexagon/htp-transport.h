@@ -1,0 +1,112 @@
+#pragma once
+
+// Modular host transport layer for Qualcomm discrete/external Hexagon NPUs
+// (PCIe/MHI channel rings, 64-bit scatter-gather DMA descriptors, doorbells,
+// completion queue polling, AER link recovery, and loopback simulation).
+
+#include "htp-ext-npu.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <vector>
+
+enum htp_transport_kind {
+    HTP_TRANSPORT_LOCAL_FASTRPC     = 0,
+    HTP_TRANSPORT_PCIE_MHI_LOOPBACK = 1,
+    HTP_TRANSPORT_PCIE_MHI_DEVICE   = 2,
+};
+
+enum htp_mhi_channel_id {
+    HTP_MHI_CH_CTRL_TX        = 0,
+    HTP_MHI_CH_CTRL_RX        = 1,
+    HTP_MHI_CH_DMA_H2D        = 2,
+    HTP_MHI_CH_DMA_D2H        = 3,
+    HTP_MHI_CH_OPBATCH_TX     = 4,
+    HTP_MHI_CH_OPBATCH_RX     = 5,
+    HTP_MHI_CH_P2P_COLLECTIVE = 6,
+};
+
+enum htp_link_state {
+    HTP_LINK_DOWN       = 0,
+    HTP_LINK_UP         = 1,
+    HTP_LINK_AER_FAULT  = 2,
+    HTP_LINK_RECOVERING = 3,
+};
+
+struct htp_transport_endpoint {
+    uint32_t           endpoint_id    = 0;
+    htp_transport_kind kind           = HTP_TRANSPORT_PCIE_MHI_LOOPBACK;
+    std::string        pcie_bdf;      // e.g. "0000:01:00.0"
+    std::string        mhi_dev_path;  // e.g. "/dev/mhi_cdsp0"
+    uint32_t           ring_depth     = 128;
+    uint32_t           max_sg_entries = 32;
+    htp_ext_npu_caps   caps;
+};
+
+struct htp_mhi_sg_desc {
+    void *   host_ptr      = nullptr;
+    uint64_t dev_vram_addr = 0;
+    size_t   nbytes        = 0;
+    uint32_t flags         = 0;
+};
+
+struct htp_mhi_cq_entry {
+    uint64_t           seq_id            = 0;
+    htp_mhi_channel_id channel           = HTP_MHI_CH_CTRL_TX;
+    int32_t            status            = 0; // 0 = OK, < 0 = error
+    size_t             bytes_transferred = 0;
+    double             est_latency_us    = 0.0;
+};
+
+struct htp_mhi_transport_stats {
+    uint64_t n_doorbells       = 0;
+    uint64_t n_sg_submissions  = 0;
+    uint64_t n_sg_descriptors  = 0;
+    uint64_t n_opbatch_msgs    = 0;
+    uint64_t n_cq_completions  = 0;
+    uint64_t n_rejected_fault  = 0;
+    uint64_t n_rejected_full   = 0;
+    uint64_t n_link_recoveries = 0;
+    uint64_t total_h2d_bytes   = 0;
+    uint64_t total_d2h_bytes   = 0;
+};
+
+// Enumerate discrete PCIe/MHI remote-CDSP endpoints using GGML_HEXAGON_EXT_NPU_SIM or spec
+std::vector<htp_transport_endpoint> htp_transport_enumerate(const char * spec = nullptr);
+
+class htp_mhi_transport_session {
+public:
+    htp_mhi_transport_session(
+        const htp_transport_endpoint & ep,
+        htp_ext_loopback_device *      loopback_dev);
+
+    const htp_transport_endpoint &  endpoint()   const { return ep_; }
+    htp_link_state                  link_state() const { return link_state_; }
+    size_t                          cq_pending() const { return cq_.size(); }
+    const htp_mhi_transport_stats & stats()      const { return stats_; }
+
+    // Submit a scatter-gather DMA transfer (H2D when is_h2d=true, else D2H).
+    // Returns > 0 sequence id on success, 0 on fail-closed rejection (AER fault, full CQ, invalid args).
+    uint64_t submit_sg_dma(const htp_mhi_sg_desc * descs, size_t n_descs, bool is_h2d);
+
+    // Submit a coalesced mega-OPBATCH command over the MHI control/opbatch channel.
+    uint64_t submit_opbatch_msg(uint32_t n_ops, uint64_t est_dsp_us);
+
+    // Poll up to max_entries completion queue entries.
+    size_t poll_cq(htp_mhi_cq_entry * out, size_t max_entries);
+    size_t drain_cq();
+
+    // Inject PCIe Advanced Error Reporting (AER) link fault and recover MHI channel rings.
+    void inject_aer_fault();
+    bool recover_link();
+
+private:
+    htp_transport_endpoint       ep_;
+    htp_ext_loopback_device *    dev_        = nullptr;
+    htp_link_state               link_state_ = HTP_LINK_UP;
+    uint64_t                     next_seq_   = 1;
+    std::deque<htp_mhi_cq_entry> cq_;
+    htp_mhi_transport_stats      stats_;
+};

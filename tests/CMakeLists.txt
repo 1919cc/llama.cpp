@@ -457,6 +457,6 @@ if (TARGET gguf-model-data)
 endif()
 
 if (GGML_HEXAGON)
-    llama_build_and_test(test-hexagon-ext-npu.cpp ../ggml/src/ggml-hexagon/htp-ext-npu.cpp LABEL "main behavior backend" LINK ggml)
+    llama_build_and_test(test-hexagon-ext-npu.cpp ../ggml/src/ggml-hexagon/htp-ext-npu.cpp ../ggml/src/ggml-hexagon/htp-transport.cpp LABEL "main behavior backend" LINK ggml)
     target_include_directories(test-hexagon-ext-npu PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src/ggml-hexagon)
 endif()

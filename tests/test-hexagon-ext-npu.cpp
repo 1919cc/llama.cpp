@@ -1,4 +1,5 @@
 #include "htp-ext-npu.h"
+#include "htp-transport.h"
 
 #include <cmath>
 #include <cstdio>
@@ -585,6 +586,113 @@ static int test_thermal_power_governor() {
     return 0;
 }
 
+static int test_mhi_transport_sg_dma_and_opbatch() {
+    const auto eps = htp_transport_enumerate("ai250:2");
+    CHECK(eps.size() == 2);
+    CHECK(eps[0].pcie_bdf == "0000:01:00.0");
+    CHECK(eps[1].pcie_bdf == "0000:02:00.0");
+    CHECK(eps[0].mhi_dev_path == "/dev/mhi_cdsp0");
+    CHECK(eps[1].mhi_dev_path == "/dev/mhi_cdsp1");
+    CHECK(eps[0].kind == HTP_TRANSPORT_PCIE_MHI_LOOPBACK);
+
+    htp_ext_loopback_device dev(eps[0].caps);
+    htp_transport_endpoint ep = eps[0];
+    ep.ring_depth = 4; // tight ring to exercise backpressure
+    htp_mhi_transport_session sess(ep, &dev);
+    CHECK(sess.link_state() == HTP_LINK_UP);
+
+    // 3-segment scatter-gather DMA above 4 GB discrete VRAM base
+    const uint64_t a0 = dev.alloc_device(4096);
+    const uint64_t a1 = dev.alloc_device(4096);
+    const uint64_t a2 = dev.alloc_device(4096);
+    CHECK(a0 >= (1ull << 32) && a1 > a0 && a2 > a1);
+
+    std::vector<uint8_t> s0(2048), s1(1536), s2(1024);
+    for (size_t i = 0; i < s0.size(); ++i) s0[i] = (uint8_t) (i * 3u + 1u);
+    for (size_t i = 0; i < s1.size(); ++i) s1[i] = (uint8_t) (i * 5u + 7u);
+    for (size_t i = 0; i < s2.size(); ++i) s2[i] = (uint8_t) (i * 7u + 13u);
+
+    htp_mhi_sg_desc h2d[3] = {
+        { s0.data(), a0, s0.size(), 0 },
+        { s1.data(), a1, s1.size(), 0 },
+        { s2.data(), a2, s2.size(), 0 },
+    };
+    const uint64_t seq1 = sess.submit_sg_dma(h2d, 3, true);
+    CHECK(seq1 == 1);
+
+    const uint64_t seq2 = sess.submit_opbatch_msg(256, 420);
+    CHECK(seq2 == 2);
+
+    std::vector<uint8_t> d0(2048, 0), d1(1536, 0), d2(1024, 0);
+    htp_mhi_sg_desc d2h[3] = {
+        { d0.data(), a0, d0.size(), 0 },
+        { d1.data(), a1, d1.size(), 0 },
+        { d2.data(), a2, d2.size(), 0 },
+    };
+    const uint64_t seq3 = sess.submit_sg_dma(d2h, 3, false);
+    CHECK(seq3 == 3);
+    CHECK(std::memcmp(s0.data(), d0.data(), s0.size()) == 0);
+    CHECK(std::memcmp(s1.data(), d1.data(), s1.size()) == 0);
+    CHECK(std::memcmp(s2.data(), d2.data(), s2.size()) == 0);
+
+    // Fill 4th ring slot and verify 5th submission fails closed with n_rejected_full
+    CHECK(sess.submit_opbatch_msg(64, 100) == 4);
+    CHECK(sess.submit_opbatch_msg(64, 100) == 0);
+    CHECK(sess.stats().n_rejected_full == 1);
+    CHECK(sess.cq_pending() == 4);
+
+    htp_mhi_cq_entry cqes[4];
+    CHECK(sess.poll_cq(cqes, 4) == 4);
+    CHECK(cqes[0].seq_id == 1 && cqes[0].channel == HTP_MHI_CH_DMA_H2D && cqes[0].bytes_transferred == 4608);
+    CHECK(cqes[1].seq_id == 2 && cqes[1].channel == HTP_MHI_CH_OPBATCH_TX);
+    CHECK(cqes[2].seq_id == 3 && cqes[2].channel == HTP_MHI_CH_DMA_D2H && cqes[2].bytes_transferred == 4608);
+    CHECK(cqes[3].seq_id == 4 && cqes[3].status == 0);
+    CHECK(sess.cq_pending() == 0);
+    CHECK(sess.stats().n_doorbells == 4);
+    CHECK(sess.stats().n_sg_descriptors == 6);
+    CHECK(sess.stats().total_h2d_bytes == 4608);
+    CHECK(sess.stats().total_d2h_bytes == 4608);
+
+    dev.free_device(a0);
+    dev.free_device(a1);
+    dev.free_device(a2);
+    return 0;
+}
+
+static int test_mhi_transport_aer_fault_recovery() {
+    const auto eps = htp_transport_enumerate("companion:1");
+    CHECK(eps.size() == 1);
+    htp_ext_loopback_device dev(eps[0].caps);
+    htp_mhi_transport_session sess(eps[0], &dev);
+
+    const uint64_t addr = dev.alloc_device(1024);
+    CHECK(addr != 0);
+    std::vector<uint8_t> src(512, 0xA5);
+    std::vector<uint8_t> dst(512, 0x00);
+    htp_mhi_sg_desc desc = { src.data(), addr, src.size(), 0 };
+
+    // Inject PCIe AER link fault: all submissions must fail closed
+    sess.inject_aer_fault();
+    CHECK(sess.link_state() == HTP_LINK_AER_FAULT);
+    CHECK(sess.submit_sg_dma(&desc, 1, true) == 0);
+    CHECK(sess.submit_opbatch_msg(32, 50) == 0);
+    CHECK(sess.stats().n_rejected_fault == 2);
+
+    // Recover link and verify clean post-recovery roundtrip
+    CHECK(sess.recover_link());
+    CHECK(sess.link_state() == HTP_LINK_UP);
+    CHECK(sess.stats().n_link_recoveries == 1);
+
+    CHECK(sess.submit_sg_dma(&desc, 1, true) > 0);
+    htp_mhi_sg_desc rdesc = { dst.data(), addr, dst.size(), 0 };
+    CHECK(sess.submit_sg_dma(&rdesc, 1, false) > 0);
+    CHECK(std::memcmp(src.data(), dst.data(), src.size()) == 0);
+    CHECK(sess.drain_cq() == 2);
+
+    dev.free_device(addr);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -600,6 +708,8 @@ int main() {
     if (test_soc_draft_enpu_spec_coordinator() != 0) return 1;
     if (test_2d_tp_pp_mesh_planner() != 0) return 1;
     if (test_thermal_power_governor() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 14 SUITES PASSED\n");
+    if (test_mhi_transport_sg_dma_and_opbatch() != 0) return 1;
+    if (test_mhi_transport_aer_fault_recovery() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 16 SUITES PASSED\n");
     return 0;
 }
