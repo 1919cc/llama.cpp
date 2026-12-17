@@ -148,18 +148,35 @@ struct moe_cache_lru {
     int32_t key_layer (int32_t key) const { return key / n_expert; }
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
-    // for a CRF >= 1, as after use(): log2 is >= 0 and the cast is the floor
+    // for a CRF >= 1, as after use(): exact floor(log2(x)) via IEEE-754 exponent extraction
     static int class_of_crf(float x) {
-        return std::min(n_class - 1, (int) std::log2(x));
+        uint32_t u;
+        memcpy(&u, &x, sizeof(u));
+        const int exp = (int) ((u >> 23) & 0xffu) - 127;
+        return std::min(n_class - 1, std::max(0, exp));
     }
 
     int class_of(int32_t key) const {
         return class_of_crf(crf[key]);
     }
 
+    static const std::array<float, n_decay> & decay_lut() {
+        static const std::array<float, n_decay> lut = []() {
+            std::array<float, n_decay> t;
+            for (int d = 0; d < n_decay; ++d) {
+                t[d] = std::exp2(-d / crf_half_life);
+            }
+            return t;
+        }();
+        return lut;
+    }
+
     // the decay of a CRF after d tokens
     static float decay(int64_t d) {
-        return std::exp2(-d/crf_half_life);
+        if ((uint64_t) d < (uint64_t) n_decay) {
+            return decay_lut()[d];
+        }
+        return std::exp2(-d / crf_half_life);
     }
 
     // an unused key gets 1 because crf[key] is 0 prior to first use
@@ -225,8 +242,11 @@ struct moe_cache_lru {
             if (key < 0) {
                 return s; // unused slot
             }
+            static constexpr double inv_pow2[n_class] = {
+                1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125,
+            };
             const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
+            const double  score = (double) age * inv_pow2[c]; // age/2^class
             if (score > res_score) {
                 res       = s;
                 res_score = score;
