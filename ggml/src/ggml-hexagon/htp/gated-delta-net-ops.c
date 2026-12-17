@@ -1471,7 +1471,7 @@ static __attribute__((noinline)) void gdn_step_scalar_final_f32_128(
     }
 }
 
-static __attribute__((noinline)) void gdn_step_scalar_f32(
+static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
     const struct htp_gdn_context * gctx,
     float * restrict s_work,
     void * restrict attn_out,
@@ -1503,11 +1503,6 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
 
     if (!has_memory) {
         if (!k_next) {
-            if (S_v == 128 && hex_is_aligned(s_work, 128)) {
-                gdn_step_scalar_f32_128(s_work, out_buf, vk, vq, v_buf, vgate, vbeta, vscale);
-                gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
-                return;
-            }
             uint32_t j = 0;
             for (; j + 8 <= S_v; j += 8) {
                 float * row0 = s_work + (j + 0) * S_v;
@@ -1554,48 +1549,37 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
             return;
         }
 
-        // Token 0 of multi-token tile: read-only Pass 1 to seed mem_buf
-        if (S_v == 128 && hex_is_aligned(s_work, 128)) {
-            gdn_dot_f32_128(s_work, mem_buf, vk);
-        } else {
-            uint32_t j = 0;
-            for (; j + 8 <= S_v; j += 8) {
-                float * row0 = s_work + (j + 0) * S_v;
-                float * row1 = s_work + (j + 1) * S_v;
-                float * row2 = s_work + (j + 2) * S_v;
-                float * row3 = s_work + (j + 3) * S_v;
-                float * row4 = s_work + (j + 4) * S_v;
-                float * row5 = s_work + (j + 5) * S_v;
-                float * row6 = s_work + (j + 6) * S_v;
-                float * row7 = s_work + (j + 7) * S_v;
+        uint32_t j = 0;
+        for (; j + 8 <= S_v; j += 8) {
+            float * row0 = s_work + (j + 0) * S_v;
+            float * row1 = s_work + (j + 1) * S_v;
+            float * row2 = s_work + (j + 2) * S_v;
+            float * row3 = s_work + (j + 3) * S_v;
+            float * row4 = s_work + (j + 4) * S_v;
+            float * row5 = s_work + (j + 5) * S_v;
+            float * row6 = s_work + (j + 6) * S_v;
+            float * row7 = s_work + (j + 7) * S_v;
 
-                HVX_Vector vmem = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
-                hvx_vec_store_u(mem_buf + j, 8 * sizeof(float), vmem);
-            }
-            for (; j + 4 <= S_v; j += 4) {
-                float * row0 = s_work + (j + 0) * S_v;
-                float * row1 = s_work + (j + 1) * S_v;
-                float * row2 = s_work + (j + 2) * S_v;
-                float * row3 = s_work + (j + 3) * S_v;
+            HVX_Vector vmem = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
+            hvx_vec_store_u(mem_buf + j, 8 * sizeof(float), vmem);
+        }
+        for (; j + 4 <= S_v; j += 4) {
+            float * row0 = s_work + (j + 0) * S_v;
+            float * row1 = s_work + (j + 1) * S_v;
+            float * row2 = s_work + (j + 2) * S_v;
+            float * row3 = s_work + (j + 3) * S_v;
 
-                HVX_Vector vmem = gdn_dot4_f32(row0, row1, row2, row3, vk, S_v);
-                hvx_vec_store_u(mem_buf + j, 4 * sizeof(float), vmem);
-            }
-            for (; j < S_v; ++j) {
-                HVX_Vector vmem = gdn_dot_f32(s_work + j * S_v, vk, S_v);
-                hvx_vec_store_u(mem_buf + j, sizeof(float), vmem);
-            }
+            HVX_Vector vmem = gdn_dot4_f32(row0, row1, row2, row3, vk, S_v);
+            hvx_vec_store_u(mem_buf + j, 4 * sizeof(float), vmem);
+        }
+        for (; j < S_v; ++j) {
+            HVX_Vector vmem = gdn_dot_f32(s_work + j * S_v, vk, S_v);
+            hvx_vec_store_u(mem_buf + j, sizeof(float), vmem);
         }
     }
 
     if (k_next) {
         gctx->load_k(vk_next, k_next, S_v);
-
-        if (S_v == 128 && hex_is_aligned(s_work, 128)) {
-            gdn_step_scalar_dual_f32_128(s_work, out_buf, mem_buf, vk, vq, vk_next, v_buf, vgate, vbeta, vscale);
-            gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
-            return;
-        }
 
         uint32_t j = 0;
         for (; j + 4 <= S_v; j += 4) {
@@ -1623,11 +1607,6 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
             hvx_vec_store_u(mem_buf + j, sizeof(float), Q6_V_hi_W(vp));
         }
     } else {
-        if (S_v == 128 && hex_is_aligned(s_work, 128)) {
-            gdn_step_scalar_final_f32_128(s_work, out_buf, mem_buf, vk, vq, v_buf, vgate, vbeta, vscale);
-            gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
-            return;
-        }
         uint32_t j = 0;
         for (; j + 4 <= S_v; j += 4) {
             float * row0 = s_work + (j + 0) * S_v;
@@ -1653,6 +1632,61 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
     }
 
     gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
+}
+
+static __attribute__((noinline)) void gdn_step_scalar_f32(
+    const struct htp_gdn_context * gctx,
+    float * restrict s_work,
+    void * restrict attn_out,
+    const void * restrict q_t,
+    const void * restrict k_t,
+    const void * restrict v_t,
+    const float * restrict g_t,
+    const float * restrict beta_t,
+    HVX_Vector * restrict vtcm_scratch,
+    float scale,
+    uint32_t S_v,
+    const void * restrict k_next,
+    bool has_memory
+) {
+    // Outline S_v != 128 loops so aligned S_v == 128 decode avoids HVX prologue/epilogue spills.
+    if (S_v != 128 || !hex_is_aligned(s_work, 128)) {
+        gdn_step_scalar_f32_generic(gctx, s_work, attn_out, q_t, k_t, v_t, g_t, beta_t, vtcm_scratch, scale, S_v, k_next, has_memory);
+        return;
+    }
+
+    HVX_Vector * restrict vq      = vtcm_scratch + 0;
+    HVX_Vector * restrict vk      = vtcm_scratch + 4;
+    HVX_Vector * restrict vk_next = vtcm_scratch + 8;
+    float * restrict v_buf        = (float *) (vtcm_scratch + 12);
+    float * restrict out_buf      = (float *) (vtcm_scratch + 16);
+    float * restrict mem_buf      = (float *) (vtcm_scratch + 20);
+
+    gctx->load_q(vq, q_t, 128);
+    gctx->load_k(vk, k_t, 128);
+    gctx->load_v((HVX_Vector *) v_buf, v_t, 128);
+
+    const HVX_Vector vgate  = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t)));
+    const HVX_Vector vbeta  = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
+    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+
+    if (!has_memory) {
+        if (!k_next) {
+            gdn_step_scalar_f32_128(s_work, out_buf, vk, vq, v_buf, vgate, vbeta, vscale);
+            gctx->store_out(attn_out, (const HVX_Vector *) out_buf, 128);
+            return;
+        }
+        gdn_dot_f32_128(s_work, mem_buf, vk);
+    }
+
+    if (k_next) {
+        gctx->load_k(vk_next, k_next, 128);
+        gdn_step_scalar_dual_f32_128(s_work, out_buf, mem_buf, vk, vq, vk_next, v_buf, vgate, vbeta, vscale);
+    } else {
+        gdn_step_scalar_final_f32_128(s_work, out_buf, mem_buf, vk, vq, v_buf, vgate, vbeta, vscale);
+    }
+
+    gctx->store_out(attn_out, (const HVX_Vector *) out_buf, 128);
 }
 
 static inline uint32_t gdn_read_seq_idx(const void * ids_data, uint32_t ids_type, uint32_t iv3) {
