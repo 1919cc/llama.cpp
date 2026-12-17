@@ -1690,32 +1690,62 @@ static ggml_tensor tq_as_q2_0(const ggml_tensor * t) {
     return r;
 }
 
+static inline void repack_tq_codes_to_tile(const uint8_t * c, ggml_fp16_t d, uint8_t * tile, int row) {
+    // Pack 64 unpacked 2-bit codes (0..2) directly into 4 x 128B HVX tile planes without intermediate Q2_0 staging.
+    for (int p = 0; p < 4; ++p) {
+        uint32_t w0, w1, w2, w3;
+        memcpy(&w0, c + 16 * p +  0, sizeof(w0));
+        memcpy(&w1, c + 16 * p +  4, sizeof(w1));
+        memcpy(&w2, c + 16 * p +  8, sizeof(w2));
+        memcpy(&w3, c + 16 * p + 12, sizeof(w3));
+        const uint32_t packed = w0 | (w1 << 2) | (w2 << 4) | (w3 << 6);
+        memcpy(tile + p * 128 + 4 * row, &packed, sizeof(packed));
+    }
+    memcpy(tile + 512 + 2 * row, &d, sizeof(d));
+}
+
 template <typename BlockT, int QkBlock = QK_K>
 static void repack_tq_tiled(ggml_tensor * t, const void * data, size_t size) {
+    GGML_ASSERT(t->ne[0] % QkBlock == 0);
     GGML_ASSERT(size == ggml_nbytes(t));
 
-    const int            n_sub = QkBlock / QK2_0;
-    const int64_t        nb    = size / sizeof(BlockT);
-    const BlockT *       src   = (const BlockT *) data;
-    std::vector<block_q2_0> q2(nb * n_sub);
+    const int      n_sub             = QkBlock / QK2_0;
+    const int64_t  tq_blocks_per_row = t->ne[0] / QkBlock;
+    const int64_t  n_weight_tiles    = tq_blocks_per_row * n_sub;
+    const int64_t  n_col_tiles       = hex_round_up(t->ne[1], 32) / 32;
+    const size_t   matrix_size       = (size_t) n_col_tiles * n_weight_tiles * HTP_TENSOR_TILE_SIZE_Q2_0;
+    const size_t   ct_bytes          = (size_t) n_weight_tiles * HTP_TENSOR_TILE_SIZE_Q2_0;
+    const BlockT * src               = (const BlockT *) data;
 
-    repack_parallel_for_ct(size, (int) nb, [&](int ib0, int ib1) {
-        uint8_t codes[QkBlock];
-        for (int ib = ib0; ib < ib1; ib++) {
-            tq_block_decode(src[ib], codes);
-            for (int is = 0; is < n_sub; is++) {
-                block_q2_0 &    b = q2[(size_t) ib * n_sub + is];
-                const uint8_t * c = codes + is * QK2_0;
-                b.d = src[ib].d;
-                for (int i = 0; i < QK2_0 / 4; i++) {
-                    b.qs[i] = c[4*i] | (c[4*i + 1] << 2) | (c[4*i + 2] << 4) | (c[4*i + 3] << 6);
+    for (int64_t slice = 0; slice < t->ne[2] * t->ne[3]; ++slice) {
+        const BlockT * src_slice = src + slice * t->ne[1] * tq_blocks_per_row;
+        uint8_t *      dst_slice = (uint8_t *) t->data + slice * matrix_size;
+
+        repack_parallel_for_ct(matrix_size, (int) n_col_tiles, [&](int ct0, int ct1) {
+            uint8_t codes[QkBlock];
+            for (int ct = ct0; ct < ct1; ++ct) {
+                const int64_t r0         = (int64_t) ct * 32;
+                const int     rows_in_ct = (int) (std::min)((int64_t) 32, t->ne[1] - r0);
+                uint8_t *     ct_dst     = dst_slice + (size_t) ct * ct_bytes;
+
+                if (rows_in_ct < 32 || HTP_TENSOR_TILE_SIZE_Q2_0 != 576) {
+                    memset(ct_dst, 0, ct_bytes);
+                }
+
+                for (int64_t bk = 0; bk < tq_blocks_per_row; ++bk) {
+                    uint8_t * tile_base = ct_dst + (size_t) bk * n_sub * HTP_TENSOR_TILE_SIZE_Q2_0;
+                    for (int row = 0; row < rows_in_ct; ++row) {
+                        const BlockT & blk = src_slice[(r0 + row) * tq_blocks_per_row + bk];
+                        tq_block_decode(blk, codes);
+                        for (int is = 0; is < n_sub; ++is) {
+                            repack_tq_codes_to_tile(codes + is * QK2_0, blk.d,
+                                                    tile_base + (size_t) is * HTP_TENSOR_TILE_SIZE_Q2_0, row);
+                        }
+                    }
                 }
             }
-        }
-    });
-
-    ggml_tensor t_q2 = tq_as_q2_0(t);
-    repack_q2_0_tiled(&t_q2, q2.data(), 0, q2.size() * sizeof(block_q2_0));
+        });
+    }
 }
 
 template <typename BlockT, int QkBlock = QK_K>
