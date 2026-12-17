@@ -308,3 +308,52 @@ htp_ext_disagg_plan htp_ext_plan_disagg(
     const htp_ext_npu_caps & local_caps,
     const htp_ext_npu_caps & ext_caps,
     const htp_ext_workload_desc & wl);
+
+// HAWK-inspired layer-wise compressed KV handoff ring for disaggregated prefill/decode
+struct htp_ext_kv_handoff_stats {
+    uint64_t n_layers_transferred = 0;
+    uint64_t raw_kv_bytes         = 0;
+    uint64_t wire_kv_bytes        = 0;
+    double   est_serial_ms        = 0.0;
+    double   est_overlapped_ms    = 0.0;
+};
+
+class htp_ext_kv_handoff_ring {
+public:
+    htp_ext_kv_handoff_ring(
+        htp_ext_loopback_device & prefill_dev,
+        htp_ext_loopback_device & decode_dev,
+        size_t max_kv_elems_per_layer,
+        htp_ext_comp_mode k_comp,
+        htp_ext_comp_mode v_comp);
+    ~htp_ext_kv_handoff_ring();
+
+    htp_ext_kv_handoff_ring(const htp_ext_kv_handoff_ring &) = delete;
+    htp_ext_kv_handoff_ring & operator=(const htp_ext_kv_handoff_ring &) = delete;
+
+    bool is_ready() const {
+        return pre_k_[0] != 0 && pre_k_[1] != 0 && pre_v_[0] != 0 && pre_v_[1] != 0 &&
+               dec_k_[0] != 0 && dec_k_[1] != 0 && dec_v_[0] != 0 && dec_v_[1] != 0;
+    }
+
+    bool stream_layers(
+        const std::vector<std::vector<float>> & src_k,
+        const std::vector<std::vector<float>> & src_v,
+        std::vector<std::vector<float>> & dst_k,
+        std::vector<std::vector<float>> & dst_v,
+        double est_prefill_layer_ms);
+
+    const htp_ext_kv_handoff_stats & stats() const { return stats_; }
+
+private:
+    htp_ext_loopback_device & prefill_dev_;
+    htp_ext_loopback_device & decode_dev_;
+    size_t                    max_elems_ = 0;
+    htp_ext_comp_mode         k_comp_    = HTP_EXT_COMP_Q8_0;
+    htp_ext_comp_mode         v_comp_    = HTP_EXT_COMP_Q8_0;
+    uint64_t                  pre_k_[2]  = { 0, 0 };
+    uint64_t                  pre_v_[2]  = { 0, 0 };
+    uint64_t                  dec_k_[2]  = { 0, 0 };
+    uint64_t                  dec_v_[2]  = { 0, 0 };
+    htp_ext_kv_handoff_stats  stats_;
+};

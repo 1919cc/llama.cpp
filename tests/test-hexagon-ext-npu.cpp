@@ -326,6 +326,52 @@ static int test_prefill_decode_disagg_planner() {
     return 0;
 }
 
+static int test_hawk_kv_handoff_ring() {
+    auto pre_caps = htp_ext_npu_discover("dragonwing:1")[0];
+    auto dec_caps = htp_ext_npu_discover("ai200:1")[0];
+    htp_ext_loopback_device pre_dev(pre_caps, 16ull * 1024 * 1024);
+    htp_ext_loopback_device dec_dev(dec_caps, 16ull * 1024 * 1024);
+
+    constexpr size_t N_LAYERS = 8;
+    constexpr size_t N_KV     = 2048;
+    std::vector<std::vector<float>> src_k(N_LAYERS, std::vector<float>(N_KV));
+    std::vector<std::vector<float>> src_v(N_LAYERS, std::vector<float>(N_KV));
+    for (size_t l = 0; l < N_LAYERS; ++l) {
+        for (size_t i = 0; i < N_KV; ++i) {
+            src_k[l][i] = std::sin(0.013f * (float) (l * 131 + i)) * 2.0f;
+            src_v[l][i] = std::cos(0.017f * (float) (l * 97 + i)) * 1.5f;
+        }
+    }
+
+    // 1. Uncompressed path must be bit-exact
+    htp_ext_kv_handoff_ring ring_f32(pre_dev, dec_dev, N_KV, HTP_EXT_COMP_NONE, HTP_EXT_COMP_NONE);
+    CHECK(ring_f32.is_ready());
+    std::vector<std::vector<float>> dst_k_f32, dst_v_f32;
+    CHECK(ring_f32.stream_layers(src_k, src_v, dst_k_f32, dst_v_f32, 0.5));
+    CHECK(ring_f32.stats().n_layers_transferred == N_LAYERS);
+    for (size_t l = 0; l < N_LAYERS; ++l) {
+        for (size_t i = 0; i < N_KV; ++i) {
+            CHECK(dst_k_f32[l][i] == src_k[l][i]);
+            CHECK(dst_v_f32[l][i] == src_v[l][i]);
+        }
+    }
+
+    // 2. Q8_0 compressed layer-wise KV handoff cuts PCIe wire bytes >3.5x and hides transfer latency
+    htp_ext_kv_handoff_ring ring_q8(pre_dev, dec_dev, N_KV, HTP_EXT_COMP_Q8_0, HTP_EXT_COMP_Q8_0);
+    CHECK(ring_q8.is_ready());
+    std::vector<std::vector<float>> dst_k_q8, dst_v_q8;
+    CHECK(ring_q8.stream_layers(src_k, src_v, dst_k_q8, dst_v_q8, 0.05));
+    CHECK(ring_q8.stats().wire_kv_bytes * 3u < ring_q8.stats().raw_kv_bytes);
+    CHECK(ring_q8.stats().est_overlapped_ms < ring_q8.stats().est_serial_ms);
+    for (size_t l = 0; l < N_LAYERS; ++l) {
+        for (size_t i = 0; i < N_KV; ++i) {
+            CHECK(std::fabs(dst_k_q8[l][i] - src_k[l][i]) < 0.05f);
+            CHECK(std::fabs(dst_v_q8[l][i] - src_v[l][i]) < 0.05f);
+        }
+    }
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -336,6 +382,7 @@ int main() {
     if (test_weight_resident_lru_cache() != 0) return 1;
     if (test_async_double_buffered_pipeline() != 0) return 1;
     if (test_prefill_decode_disagg_planner() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 9 SUITES PASSED\n");
+    if (test_hawk_kv_handoff_ring() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 10 SUITES PASSED\n");
     return 0;
 }

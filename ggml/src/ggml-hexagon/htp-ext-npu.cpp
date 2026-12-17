@@ -1121,3 +1121,108 @@ htp_ext_disagg_plan htp_ext_plan_disagg(
     }
     return best;
 }
+
+htp_ext_kv_handoff_ring::htp_ext_kv_handoff_ring(
+    htp_ext_loopback_device & prefill_dev,
+    htp_ext_loopback_device & decode_dev,
+    size_t max_kv_elems_per_layer,
+    htp_ext_comp_mode k_comp,
+    htp_ext_comp_mode v_comp)
+    : prefill_dev_(prefill_dev), decode_dev_(decode_dev), max_elems_(max_kv_elems_per_layer), k_comp_(k_comp), v_comp_(v_comp) {
+    const size_t bytes = max_kv_elems_per_layer * sizeof(float);
+    for (int s = 0; s < 2; ++s) {
+        pre_k_[s] = prefill_dev_.alloc_device(bytes, 128, HTP_EXT_MEM_SCRATCH);
+        pre_v_[s] = prefill_dev_.alloc_device(bytes, 128, HTP_EXT_MEM_SCRATCH);
+        dec_k_[s] = decode_dev_.alloc_device(bytes, 128, HTP_EXT_MEM_SCRATCH);
+        dec_v_[s] = decode_dev_.alloc_device(bytes, 128, HTP_EXT_MEM_SCRATCH);
+    }
+}
+
+htp_ext_kv_handoff_ring::~htp_ext_kv_handoff_ring() {
+    for (int s = 0; s < 2; ++s) {
+        if (pre_k_[s] != 0) prefill_dev_.free_device(pre_k_[s]);
+        if (pre_v_[s] != 0) prefill_dev_.free_device(pre_v_[s]);
+        if (dec_k_[s] != 0) decode_dev_.free_device(dec_k_[s]);
+        if (dec_v_[s] != 0) decode_dev_.free_device(dec_v_[s]);
+    }
+}
+
+bool htp_ext_kv_handoff_ring::stream_layers(
+    const std::vector<std::vector<float>> & src_k,
+    const std::vector<std::vector<float>> & src_v,
+    std::vector<std::vector<float>> & dst_k,
+    std::vector<std::vector<float>> & dst_v,
+    double est_prefill_layer_ms) {
+    const size_t n_layers = src_k.size();
+    if (!is_ready() || n_layers == 0 || src_v.size() != n_layers) {
+        return false;
+    }
+
+    dst_k.resize(n_layers);
+    dst_v.resize(n_layers);
+
+    std::vector<float> host_k;
+    std::vector<float> host_v;
+
+    const double bw_gbps = (std::min)(
+        prefill_dev_.caps().link_bw_gbps > 0.0 ? prefill_dev_.caps().link_bw_gbps : 16.0,
+        decode_dev_.caps().link_bw_gbps  > 0.0 ? decode_dev_.caps().link_bw_gbps  : 16.0);
+    const double rtt_ms = ((std::max)(prefill_dev_.caps().link_rtt_us, decode_dev_.caps().link_rtt_us)) * 1e-3;
+
+    double total_xfer_ms = 0.0;
+    double overlapped_ms = est_prefill_layer_ms;
+
+    for (size_t l = 0; l < n_layers; ++l) {
+        const size_t nk = src_k[l].size();
+        const size_t nv = src_v[l].size();
+        if (nk == 0 || nv == 0 || nk > max_elems_ || nv > max_elems_) {
+            return false;
+        }
+        const int s = (int) (l & 1u);
+        host_k.resize(nk);
+        host_v.resize(nv);
+        dst_k[l].resize(nk);
+        dst_v[l].resize(nv);
+
+        // Stage prefill KV on source card, transfer compressed over PCIe ring to decode device
+        const uint64_t t_pk = prefill_dev_.submit_h2d_f32(pre_k_[s], src_k[l].data(), nk, HTP_EXT_COMP_NONE);
+        const uint64_t t_pv = prefill_dev_.submit_h2d_f32(pre_v_[s], src_v[l].data(), nv, HTP_EXT_COMP_NONE);
+        if (!prefill_dev_.wait_ticket(t_pk) || !prefill_dev_.wait_ticket(t_pv)) {
+            return false;
+        }
+        const uint64_t t_rk = prefill_dev_.submit_d2h_f32(host_k.data(), pre_k_[s], nk, k_comp_);
+        const uint64_t t_rv = prefill_dev_.submit_d2h_f32(host_v.data(), pre_v_[s], nv, v_comp_);
+        if (!prefill_dev_.wait_ticket(t_rk) || !prefill_dev_.wait_ticket(t_rv)) {
+            return false;
+        }
+        const uint64_t t_dk = decode_dev_.submit_h2d_f32(dec_k_[s], host_k.data(), nk, k_comp_);
+        const uint64_t t_dv = decode_dev_.submit_h2d_f32(dec_v_[s], host_v.data(), nv, v_comp_);
+        if (!decode_dev_.wait_ticket(t_dk) || !decode_dev_.wait_ticket(t_dv)) {
+            return false;
+        }
+        const uint64_t t_ok = decode_dev_.submit_d2h_f32(dst_k[l].data(), dec_k_[s], nk, HTP_EXT_COMP_NONE);
+        const uint64_t t_ov = decode_dev_.submit_d2h_f32(dst_v[l].data(), dec_v_[s], nv, HTP_EXT_COMP_NONE);
+        if (!decode_dev_.wait_ticket(t_ok) || !decode_dev_.wait_ticket(t_ov)) {
+            return false;
+        }
+
+        const size_t raw_b  = (nk + nv) * sizeof(float);
+        const size_t wire_b = htp_ext_compressed_nbytes(nk, k_comp_) + htp_ext_compressed_nbytes(nv, v_comp_);
+        const double xfer_ms = rtt_ms + ((double) wire_b / (bw_gbps * 1e6));
+
+        stats_.n_layers_transferred += 1;
+        stats_.raw_kv_bytes         += raw_b;
+        stats_.wire_kv_bytes        += wire_b;
+        total_xfer_ms               += xfer_ms;
+        if (l + 1 < n_layers) {
+            overlapped_ms += (std::max)(est_prefill_layer_ms, xfer_ms);
+        } else {
+            overlapped_ms += xfer_ms;
+        }
+    }
+
+    const double serial_ms = (double) n_layers * est_prefill_layer_ms + total_xfer_ms;
+    stats_.est_serial_ms     += serial_ms;
+    stats_.est_overlapped_ms += (std::min)(serial_ms, overlapped_ms);
+    return true;
+}
