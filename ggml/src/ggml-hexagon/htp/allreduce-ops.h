@@ -20,6 +20,7 @@ enum htp_allreduce_kernel_type {
 enum htp_allreduce_flags {
     HTP_ALLREDUCE_FLAG_ROW_BCAST      = (1u << 0),
     HTP_ALLREDUCE_FLAG_SHARDED_FANOUT = (1u << 1), // each rank reduces 1/N shard and fans out to all buffers
+    HTP_ALLREDUCE_FLAG_COMPRESSED_Q8  = (1u << 2), // peer inputs are Q8_0 compressed blocks (external NPU PCIe reduce)
 };
 
 static inline size_t htp_allreduce_vtcm_buffer_count(
