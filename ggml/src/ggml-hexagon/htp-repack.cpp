@@ -1817,17 +1817,71 @@ static void iq4_nl_to_iq4_xs(const block_iq4_nl * x, block_iq4_xs * y, int64_t n
     }
 }
 
+// Direct single-pass repack of 256-weight superblocks (IQ4_XS, IQ3_XXS, IQ3_S) into Q4_0/IQ4_NL tiles
+// without allocating a full-tensor intermediate block_iq4_nl buffer.
+template <typename DecodeFn>
+static void repack_superblocks_to_q4_0_tiled(ggml_tensor * t, const void * data, size_t size, DecodeFn && decode_sb) {
+    const int64_t ne0 = t->ne[0];
+    const int64_t ne1 = t->ne[1];
+    const int64_t ne2 = t->ne[2];
+    const int64_t ne3 = t->ne[3];
+    GGML_ASSERT(ne0 % QK_K == 0);
+    GGML_ASSERT(size >= ggml_nbytes(t));
+
+    const int64_t sb_per_row  = ne0 / QK_K;
+    const int64_t n_k_tiles   = ne0 / 32;
+    const int     n_col_tiles = hex_round_up(ne1, 32) / 32;
+    const size_t  tile_size   = HTP_TENSOR_TILE_SIZE_Q4_0;
+    const size_t  matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
+    const size_t  ct_bytes    = (size_t) n_k_tiles * tile_size;
+    const size_t  sb_bytes    = ggml_row_size(t->type, QK_K);
+    const size_t  row_bytes   = (size_t) sb_per_row * sb_bytes;
+    const uint8_t * src_base  = (const uint8_t *) data;
+
+    for (int64_t slice = 0; slice < ne2 * ne3; ++slice) {
+        const uint8_t * src_slice = src_base + (size_t) slice * ne1 * row_bytes;
+        uint8_t *       dst_slice = (uint8_t *) t->data + (size_t) slice * matrix_size;
+
+        repack_parallel_for_ct(matrix_size, n_col_tiles, [&](int ct0, int ct1) {
+            block_iq4_nl sub[QK_K / QK4_NL];
+            for (int ct = ct0; ct < ct1; ++ct) {
+                const int64_t r0         = (int64_t) ct * 32;
+                const int     rows_in_ct = (int) (std::min)((int64_t) 32, ne1 - r0);
+                uint8_t *     ct_dst     = dst_slice + (size_t) ct * ct_bytes;
+
+                for (int64_t bk = 0; bk < sb_per_row; ++bk) {
+                    uint8_t * tile_base = ct_dst + (size_t) bk * (QK_K / QK4_NL) * tile_size;
+                    for (int row = 0; row < rows_in_ct; ++row) {
+                        const uint8_t * sb_ptr = src_slice + (size_t) (r0 + row) * row_bytes + (size_t) bk * sb_bytes;
+                        decode_sb(sb_ptr, sub);
+                        for (int ib = 0; ib < QK_K / QK4_NL; ++ib) {
+                            uint8_t *   tile_dst  = tile_base + (size_t) ib * tile_size;
+                            ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
+                            repack_4bit_wb_row(sub[ib].qs, tile_dst, row);
+                            scale_dst[row] = sub[ib].d;
+                        }
+                    }
+                    for (int row = rows_in_ct; row < 32; ++row) {
+                        for (int ib = 0; ib < QK_K / QK4_NL; ++ib) {
+                            uint8_t *   tile_dst  = tile_base + (size_t) ib * tile_size;
+                            ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
+                            for (int i = 0; i < 4; ++i) {
+                                memset(tile_dst + i * 128 + row * 4, 0x88, 4);
+                            }
+                            scale_dst[row] = 0;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
 // repack iq4_xs data into the iq4_nl tiled layout (see htp_tiled_type)
 static void repack_iq4_xs_tiled(ggml_tensor * t, const void * data, size_t size) {
-    const int64_t nb = ggml_nelements(t) / QK_K;
-    GGML_ASSERT(size >= (size_t) nb * sizeof(block_iq4_xs));
-
-    std::vector<block_iq4_nl> nl(nb * (QK_K / QK4_NL));
-    iq4_xs_to_iq4_nl((const block_iq4_xs *) data, nl.data(), nb);
-
-    ggml_tensor t_nl = *t;
-    t_nl.type = GGML_TYPE_IQ4_NL;
-    repack_q4_0_tiled(&t_nl, nl.data(), 0, nl.size() * sizeof(block_iq4_nl));
+    repack_superblocks_to_q4_0_tiled(t, data, size, [](const uint8_t * sb_ptr, block_iq4_nl * sub) {
+        iq4_xs_to_iq4_nl((const block_iq4_xs *) sb_ptr, sub, 1);
+    });
 }
 
 // repack the iq4_nl tiles of an iq4_xs tensor into iq4_xs data (any offset: the whole tensor is unpacked)
@@ -2231,18 +2285,10 @@ static void iq_lut4_to_iq4_nl(enum ggml_type type, const void * data, int64_t nb
 
 // IQ3 data into the IQ4_NL tile layout with 4-bit codes (see HTP_TENSOR_TILE_SIZE_IQ3_XXS)
 static void repack_iq_lut4_tiled(ggml_tensor * t, const void * data, size_t size) {
-    const int64_t nb = ggml_nelements(t) / QK_K;
-    GGML_ASSERT(size >= ggml_nbytes(t));
-
-    std::vector<block_iq4_nl> nl(nb * (QK_K / QK4_NL));
-    const size_t row_size = ggml_row_size(t->type, QK_K);
-    repack_parallel_for_ct(ggml_nbytes(t), (int) nb, [&](int ib0, int ib1) {
-        iq_lut4_to_iq4_nl(t->type, (const uint8_t *) data + ib0 * row_size, ib1 - ib0, nl.data() + (size_t) ib0 * (QK_K / QK4_NL));
+    const enum ggml_type type = t->type;
+    repack_superblocks_to_q4_0_tiled(t, data, size, [type](const uint8_t * sb_ptr, block_iq4_nl * sub) {
+        iq_lut4_to_iq4_nl(type, sb_ptr, 1, sub);
     });
-
-    ggml_tensor t_nl = *t;
-    t_nl.type = GGML_TYPE_IQ4_NL;
-    repack_q4_0_tiled(&t_nl, nl.data(), 0, nl.size() * sizeof(block_iq4_nl));
 }
 
 // --- read-back of the codebook tiles ---
