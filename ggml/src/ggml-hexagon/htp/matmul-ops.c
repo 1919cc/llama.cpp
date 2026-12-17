@@ -958,7 +958,42 @@ static inline HVX_Vector hmx_glu_mul3_f16(HVX_Vector g, HVX_Vector sig, HVX_Vect
 #endif
 }
 
-#if __HVX_ARCH__ >= 81
+#if __HVX_ARCH__ >= 85
+// 1-vec loop eliminates HVX spills on v85 while beating pair sigmoid
+#define DEFINE_HMX_GLU_SIG_APPLY_STRIP_F16(SFX, FINAL_OP)                                                       \
+static __attribute__((noinline)) void hmx_glu_sig_apply_strip_f16##SFX(                                         \
+        void * restrict dst_ptr,                                                                                \
+        size_t dst_stride,                                                                                      \
+        const HVX_Vector * restrict arg_f16,                                                                    \
+        const HVX_Vector * restrict g_f16,                                                                      \
+        const HVX_Vector * restrict u_f16,                                                                      \
+        uint32_t n_rows) {                                                                                      \
+    __fp16 * restrict dst = (__fp16 *) dst_ptr;                                                                 \
+    _Pragma("clang loop unroll(disable)")                                                                       \
+    for (uint32_t k = 0; k < n_rows; ++k) {                                                                     \
+        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(arg_f16[k]);                                            \
+        const HVX_Vector out = hmx_glu_mul3_f16(g_f16[k], sig, u_f16[k]);                                       \
+        hvx_vmem(dst + (size_t) k * dst_stride) = FINAL_OP(out);                                                \
+    }                                                                                                           \
+}                                                                                                               \
+static __attribute__((noinline)) void hmx_glu_swiglu_store_strip_f16##SFX(                                      \
+        void * restrict dst_ptr,                                                                                \
+        size_t dst_stride,                                                                                      \
+        const HVX_Vector * restrict g_f16,                                                                      \
+        const HVX_Vector * restrict u_f16,                                                                      \
+        HVX_Vector * restrict scratch,                                                                          \
+        uint32_t n_rows) {                                                                                      \
+    (void) scratch;                                                                                             \
+    __fp16 * restrict dst = (__fp16 *) dst_ptr;                                                                 \
+    _Pragma("clang loop unroll(disable)")                                                                       \
+    for (uint32_t k = 0; k < n_rows; ++k) {                                                                     \
+        const HVX_Vector g   = g_f16[k];                                                                        \
+        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(g);                                                     \
+        const HVX_Vector out = hmx_glu_mul3_f16(g, sig, u_f16[k]);                                              \
+        hvx_vmem(dst + (size_t) k * dst_stride) = FINAL_OP(out);                                                \
+    }                                                                                                           \
+}
+#elif __HVX_ARCH__ >= 81
 #define DEFINE_HMX_GLU_SIG_APPLY_STRIP_F16(SFX, FINAL_OP)                                                       \
 static __attribute__((noinline)) void hmx_glu_sig_apply_strip_f16##SFX(                                         \
         void * restrict dst_ptr,                                                                                \
