@@ -1734,11 +1734,17 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     uint8_t k_shift[16] = {1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27};
 
     const uint8x16_t shift = vld1q_u8(k_shift);
+    const uint8x16_t c3    = vdupq_n_u8(3);
+    const uint8x16_t c9    = vdupq_n_u8(9);
+    const uint8x16_t c27   = vdupq_n_u8(27);
+    const uint8x16_t c81   = vdupq_n_u8(81);
 
     for (int i = 0; i < nb; ++i) {
 #if defined(__ARM_FEATURE_DOTPROD)
         int32x4_t sumi0 = vdupq_n_s32(0);
         int32x4_t sumi1 = vdupq_n_s32(0);
+        int32x4_t sumi2 = vdupq_n_s32(0);
+        int32x4_t sumi3 = vdupq_n_s32(0);
 #else
         int16x8_t sumi0 = vdupq_n_s16(0);
         int16x8_t sumi1 = vdupq_n_s16(0);
@@ -1748,14 +1754,14 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         {
             uint8x16_t qx0 = vld1q_u8(x[i].qs + 0);
             uint8x16_t qx1 = vld1q_u8(x[i].qs + 16);
-            uint8x16_t qx2 = vmulq_u8(qx0, vdupq_n_u8(3));
-            uint8x16_t qx3 = vmulq_u8(qx1, vdupq_n_u8(3));
-            uint8x16_t qx4 = vmulq_u8(qx0, vdupq_n_u8(9));
-            uint8x16_t qx5 = vmulq_u8(qx1, vdupq_n_u8(9));
-            uint8x16_t qx6 = vmulq_u8(qx0, vdupq_n_u8(27));
-            uint8x16_t qx7 = vmulq_u8(qx1, vdupq_n_u8(27));
-            uint8x16_t qx8 = vmulq_u8(qx0, vdupq_n_u8(81));
-            uint8x16_t qx9 = vmulq_u8(qx1, vdupq_n_u8(81));
+            uint8x16_t qx2 = vmulq_u8(qx0, c3);
+            uint8x16_t qx3 = vmulq_u8(qx1, c3);
+            uint8x16_t qx4 = vmulq_u8(qx0, c9);
+            uint8x16_t qx5 = vmulq_u8(qx1, c9);
+            uint8x16_t qx6 = vmulq_u8(qx0, c27);
+            uint8x16_t qx7 = vmulq_u8(qx1, c27);
+            uint8x16_t qx8 = vmulq_u8(qx0, c81);
+            uint8x16_t qx9 = vmulq_u8(qx1, c81);
 
             // multiply by 3 and keep the 2 bits above 8 bits
             int8x16_t sqx0 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx0, vshrq_n_u8(qx0, 1)), 6));
@@ -1783,12 +1789,12 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #if defined(__ARM_FEATURE_DOTPROD)
             sumi0 = vdotq_s32(sumi0, sqx0, qy0);
             sumi1 = vdotq_s32(sumi1, sqx1, qy1);
-            sumi0 = vdotq_s32(sumi0, sqx2, qy2);
-            sumi1 = vdotq_s32(sumi1, sqx3, qy3);
+            sumi2 = vdotq_s32(sumi2, sqx2, qy2);
+            sumi3 = vdotq_s32(sumi3, sqx3, qy3);
             sumi0 = vdotq_s32(sumi0, sqx4, qy4);
             sumi1 = vdotq_s32(sumi1, sqx5, qy5);
-            sumi0 = vdotq_s32(sumi0, sqx6, qy6);
-            sumi1 = vdotq_s32(sumi1, sqx7, qy7);
+            sumi2 = vdotq_s32(sumi2, sqx6, qy6);
+            sumi3 = vdotq_s32(sumi3, sqx7, qy7);
             sumi0 = vdotq_s32(sumi0, sqx8, qy8);
             sumi1 = vdotq_s32(sumi1, sqx9, qy9);
 #else
@@ -1818,10 +1824,10 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         // last 16 bytes of 5-element, along with the 4 bytes of 4 elements
         {
             uint8x16_t qx0 = vld1q_u8(x[i].qs + 32);
-            uint8x16_t qx1 = vmulq_u8(qx0, vdupq_n_u8(3));
-            uint8x16_t qx2 = vmulq_u8(qx0, vdupq_n_u8(9));
-            uint8x16_t qx3 = vmulq_u8(qx0, vdupq_n_u8(27));
-            uint8x16_t qx4 = vmulq_u8(qx0, vdupq_n_u8(81));
+            uint8x16_t qx1 = vmulq_u8(qx0, c3);
+            uint8x16_t qx2 = vmulq_u8(qx0, c9);
+            uint8x16_t qx3 = vmulq_u8(qx0, c27);
+            uint8x16_t qx4 = vmulq_u8(qx0, c81);
             uint32_t qh;
             memcpy(&qh, x[i].qh, sizeof(qh)); // potentially unaligned
             uint8x16_t qx5 = vreinterpretq_u8_u32(vdupq_n_u32(qh));
@@ -1843,12 +1849,12 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             const int8x16_t qy5 = vld1q_s8(y[i].qs + 240);
 
 #if defined(__ARM_FEATURE_DOTPROD)
-            sumi0 = vdotq_s32(sumi0, sqx0, qy0);
-            sumi1 = vdotq_s32(sumi1, sqx1, qy1);
+            sumi2 = vdotq_s32(sumi2, sqx0, qy0);
+            sumi3 = vdotq_s32(sumi3, sqx1, qy1);
             sumi0 = vdotq_s32(sumi0, sqx2, qy2);
             sumi1 = vdotq_s32(sumi1, sqx3, qy3);
-            sumi0 = vdotq_s32(sumi0, sqx4, qy4);
-            sumi1 = vdotq_s32(sumi1, sqx5, qy5);
+            sumi2 = vdotq_s32(sumi2, sqx4, qy4);
+            sumi3 = vdotq_s32(sumi3, sqx5, qy5);
 #else
             sumi0 = vmlal_s8(sumi0, vget_low_s8(sqx0), vget_low_s8(qy0));
             sumi1 = vmlal_s8(sumi1, vget_high_s8(sqx0), vget_high_s8(qy0));
@@ -1871,7 +1877,7 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
 
 #if defined(__ARM_FEATURE_DOTPROD)
-        sumi0 = vaddq_s32(sumi0, sumi1);
+        sumi0 = vaddq_s32(vaddq_s32(sumi0, sumi1), vaddq_s32(sumi2, sumi3));
         sumi0 = vsubq_s32(sumi0, vpaddlq_s16(vaddq_s16(ysum0, ysum1)));
 
         sumf += d * (float) vaddvq_s32(sumi0);
