@@ -372,6 +372,129 @@ static int test_hawk_kv_handoff_ring() {
     return 0;
 }
 
+static int test_pcie_credit_flow_control() {
+    auto caps = htp_ext_npu_discover("dragonwing:1")[0];
+    htp_ext_loopback_device dev(caps, 8ull * 1024 * 1024);
+
+    constexpr size_t N_SLOTS = 4;
+    constexpr size_t N_ELEMS = 512; // 2048 B raw F32, 1024 B F16, 544 B Q8_0
+    uint64_t addrs[N_SLOTS] = {};
+    for (size_t s = 0; s < N_SLOTS; ++s) {
+        addrs[s] = dev.alloc_device(N_ELEMS * sizeof(float), 128, HTP_EXT_MEM_SCRATCH);
+        CHECK(addrs[s] != 0);
+    }
+
+    // Strict PCIe credit window: max 4096 B and max 2 ops in flight
+    htp_ext_pcie_credit_gate gate(4096, 2);
+    std::vector<float> src(N_ELEMS);
+    std::vector<float> dst(N_ELEMS, 0.0f);
+    for (size_t i = 0; i < N_ELEMS; ++i) {
+        src[i] = (float) ((int) i - 256) * 0.0625f;
+    }
+
+    // Submit 6 H2D + 6 D2H ops under credit window; must stall/drain automatically and stay within bounds
+    for (size_t iter = 0; iter < 6; ++iter) {
+        const size_t s = iter % N_SLOTS;
+        const uint64_t th = gate.submit_h2d_f32_gated(dev, addrs[s], src.data(), N_ELEMS, HTP_EXT_COMP_NONE);
+        CHECK(th != 0);
+        CHECK(gate.inflight_bytes() <= 4096);
+        CHECK(gate.inflight_ops() <= 2);
+
+        const uint64_t td = gate.submit_d2h_f32_gated(dev, dst.data(), addrs[s], N_ELEMS, HTP_EXT_COMP_NONE);
+        CHECK(td != 0);
+        CHECK(gate.inflight_bytes() <= 4096);
+        CHECK(gate.inflight_ops() <= 2);
+    }
+    CHECK(gate.drain_all(dev));
+    CHECK(gate.inflight_bytes() == 0);
+    CHECK(gate.inflight_ops() == 0);
+    CHECK(gate.stats().n_submits == 12);
+    CHECK(gate.stats().n_drains == 12);
+    CHECK(gate.stats().n_stalls >= 10);
+    CHECK(gate.stats().peak_inflight_bytes <= 4096);
+    CHECK(gate.stats().peak_inflight_ops <= 2);
+    for (size_t i = 0; i < N_ELEMS; ++i) {
+        CHECK(dst[i] == src[i]);
+    }
+
+    // Q8_0 compressed wire transfers shrink byte pressure vs uncompressed
+    htp_ext_pcie_credit_gate q8_gate(2048, 4);
+    for (size_t iter = 0; iter < 4; ++iter) {
+        const size_t s = iter % N_SLOTS;
+        CHECK(q8_gate.submit_h2d_f32_gated(dev, addrs[s], src.data(), N_ELEMS, HTP_EXT_COMP_Q8_0) != 0);
+        CHECK(q8_gate.inflight_bytes() <= 2048);
+    }
+    CHECK(q8_gate.drain_all(dev));
+    CHECK(q8_gate.stats().total_wire_bytes == 4u * htp_ext_compressed_nbytes(N_ELEMS, HTP_EXT_COMP_Q8_0));
+    return 0;
+}
+
+static int test_soc_draft_enpu_spec_coordinator() {
+    htp_ext_spec_config cfg;
+    cfg.k_min                 = 1;
+    cfg.k_max                 = 8;
+    cfg.k_init                = 4;
+    cfg.draft_tok_ms          = 0.8;  // fast SoC HTP0 Inkling-2-Mini-PTQ1_0
+    cfg.target_tok_ms         = 14.0; // discrete eNPU large target model
+    cfg.target_batch_slope_ms = 0.5;
+    cfg.pcie_rtt_ms           = 0.25;
+    cfg.ema_alpha             = 0.4;
+
+    htp_ext_spec_coordinator coord(cfg);
+    CHECK(coord.current_k() == 4);
+
+    // High acceptance rate must select larger K than low acceptance rate
+    const uint32_t k_high = coord.select_k_for_rate(0.92);
+    const uint32_t k_low  = coord.select_k_for_rate(0.15);
+    CHECK(k_high >= 5);
+    CHECK(k_low <= 2);
+
+    // Round 1: full match -> commits all K drafts + bonus token, zero rollback
+    const auto r1 = coord.verify_round({ 11, 22, 33, 44 }, { 11, 22, 33, 44 }, 55);
+    CHECK(r1.n_drafted == 4);
+    CHECK(r1.n_accepted == 4);
+    CHECK(r1.n_rollback == 0);
+    CHECK(r1.committed.size() == 5);
+    CHECK(r1.committed[4] == 55);
+    CHECK(r1.next_k >= 5);
+
+    // Round 2: mismatch at index 2 -> commits [10, 20, 99], rolls back 2 draft slots
+    const auto r2 = coord.verify_round({ 10, 20, 30, 40 }, { 10, 20, 99, 88 }, 77);
+    CHECK(r2.n_accepted == 2);
+    CHECK(r2.n_rollback == 2);
+    CHECK(r2.committed.size() == 3);
+    CHECK(r2.committed[0] == 10 && r2.committed[1] == 20 && r2.committed[2] == 99);
+
+    // Verify end-to-end speedup telemetry & credit-gated logit transfer on loopback eNPU
+    CHECK(coord.stats().total_committed == 8);
+    CHECK(coord.stats().total_rollbacks == 2);
+    CHECK(coord.avg_tokens_per_round() == 4.0);
+    CHECK(coord.est_speedup() > 2.5);
+
+    // Sustained low acceptance must adapt K downward
+    for (int i = 0; i < 6; ++i) {
+        coord.verify_round({ 1, 2, 3, 4 }, { 9, 8, 7, 6 }, 5);
+    }
+    CHECK(coord.current_k() <= 2);
+
+    // Loopback round-trip of speculative verify batch through credit gate
+    auto caps = htp_ext_npu_discover("ai200:1")[0];
+    htp_ext_loopback_device dev(caps, 4ull * 1024 * 1024);
+    htp_ext_pcie_credit_gate gate(8192, 4);
+    const size_t n_logits = 512;
+    const uint64_t buf = dev.alloc_device(n_logits * sizeof(float), 128, HTP_EXT_MEM_SCRATCH);
+    CHECK(buf != 0);
+    std::vector<float> h_in(n_logits, 1.25f);
+    std::vector<float> h_out(n_logits, 0.0f);
+    CHECK(gate.submit_h2d_f32_gated(dev, buf, h_in.data(), n_logits, HTP_EXT_COMP_F16) != 0);
+    CHECK(gate.submit_d2h_f32_gated(dev, h_out.data(), buf, n_logits, HTP_EXT_COMP_F16) != 0);
+    CHECK(gate.drain_all(dev));
+    for (size_t i = 0; i < n_logits; ++i) {
+        CHECK(std::fabs(h_out[i] - 1.25f) < 1e-3f);
+    }
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -383,6 +506,8 @@ int main() {
     if (test_async_double_buffered_pipeline() != 0) return 1;
     if (test_prefill_decode_disagg_planner() != 0) return 1;
     if (test_hawk_kv_handoff_ring() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 10 SUITES PASSED\n");
+    if (test_pcie_credit_flow_control() != 0) return 1;
+    if (test_soc_draft_enpu_spec_coordinator() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 12 SUITES PASSED\n");
     return 0;
 }

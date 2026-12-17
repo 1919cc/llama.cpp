@@ -1226,3 +1226,209 @@ bool htp_ext_kv_handoff_ring::stream_layers(
     stats_.est_overlapped_ms += (std::min)(serial_ms, overlapped_ms);
     return true;
 }
+
+htp_ext_pcie_credit_gate::htp_ext_pcie_credit_gate(size_t max_inflight_bytes, size_t max_inflight_ops)
+    : max_inflight_bytes_(max_inflight_bytes > 0 ? max_inflight_bytes : 1),
+      max_inflight_ops_(max_inflight_ops > 0 ? max_inflight_ops : 1) {}
+
+bool htp_ext_pcie_credit_gate::can_acquire(size_t nbytes) const {
+    if (inflight_.size() >= max_inflight_ops_) {
+        return false;
+    }
+    if (inflight_.empty()) {
+        // Always allow a single oversize transfer once the ring is empty
+        return true;
+    }
+    return inflight_bytes_ + nbytes <= max_inflight_bytes_;
+}
+
+bool htp_ext_pcie_credit_gate::drain_one(htp_ext_loopback_device & dev) {
+    if (inflight_.empty()) {
+        return true;
+    }
+    const inflight_entry front = inflight_.front();
+    inflight_.pop_front();
+    if (!dev.wait_ticket(front.ticket)) {
+        inflight_bytes_ = inflight_bytes_ >= front.nbytes ? (inflight_bytes_ - front.nbytes) : 0;
+        return false;
+    }
+    inflight_bytes_ = inflight_bytes_ >= front.nbytes ? (inflight_bytes_ - front.nbytes) : 0;
+    stats_.n_drains += 1;
+    return true;
+}
+
+bool htp_ext_pcie_credit_gate::drain_all(htp_ext_loopback_device & dev) {
+    while (!inflight_.empty()) {
+        if (!drain_one(dev)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool htp_ext_pcie_credit_gate::acquire_or_drain(htp_ext_loopback_device & dev, size_t nbytes) {
+    bool stalled = false;
+    while (!can_acquire(nbytes)) {
+        stalled = true;
+        if (!drain_one(dev)) {
+            return false;
+        }
+    }
+    if (stalled) {
+        stats_.n_stalls += 1;
+    }
+    return true;
+}
+
+void htp_ext_pcie_credit_gate::record_submit(uint64_t ticket, size_t nbytes) {
+    inflight_.push_back({ ticket, nbytes });
+    inflight_bytes_          += nbytes;
+    stats_.n_submits         += 1;
+    stats_.total_wire_bytes  += nbytes;
+    if (inflight_bytes_ > stats_.peak_inflight_bytes) {
+        stats_.peak_inflight_bytes = inflight_bytes_;
+    }
+    if (inflight_.size() > stats_.peak_inflight_ops) {
+        stats_.peak_inflight_ops = inflight_.size();
+    }
+}
+
+uint64_t htp_ext_pcie_credit_gate::submit_h2d_f32_gated(
+    htp_ext_loopback_device & dev,
+    uint64_t dst_addr,
+    const float * src,
+    size_t n_elems,
+    htp_ext_comp_mode comp) {
+    const size_t wire_b = htp_ext_compressed_nbytes(n_elems, comp);
+    if (!acquire_or_drain(dev, wire_b)) {
+        return 0;
+    }
+    const uint64_t ticket = dev.submit_h2d_f32(dst_addr, src, n_elems, comp);
+    if (ticket == 0) {
+        return 0;
+    }
+    record_submit(ticket, wire_b);
+    return ticket;
+}
+
+uint64_t htp_ext_pcie_credit_gate::submit_d2h_f32_gated(
+    htp_ext_loopback_device & dev,
+    float * dst,
+    uint64_t src_addr,
+    size_t n_elems,
+    htp_ext_comp_mode comp) {
+    const size_t wire_b = htp_ext_compressed_nbytes(n_elems, comp);
+    if (!acquire_or_drain(dev, wire_b)) {
+        return 0;
+    }
+    const uint64_t ticket = dev.submit_d2h_f32(dst, src_addr, n_elems, comp);
+    if (ticket == 0) {
+        return 0;
+    }
+    record_submit(ticket, wire_b);
+    return ticket;
+}
+
+htp_ext_spec_coordinator::htp_ext_spec_coordinator(const htp_ext_spec_config & cfg) : cfg_(cfg) {
+    if (cfg_.k_min == 0) {
+        cfg_.k_min = 1;
+    }
+    if (cfg_.k_max < cfg_.k_min) {
+        cfg_.k_max = cfg_.k_min;
+    }
+    if (cfg_.ema_alpha <= 0.0 || cfg_.ema_alpha > 1.0) {
+        cfg_.ema_alpha = 0.25;
+    }
+    current_k_ = (std::max)(cfg_.k_min, (std::min)(cfg_.k_max, cfg_.k_init));
+}
+
+uint32_t htp_ext_spec_coordinator::select_k_for_rate(double accept_rate) const {
+    const double p = (std::max)(0.0, (std::min)(1.0, accept_rate));
+    uint32_t best_k = cfg_.k_min;
+    double best_tps = -1.0;
+
+    for (uint32_t k = cfg_.k_min; k <= cfg_.k_max; ++k) {
+        double expected_toks = 0.0;
+        if (p >= 0.9999) {
+            expected_toks = (double) (k + 1);
+        } else {
+            expected_toks = (1.0 - std::pow(p, (double) (k + 1))) / (1.0 - p);
+        }
+        const double round_ms =
+            (double) k * cfg_.draft_tok_ms +
+            cfg_.pcie_rtt_ms +
+            cfg_.target_tok_ms +
+            (double) k * cfg_.target_batch_slope_ms;
+        const double tps = round_ms > 1e-9 ? (expected_toks / round_ms) : expected_toks;
+        if (tps > best_tps) {
+            best_tps = tps;
+            best_k   = k;
+        }
+    }
+    return best_k;
+}
+
+htp_ext_spec_round_result htp_ext_spec_coordinator::verify_round(
+    const std::vector<int32_t> & draft_tokens,
+    const std::vector<int32_t> & target_tokens,
+    int32_t bonus_token) {
+    htp_ext_spec_round_result res;
+    const uint32_t k = (uint32_t) (std::min)(draft_tokens.size(), target_tokens.size());
+    res.n_drafted = k;
+
+    uint32_t matched = 0;
+    while (matched < k && draft_tokens[matched] == target_tokens[matched]) {
+        res.committed.push_back(draft_tokens[matched]);
+        matched += 1;
+    }
+
+    if (matched < k) {
+        // First mismatch emits target token and rolls back remaining draft KV entries
+        res.committed.push_back(target_tokens[matched]);
+        res.n_rollback = k - matched;
+    } else {
+        res.committed.push_back(bonus_token);
+        res.n_rollback = 0;
+    }
+    res.n_accepted = matched;
+
+    const double obs_rate = k > 0 ? ((double) matched / (double) k) : 0.0;
+    if (stats_.n_rounds == 0) {
+        stats_.ema_accept_rate = obs_rate;
+    } else {
+        stats_.ema_accept_rate = (1.0 - cfg_.ema_alpha) * stats_.ema_accept_rate + cfg_.ema_alpha * obs_rate;
+    }
+
+    const double round_ms =
+        (double) k * cfg_.draft_tok_ms +
+        cfg_.pcie_rtt_ms +
+        cfg_.target_tok_ms +
+        (double) k * cfg_.target_batch_slope_ms;
+    const double base_ms = (double) res.committed.size() * (cfg_.target_tok_ms + cfg_.pcie_rtt_ms);
+
+    stats_.n_rounds        += 1;
+    stats_.total_drafted   += k;
+    stats_.total_accepted  += matched;
+    stats_.total_committed += (uint64_t) res.committed.size();
+    stats_.total_rollbacks += res.n_rollback;
+    stats_.est_spec_ms     += round_ms;
+    stats_.est_baseline_ms += base_ms;
+
+    current_k_ = select_k_for_rate(stats_.ema_accept_rate);
+    res.next_k = current_k_;
+    return res;
+}
+
+double htp_ext_spec_coordinator::est_speedup() const {
+    if (stats_.est_spec_ms <= 1e-9) {
+        return 1.0;
+    }
+    return stats_.est_baseline_ms / stats_.est_spec_ms;
+}
+
+double htp_ext_spec_coordinator::avg_tokens_per_round() const {
+    if (stats_.n_rounds == 0) {
+        return 0.0;
+    }
+    return (double) stats_.total_committed / (double) stats_.n_rounds;
+}

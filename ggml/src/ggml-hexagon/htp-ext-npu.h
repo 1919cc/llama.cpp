@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -356,4 +357,108 @@ private:
     uint64_t                  dec_k_[2]  = { 0, 0 };
     uint64_t                  dec_v_[2]  = { 0, 0 };
     htp_ext_kv_handoff_stats  stats_;
+};
+
+// Credit-based PCIe/MHI flow control bounding in-flight transfer bytes and queue depth
+struct htp_ext_credit_stats {
+    uint64_t n_submits           = 0;
+    uint64_t n_drains            = 0;
+    uint64_t n_stalls            = 0;
+    uint64_t total_wire_bytes    = 0;
+    size_t   peak_inflight_bytes = 0;
+    size_t   peak_inflight_ops   = 0;
+};
+
+class htp_ext_pcie_credit_gate {
+public:
+    htp_ext_pcie_credit_gate(size_t max_inflight_bytes, size_t max_inflight_ops);
+
+    bool can_acquire(size_t nbytes) const;
+    bool acquire_or_drain(htp_ext_loopback_device & dev, size_t nbytes);
+    void record_submit(uint64_t ticket, size_t nbytes);
+    bool drain_one(htp_ext_loopback_device & dev);
+    bool drain_all(htp_ext_loopback_device & dev);
+
+    uint64_t submit_h2d_f32_gated(
+        htp_ext_loopback_device & dev,
+        uint64_t dst_addr,
+        const float * src,
+        size_t n_elems,
+        htp_ext_comp_mode comp);
+
+    uint64_t submit_d2h_f32_gated(
+        htp_ext_loopback_device & dev,
+        float * dst,
+        uint64_t src_addr,
+        size_t n_elems,
+        htp_ext_comp_mode comp);
+
+    size_t inflight_bytes() const { return inflight_bytes_; }
+    size_t inflight_ops()   const { return inflight_.size(); }
+    const htp_ext_credit_stats & stats() const { return stats_; }
+
+private:
+    struct inflight_entry {
+        uint64_t ticket = 0;
+        size_t   nbytes = 0;
+    };
+
+    size_t                     max_inflight_bytes_ = 0;
+    size_t                     max_inflight_ops_   = 0;
+    size_t                     inflight_bytes_     = 0;
+    std::deque<inflight_entry> inflight_;
+    htp_ext_credit_stats       stats_;
+};
+
+// Heterogeneous SoC-draft + external-NPU target speculative / MTP coordinator
+struct htp_ext_spec_config {
+    uint32_t k_min                 = 1;
+    uint32_t k_max                 = 8;
+    uint32_t k_init                = 4;
+    double   draft_tok_ms          = 0.8;  // fast SoC HTP0 2-bit/ternary draft latency
+    double   target_tok_ms         = 12.0; // discrete eNPU target 1-token latency
+    double   target_batch_slope_ms = 0.6;  // extra target verify ms per draft token
+    double   pcie_rtt_ms           = 0.25; // PCIe/MHI verify round-trip latency
+    double   ema_alpha             = 0.25; // acceptance-rate EMA smoothing weight
+};
+
+struct htp_ext_spec_round_result {
+    uint32_t             n_drafted   = 0;
+    uint32_t             n_accepted  = 0;
+    uint32_t             n_rollback  = 0;
+    uint32_t             next_k      = 1;
+    std::vector<int32_t> committed;
+};
+
+struct htp_ext_spec_stats {
+    uint64_t n_rounds          = 0;
+    uint64_t total_drafted     = 0;
+    uint64_t total_accepted    = 0;
+    uint64_t total_committed   = 0;
+    uint64_t total_rollbacks   = 0;
+    double   ema_accept_rate   = 0.7;
+    double   est_spec_ms       = 0.0;
+    double   est_baseline_ms   = 0.0;
+};
+
+class htp_ext_spec_coordinator {
+public:
+    explicit htp_ext_spec_coordinator(const htp_ext_spec_config & cfg);
+
+    uint32_t current_k() const { return current_k_; }
+    uint32_t select_k_for_rate(double accept_rate) const;
+
+    htp_ext_spec_round_result verify_round(
+        const std::vector<int32_t> & draft_tokens,
+        const std::vector<int32_t> & target_tokens,
+        int32_t bonus_token);
+
+    double est_speedup() const;
+    double avg_tokens_per_round() const;
+    const htp_ext_spec_stats & stats() const { return stats_; }
+
+private:
+    htp_ext_spec_config cfg_;
+    uint32_t            current_k_ = 1;
+    htp_ext_spec_stats  stats_;
 };
