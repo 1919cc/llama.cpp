@@ -495,6 +495,96 @@ static int test_soc_draft_enpu_spec_coordinator() {
     return 0;
 }
 
+static int test_2d_tp_pp_mesh_planner() {
+    // 4-card AI200 array running a 70B-class 80-layer model
+    const auto cards_4 = htp_ext_npu_discover("ai200:4");
+    CHECK(cards_4.size() == 4);
+
+    htp_ext_workload_desc wl;
+    wl.n_layers               = 80;
+    wl.layer_weight_bytes     = 512ull * 1024 * 1024; // 40 GB total weights
+    wl.act_bytes_per_token    = 8192 * sizeof(float);
+    wl.kv_bytes_per_layer_tok = 2048;
+    wl.n_ctx                  = 8192;
+    wl.n_prompt_tokens        = 2048;
+    wl.n_gen_tokens           = 256;
+    wl.link_comp              = HTP_EXT_COMP_Q8_0;
+
+    const auto plan_4 = htp_ext_plan_2d_tp_pp(cards_4, wl, 4);
+    CHECK(plan_4.feasible);
+    CHECK(plan_4.tp * plan_4.pp == 4);
+    CHECK(plan_4.layers_per_stage == (wl.n_layers + plan_4.pp - 1u) / plan_4.pp);
+    CHECK(plan_4.vram_per_card_bytes < cards_4[0].vram_bytes);
+    CHECK(plan_4.est_total_ms > 0.0);
+
+    // 4-card Dragonwing array with tight 32 GB VRAM per card running 96 GB model must partition across all 4 cards
+    const auto dw_4 = htp_ext_npu_discover("dragonwing:4");
+    htp_ext_workload_desc wl_big = wl;
+    wl_big.n_layers           = 64;
+    wl_big.layer_weight_bytes = 1536ull * 1024 * 1024; // 96 GB total -> 24 GB/card across 4 cards
+    const auto plan_dw = htp_ext_plan_2d_tp_pp(dw_4, wl_big, 4);
+    CHECK(plan_dw.feasible);
+    CHECK(plan_dw.tp * plan_dw.pp == 4);
+    CHECK(plan_dw.vram_per_card_bytes <= (uint64_t) ((double) dw_4[0].vram_bytes * 0.90));
+
+    // Infeasible 10 TB model on 1 mobile companion card must fail closed
+    const auto comp_1 = htp_ext_npu_discover("companion:1");
+    htp_ext_workload_desc wl_huge = wl;
+    wl_huge.layer_weight_bytes = 256ull * 1024 * 1024 * 1024;
+    const auto plan_bad = htp_ext_plan_2d_tp_pp(comp_1, wl_huge, 4);
+    CHECK(!plan_bad.feasible);
+    return 0;
+}
+
+static int test_thermal_power_governor() {
+    htp_ext_thermal_policy pol;
+    pol.tdp_watts         = 45.0;
+    pol.temp_warn_c       = 78.0;
+    pol.temp_crit_c       = 88.0;
+    pol.hysteresis_c      = 4.0;
+    pol.max_batch_burst   = 64;
+    pol.max_batch_nominal = 16;
+    pol.max_batch_svs     = 4;
+
+    htp_ext_thermal_governor gov(pol);
+    CHECK(gov.current_level() == HTP_EXT_PERF_BURST);
+
+    // Cool nominal run stays in BURST
+    auto d0 = gov.update(62.0, 32.0, 1.0, true);
+    CHECK(d0.perf_level == HTP_EXT_PERF_BURST);
+    CHECK(d0.max_batch_tokens == 64);
+    CHECK(d0.clock_scale == 1.0);
+
+    // Warning temp steps down BURST -> TURBO -> NOMINAL and switches wire compression to Q8_0
+    auto d1 = gov.update(79.5, 44.0, 1.0, true);
+    CHECK(d1.perf_level == HTP_EXT_PERF_TURBO);
+    CHECK(d1.rec_wire_comp == HTP_EXT_COMP_Q8_0);
+    auto d2 = gov.update(81.0, 46.0, 1.0, true);
+    CHECK(d2.perf_level == HTP_EXT_PERF_NOMINAL);
+    CHECK(d2.max_batch_tokens == 16);
+
+    // Inside hysteresis deadband (76 C > 78 - 4 = 74 C): must NOT oscillate upward
+    auto d3 = gov.update(76.0, 35.0, 1.0, true);
+    CHECK(d3.perf_level == HTP_EXT_PERF_NOMINAL);
+
+    // Critical spike forces immediate SVS protection
+    auto d4 = gov.update(89.0, 52.0, 0.5, true);
+    CHECK(d4.perf_level == HTP_EXT_PERF_SVS);
+    CHECK(d4.max_batch_tokens == 4);
+
+    // Cooling below hysteresis band recovers step-by-step: SVS -> NOMINAL -> TURBO -> BURST
+    CHECK(gov.update(70.0, 25.0, 1.0, true).perf_level == HTP_EXT_PERF_NOMINAL);
+    CHECK(gov.update(68.0, 28.0, 1.0, true).perf_level == HTP_EXT_PERF_TURBO);
+    CHECK(gov.update(65.0, 30.0, 1.0, true).perf_level == HTP_EXT_PERF_BURST);
+
+    CHECK(gov.stats().n_samples == 8);
+    CHECK(gov.stats().n_throttle_steps == 3);
+    CHECK(gov.stats().n_recover_steps == 3);
+    CHECK(gov.stats().peak_temp_c == 89.0);
+    CHECK(gov.stats().total_energy_j > 200.0);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -508,6 +598,8 @@ int main() {
     if (test_hawk_kv_handoff_ring() != 0) return 1;
     if (test_pcie_credit_flow_control() != 0) return 1;
     if (test_soc_draft_enpu_spec_coordinator() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 12 SUITES PASSED\n");
+    if (test_2d_tp_pp_mesh_planner() != 0) return 1;
+    if (test_thermal_power_governor() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 14 SUITES PASSED\n");
     return 0;
 }

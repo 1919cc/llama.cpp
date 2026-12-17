@@ -462,3 +462,71 @@ private:
     uint32_t            current_k_ = 1;
     htp_ext_spec_stats  stats_;
 };
+
+// 2D Tensor-Parallel x Pipeline-Parallel mesh planner for multi-card discrete Hexagon NPU arrays
+struct htp_ext_2d_plan {
+    uint32_t          tp                  = 1;
+    uint32_t          pp                  = 1;
+    uint32_t          layers_per_stage    = 0;
+    uint64_t          vram_per_card_bytes = 0;
+    htp_ext_comp_mode comm_comp           = HTP_EXT_COMP_Q8_0;
+    double            est_prefill_ms      = 0.0;
+    double            est_decode_ms       = 0.0;
+    double            est_allreduce_ms    = 0.0;
+    double            est_pp_comm_ms      = 0.0;
+    double            est_total_ms        = 0.0;
+    bool              feasible            = false;
+};
+
+htp_ext_2d_plan htp_ext_plan_2d_tp_pp(
+    const std::vector<htp_ext_npu_caps> & devices,
+    const htp_ext_workload_desc & wl,
+    uint32_t n_microbatches = 4);
+
+// Thermal / TDP power governor with hysteresis for discrete PCIe/M.2 Hexagon NPUs
+enum htp_ext_perf_level {
+    HTP_EXT_PERF_SVS     = 0,
+    HTP_EXT_PERF_NOMINAL = 1,
+    HTP_EXT_PERF_TURBO   = 2,
+    HTP_EXT_PERF_BURST   = 3,
+};
+
+struct htp_ext_thermal_policy {
+    double   tdp_watts         = 45.0;
+    double   temp_warn_c       = 78.0;
+    double   temp_crit_c       = 88.0;
+    double   hysteresis_c      = 4.0;
+    uint32_t max_batch_burst   = 64;
+    uint32_t max_batch_nominal = 16;
+    uint32_t max_batch_svs     = 4;
+};
+
+struct htp_ext_thermal_decision {
+    htp_ext_perf_level perf_level       = HTP_EXT_PERF_BURST;
+    uint32_t           max_batch_tokens = 64;
+    htp_ext_comp_mode  rec_wire_comp    = HTP_EXT_COMP_F16;
+    double             clock_scale      = 1.0;
+};
+
+struct htp_ext_thermal_stats {
+    uint64_t n_samples        = 0;
+    uint64_t n_throttle_steps = 0;
+    uint64_t n_recover_steps  = 0;
+    double   peak_temp_c      = 0.0;
+    double   peak_power_w     = 0.0;
+    double   total_energy_j   = 0.0;
+};
+
+class htp_ext_thermal_governor {
+public:
+    explicit htp_ext_thermal_governor(const htp_ext_thermal_policy & policy);
+
+    htp_ext_thermal_decision update(double temp_c, double power_w, double dt_sec, bool is_prefill);
+    htp_ext_perf_level current_level() const { return level_; }
+    const htp_ext_thermal_stats & stats() const { return stats_; }
+
+private:
+    htp_ext_thermal_policy policy_;
+    htp_ext_perf_level     level_ = HTP_EXT_PERF_BURST;
+    htp_ext_thermal_stats  stats_;
+};

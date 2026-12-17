@@ -1432,3 +1432,166 @@ double htp_ext_spec_coordinator::avg_tokens_per_round() const {
     }
     return (double) stats_.total_committed / (double) stats_.n_rounds;
 }
+
+htp_ext_2d_plan htp_ext_plan_2d_tp_pp(
+    const std::vector<htp_ext_npu_caps> & devices,
+    const htp_ext_workload_desc & wl,
+    uint32_t n_microbatches) {
+    htp_ext_2d_plan best;
+    const uint32_t n_dev = (uint32_t) devices.size();
+    if (n_dev == 0 || wl.n_layers == 0) {
+        return best;
+    }
+    const uint32_t mb = n_microbatches > 0 ? n_microbatches : 1;
+
+    uint64_t min_vram   = devices[0].vram_bytes;
+    double   min_vram_bw = devices[0].vram_bw_gbps > 0.0 ? devices[0].vram_bw_gbps : 100.0;
+    double   min_link_bw = devices[0].link_bw_gbps > 0.0 ? devices[0].link_bw_gbps : 16.0;
+    double   max_rtt_ms  = devices[0].link_rtt_us * 1e-3;
+    uint32_t min_hmx     = devices[0].n_hmx > 0 ? devices[0].n_hmx : 1;
+    bool     all_p2p     = devices[0].supports_p2p_dma;
+
+    for (uint32_t i = 1; i < n_dev; ++i) {
+        min_vram    = (std::min)(min_vram, devices[i].vram_bytes);
+        min_vram_bw = (std::min)(min_vram_bw, devices[i].vram_bw_gbps > 0.0 ? devices[i].vram_bw_gbps : 100.0);
+        min_link_bw = (std::min)(min_link_bw, devices[i].link_bw_gbps > 0.0 ? devices[i].link_bw_gbps : 16.0);
+        max_rtt_ms  = (std::max)(max_rtt_ms, devices[i].link_rtt_us * 1e-3);
+        min_hmx     = (std::min)(min_hmx, devices[i].n_hmx > 0 ? devices[i].n_hmx : 1);
+        all_p2p     = all_p2p && devices[i].supports_p2p_dma;
+    }
+
+    const uint64_t usable_vram = (uint64_t) ((double) min_vram * 0.90);
+    const uint64_t total_w     = (uint64_t) wl.n_layers * wl.layer_weight_bytes;
+    const uint64_t total_kv    = (uint64_t) wl.n_layers * wl.kv_bytes_per_layer_tok * wl.n_ctx;
+    const size_t   act_elems   = wl.act_bytes_per_token > 0 ? (size_t) (wl.act_bytes_per_token / sizeof(float)) : 4096;
+    const htp_ext_comp_mode comp = wl.link_comp;
+    const double   wire_per_tok  = (double) htp_ext_compressed_nbytes(act_elems, comp);
+    const double   ring_bw_gbps  = all_p2p ? min_link_bw : (min_link_bw * 0.65);
+
+    for (uint32_t tp = 1; tp <= n_dev; ++tp) {
+        if ((n_dev % tp) != 0) {
+            continue;
+        }
+        const uint32_t pp = n_dev / tp;
+        const uint32_t lps = (wl.n_layers + pp - 1u) / pp;
+        const uint64_t vram_card = (uint64_t) lps * ((wl.layer_weight_bytes + wl.kv_bytes_per_layer_tok * wl.n_ctx + tp - 1u) / tp);
+        if (vram_card > usable_vram) {
+            continue;
+        }
+
+        // Prefill compute scales with HMX count * tp * pp, with pipeline bubble (pp-1)/(mb+pp-1)
+        const double pre_flops_ms = ((double) total_w * (double) wl.n_prompt_tokens) /
+                                    ((double) min_hmx * (double) tp * (double) pp * 1.2e10);
+        const double pp_bubble    = pp > 1 ? (1.0 + (double) (pp - 1u) / (double) mb) : 1.0;
+        const double pre_comp_ms  = pre_flops_ms * pp_bubble;
+
+        // Decode is memory-BW bound: weight + KV reads split across all tp * pp cards
+        const double dec_bytes_tok = (double) (total_w + total_kv / 2u);
+        const double dec_comp_ms   = (dec_bytes_tok / (min_vram_bw * (double) tp * (double) pp * 1e6)) * (double) wl.n_gen_tokens;
+
+        // 2 ring AllReduces per layer (Attn + FFN) when tp > 1
+        double ar_ms = 0.0;
+        if (tp > 1) {
+            const double ring_factor = 2.0 * (double) (tp - 1u) / (double) tp;
+            const double ar_pre_layer = 2.0 * (max_rtt_ms + (ring_factor * wire_per_tok * (double) wl.n_prompt_tokens) / (ring_bw_gbps * 1e6));
+            const double ar_dec_step  = 2.0 * (double) wl.n_layers * (max_rtt_ms + (ring_factor * wire_per_tok) / (ring_bw_gbps * 1e6));
+            ar_ms = ar_pre_layer * (double) wl.n_layers + ar_dec_step * (double) wl.n_gen_tokens;
+        }
+
+        // (pp - 1) stage-boundary activation hops per prefill & per decode token
+        double pp_comm_ms = 0.0;
+        if (pp > 1) {
+            const double hop_pre = (double) (pp - 1u) * (max_rtt_ms + (wire_per_tok * (double) wl.n_prompt_tokens) / (min_link_bw * 1e6));
+            const double hop_dec = (double) (pp - 1u) * (max_rtt_ms + wire_per_tok / (min_link_bw * 1e6)) * (double) wl.n_gen_tokens;
+            pp_comm_ms = hop_pre + hop_dec;
+        }
+
+        const double total_ms = pre_comp_ms + dec_comp_ms + ar_ms + pp_comm_ms;
+        if (!best.feasible || total_ms < best.est_total_ms) {
+            best.tp                  = tp;
+            best.pp                  = pp;
+            best.layers_per_stage    = lps;
+            best.vram_per_card_bytes = vram_card;
+            best.comm_comp           = comp;
+            best.est_prefill_ms      = pre_comp_ms;
+            best.est_decode_ms       = dec_comp_ms;
+            best.est_allreduce_ms    = ar_ms;
+            best.est_pp_comm_ms      = pp_comm_ms;
+            best.est_total_ms        = total_ms;
+            best.feasible            = true;
+        }
+    }
+    return best;
+}
+
+htp_ext_thermal_governor::htp_ext_thermal_governor(const htp_ext_thermal_policy & policy) : policy_(policy) {}
+
+htp_ext_thermal_decision htp_ext_thermal_governor::update(double temp_c, double power_w, double dt_sec, bool is_prefill) {
+    stats_.n_samples += 1;
+    if (temp_c > stats_.peak_temp_c) {
+        stats_.peak_temp_c = temp_c;
+    }
+    if (power_w > stats_.peak_power_w) {
+        stats_.peak_power_w = power_w;
+    }
+    if (dt_sec > 0.0 && power_w > 0.0) {
+        stats_.total_energy_j += power_w * dt_sec;
+    }
+
+    const htp_ext_perf_level prev = level_;
+    const bool over_crit  = temp_c >= policy_.temp_crit_c || power_w >= policy_.tdp_watts * 1.15;
+    const bool over_warn  = temp_c >= policy_.temp_warn_c || power_w >= policy_.tdp_watts;
+    const bool cool_clear = temp_c <= (policy_.temp_warn_c - policy_.hysteresis_c) &&
+                            power_w <= policy_.tdp_watts * 0.85;
+
+    if (over_crit) {
+        level_ = HTP_EXT_PERF_SVS;
+    } else if (over_warn) {
+        if (level_ == HTP_EXT_PERF_BURST) {
+            level_ = HTP_EXT_PERF_TURBO;
+        } else if (level_ == HTP_EXT_PERF_TURBO) {
+            level_ = HTP_EXT_PERF_NOMINAL;
+        }
+    } else if (cool_clear) {
+        if (level_ == HTP_EXT_PERF_SVS) {
+            level_ = HTP_EXT_PERF_NOMINAL;
+        } else if (level_ == HTP_EXT_PERF_NOMINAL) {
+            level_ = HTP_EXT_PERF_TURBO;
+        } else if (level_ == HTP_EXT_PERF_TURBO && is_prefill) {
+            level_ = HTP_EXT_PERF_BURST;
+        }
+    }
+
+    if ((int) level_ < (int) prev) {
+        stats_.n_throttle_steps += 1;
+    } else if ((int) level_ > (int) prev) {
+        stats_.n_recover_steps += 1;
+    }
+
+    htp_ext_thermal_decision d;
+    d.perf_level = level_;
+    switch (level_) {
+        case HTP_EXT_PERF_BURST:
+            d.max_batch_tokens = policy_.max_batch_burst;
+            d.rec_wire_comp    = HTP_EXT_COMP_F16;
+            d.clock_scale      = 1.00;
+            break;
+        case HTP_EXT_PERF_TURBO:
+            d.max_batch_tokens = policy_.max_batch_burst / 2u > 0 ? policy_.max_batch_burst / 2u : 1u;
+            d.rec_wire_comp    = HTP_EXT_COMP_Q8_0;
+            d.clock_scale      = 0.85;
+            break;
+        case HTP_EXT_PERF_NOMINAL:
+            d.max_batch_tokens = policy_.max_batch_nominal;
+            d.rec_wire_comp    = HTP_EXT_COMP_Q8_0;
+            d.clock_scale      = 0.65;
+            break;
+        case HTP_EXT_PERF_SVS:
+        default:
+            d.max_batch_tokens = policy_.max_batch_svs;
+            d.rec_wire_comp    = HTP_EXT_COMP_Q8_0;
+            d.clock_scale      = 0.45;
+            break;
+    }
+    return d;
+}
