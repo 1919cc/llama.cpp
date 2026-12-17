@@ -1834,6 +1834,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // for decision models
     ml.get_arr(LLM_KV_DECISION_LABELS, decision_labels, false);
+    {
+        const gguf_context * ctx = ml.metadata;
+        const std::string prefix = std::string(llm_arch_name(arch)) + ".decision.calibration.";
+        for (int64_t i = 0; i < gguf_get_n_kv(ctx); i++) {
+            const std::string key = gguf_get_key(ctx, i);
+            if (key.rfind(prefix, 0) == 0) {
+                ml.get_arr(key, decision_calibration[key.substr(prefix.size())]);
+            }
+        }
+    }
 
     // per-arch hparams
     load_arch_hparams(ml);
@@ -2074,14 +2084,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (const char * e = getenv("LLAMA_MMAP_PREFETCH")) {
         mmap_prefetch = atoi(e) != 0;
     } else {
+        const uint64_t non_lazy_bytes = ml.n_bytes - ml.lazy.n_bytes();
 #if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
         const long pages = sysconf(_SC_PHYS_PAGES);
         const long psize = sysconf(_SC_PAGESIZE);
-        if (pages > 0 && psize > 0 && ml.n_bytes > (uint64_t) pages * (uint64_t) psize / 2) {
+        if (pages > 0 && psize > 0 && non_lazy_bytes > (uint64_t) pages * (uint64_t) psize / 2) {
             mmap_prefetch = false;
-            LLAMA_LOG_INFO("%s: model (%.1f GiB) is larger than half the RAM, not prefetching the mapping\n", __func__, ml.n_bytes / 1073741824.0);
+            LLAMA_LOG_INFO("%s: model (%.1f GiB) is larger than half the RAM, not prefetching the mapping\n", __func__, non_lazy_bytes / 1073741824.0);
         }
 #endif
+        if (mmap_prefetch && ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
+            size_t free, total;
+            ggml_backend_dev_memory(cpu_dev, &free, &total);
+            if (total != 0 && non_lazy_bytes > total) {
+                mmap_prefetch = false;
+            }
+        }
 #if defined(__ANDROID__)
         // hui: with layers offloaded to an accelerator most of the file is copied into its buffers once, so reading the
         // whole mapping in first only adds I/O and memory pressure on a phone; the CPU weights are faulted in on use.
@@ -3897,6 +3915,11 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
     }
 
     return nullptr;
+}
+
+std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name) {
+    const auto it = model->decision_calibration.find(name);
+    return it == model->decision_calibration.end() ? std::vector<float>() : it->second;
 }
 
 llama_rope_type llama_model_rope_type(const llama_model * model) {
