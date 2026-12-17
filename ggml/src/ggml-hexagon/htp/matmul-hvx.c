@@ -2662,8 +2662,8 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             return 0;
         case HTP_TYPE_Q1_0:
             mmctx->type         = "q1_0_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_q1_0_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_q1_0_32x2;
+            mmctx->vec_dot_32x1 = packed ? tiled_vec_dot_q1_0_32x1_packed : tiled_vec_dot_q1_0_32x1;
+            mmctx->vec_dot_32x2 = packed ? tiled_vec_dot_q1_0_32x2_packed : tiled_vec_dot_q1_0_32x2;
             return 0;
         case HTP_TYPE_F16:
             mmctx->type         = "f16_tiled-f16";
