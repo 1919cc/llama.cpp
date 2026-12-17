@@ -242,18 +242,25 @@ static __attribute__((noinline)) void hmx_fa_w8a8_q_prep_quad_f16(
         hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(v_m4), v_127),
         Q6_V_vzero());
 
+    // Single HVX range check + vshuff broadcast tree (1 vextract instead of 8).
 #if __HVX_ARCH__ >= 81
-    uint32_t u0 = (uint32_t) Q6_R_vextract_VR(v_inv4, 0);
-    uint32_t u1 = (uint32_t) Q6_R_vextract_VR(v_inv4, 4);
-    uint32_t u2 = (uint32_t) Q6_R_vextract_VR(v_inv4, 8);
-    uint32_t u3 = (uint32_t) Q6_R_vextract_VR(v_inv4, 12);
-    // Use native Vhf multiply when all 4 scales fit in FP16 normal range (<= 32768.0f).
-    if ((u0 <= 0x47000000u) & (u1 <= 0x47000000u) & (u2 <= 0x47000000u) & (u3 <= 0x47000000u)) {
-        HVX_Vector inv_hf    = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_vzero(), hvx_vec_f32_to_qf32(v_inv4)));
-        HVX_Vector v_inv0_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 0)  & 0xffffu);
-        HVX_Vector v_inv1_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 4)  & 0xffffu);
-        HVX_Vector v_inv2_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 8)  & 0xffffu);
-        HVX_Vector v_inv3_hf = Q6_Vh_vsplat_R((uint32_t) Q6_R_vextract_VR(inv_hf, 12) & 0xffffu);
+    const HVX_VectorPred q_over = Q6_Q_vcmp_gt_VuwVuw(v_inv4, Q6_V_vsplat_R(0x47000000));
+    HVX_Vector v_over = Q6_V_vmux_QVV(q_over, Q6_V_vsplat_R(1), Q6_V_vzero());
+    v_over = Q6_V_vor_VV(v_over, Q6_V_vror_VR(v_over, 4));
+    v_over = Q6_V_vor_VV(v_over, Q6_V_vror_VR(v_over, 8));
+    if (Q6_R_vextract_VR(v_over, 0) == 0) {
+        HVX_Vector     inv_qf    = hvx_vec_f32_to_qf32(v_inv4);
+        HVX_Vector     inv_hf    = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(inv_qf, inv_qf));
+        HVX_Vector     b1        = Q6_V_lo_W(Q6_W_vshuff_VVR(inv_hf, inv_hf, -4));
+        HVX_Vector     b2        = Q6_V_lo_W(Q6_W_vshuff_VVR(b1, b1, -8));
+        HVX_Vector     b3        = Q6_V_lo_W(Q6_W_vshuff_VVR(b2, b2, -16));
+        HVX_VectorPair b4        = Q6_W_vshuff_VVR(b3, b3, -32);
+        HVX_VectorPair b5a       = Q6_W_vshuff_VVR(Q6_V_lo_W(b4), Q6_V_lo_W(b4), -64);
+        HVX_VectorPair b5b       = Q6_W_vshuff_VVR(Q6_V_hi_W(b4), Q6_V_hi_W(b4), -64);
+        HVX_Vector     v_inv0_hf = Q6_V_lo_W(b5a);
+        HVX_Vector     v_inv1_hf = Q6_V_hi_W(b5a);
+        HVX_Vector     v_inv2_hf = Q6_V_lo_W(b5b);
+        HVX_Vector     v_inv3_hf = Q6_V_hi_W(b5b);
         for (uint32_t step = 0; step < n_pairs; ++step) {
             const uint32_t off = step * 64;
             HVX_Vector hf0 = Q6_Vhf_vmpy_VhfVhf(*(const HVX_UVector *) (p0 + off), v_inv0_hf);
@@ -281,10 +288,16 @@ static __attribute__((noinline)) void hmx_fa_w8a8_q_prep_quad_f16(
         return;
     }
 
-    HVX_Vector v_inv0_sf = Q6_V_vsplat_R(u0);
-    HVX_Vector v_inv1_sf = Q6_V_vsplat_R(u1);
-    HVX_Vector v_inv2_sf = Q6_V_vsplat_R(u2);
-    HVX_Vector v_inv3_sf = Q6_V_vsplat_R(u3);
+    HVX_Vector     b1        = Q6_V_lo_W(Q6_W_vshuff_VVR(v_inv4, v_inv4, -4));
+    HVX_Vector     b2        = Q6_V_lo_W(Q6_W_vshuff_VVR(b1, b1, -8));
+    HVX_Vector     b3        = Q6_V_lo_W(Q6_W_vshuff_VVR(b2, b2, -16));
+    HVX_VectorPair b4        = Q6_W_vshuff_VVR(b3, b3, -32);
+    HVX_VectorPair b5a       = Q6_W_vshuff_VVR(Q6_V_lo_W(b4), Q6_V_lo_W(b4), -64);
+    HVX_VectorPair b5b       = Q6_W_vshuff_VVR(Q6_V_hi_W(b4), Q6_V_hi_W(b4), -64);
+    HVX_Vector     v_inv0_sf = Q6_V_lo_W(b5a);
+    HVX_Vector     v_inv1_sf = Q6_V_hi_W(b5a);
+    HVX_Vector     v_inv2_sf = Q6_V_lo_W(b5b);
+    HVX_Vector     v_inv3_sf = Q6_V_hi_W(b5b);
 
     for (uint32_t step = 0; step < n_pairs; ++step) {
         const uint32_t off = step * 64;
@@ -533,6 +546,11 @@ static inline void hmx_fa_w8a8_k_rescale_pair(
     hmx_w8a8_store_and_accum_pair(tile_dst, pair_idx, v_W0, v_W1, v_sum_w, v_l1_w);
 }
 
+static const uint16_t hmx_fa_w8a8_ramp32_h[64] __attribute__((aligned(128))) = {
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+};
+
 // Q8_0 K -> S8 weight.b 32x32 tiles for one column tile (32 KV rows).
 static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
         const uint8_t * restrict k_raw,
@@ -543,14 +561,10 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
         uint32_t n_dot,
         size_t k_raw_row_padded) {
 
-    uint16_t off_l1[64] __attribute__((aligned(128)));
-    for (uint32_t c = 0; c < 32; ++c) {
-        off_l1[c]      = (c < valid_rows) ? (uint16_t) (c * k_raw_row_padded) : 0;
-        off_l1[c + 32] = 0;
-    }
-    const HVX_Vector     v_off_h   = *(const HVX_Vector *) off_l1;
-    const uint32_t       mu        = (uint32_t) (32 * k_raw_row_padded - 1);
-    const HVX_VectorPred q_valid_h = Q6_Q_vsetq2_R(valid_rows * sizeof(uint16_t));
+    const HVX_VectorPred q_valid_h  = Q6_Q_vsetq2_R(valid_rows * sizeof(uint16_t));
+    const HVX_Vector     v_off_full = Q6_Vh_vmpyi_VhVh(hvx_vmem(hmx_fa_w8a8_ramp32_h), Q6_Vh_vsplat_R((int32_t) k_raw_row_padded));
+    const HVX_Vector     v_off_h    = Q6_V_vmux_QVV(q_valid_h, v_off_full, Q6_V_vzero());
+    const uint32_t       mu         = (uint32_t) (32 * k_raw_row_padded - 1);
 
     // Step 1: gather Q8_0 block scales into tile_dst[kt * 8 + 7] and compute per-channel max
     HVX_Vector * tile_dst_all = (HVX_Vector *) dst_wt;
@@ -732,11 +746,6 @@ static inline void hmx_fa_w8a8_pack_p_quad_u8_sm(
     }
 #endif
 }
-
-static const uint16_t hmx_fa_w8a8_ramp32_h[64] __attribute__((aligned(128))) = {
-     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-};
 
 // Quantize 32 FP16 block scales into signed int8 multipliers in bytes 0..31.
 static inline HVX_Vector hmx_fa_w8a8_v_scale_b(
