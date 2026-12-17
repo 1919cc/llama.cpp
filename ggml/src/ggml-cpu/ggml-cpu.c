@@ -2675,7 +2675,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
 
     switch (node->op) {
         case GGML_OP_CPY:
-        case GGML_OP_DUP:
         case GGML_OP_CONT:
         case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
@@ -2685,6 +2684,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_FILL:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_DUP:
+            {
+                // avoid waking worker threads for small copies in CPU split #0 of offloaded models
+                n_tasks = ggml_nelements(node) >= 262144 ? n_threads : 1;
             } break;
         case GGML_OP_SUB:
         case GGML_OP_SQR:
@@ -2780,9 +2784,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_OUT_PROD:
-        case GGML_OP_SET_ROWS:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_SET_ROWS:
+            {
+                n_tasks = ggml_nelements(node->src[0]) >= 262144 ? n_threads : 1;
             } break;
         case GGML_OP_GET_ROWS:
             {
