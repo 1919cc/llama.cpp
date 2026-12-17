@@ -3152,7 +3152,7 @@ static __attribute__((noinline)) void tiled_vec_dot_f16_32x4(
     const uint32_t n_chunks = n_vecs / 32;
     const uint32_t rem      = n_vecs % 32;
 
-    uint32_t l1d_buf[2][4][32] __attribute__((aligned(128)));
+    uint64_t l1d_buf[2][4][16] __attribute__((aligned(128)));
     HVX_VectorPair acc0 = Q6_W_vzero();
     HVX_VectorPair acc1 = Q6_W_vzero();
     HVX_VectorPair acc2 = Q6_W_vzero();
@@ -3173,18 +3173,24 @@ static __attribute__((noinline)) void tiled_vec_dot_f16_32x4(
             *(HVX_Vector *) l1d_buf[nxt][2] = v_act2[k + 1];
             *(HVX_Vector *) l1d_buf[nxt][3] = v_act3[k + 1];
         }
-        const uint32_t * restrict   b0 = l1d_buf[cur][0];
-        const uint32_t * restrict   b1 = l1d_buf[cur][1];
-        const uint32_t * restrict   b2 = l1d_buf[cur][2];
-        const uint32_t * restrict   b3 = l1d_buf[cur][3];
+        const uint64_t * restrict   b0 = l1d_buf[cur][0];
+        const uint64_t * restrict   b1 = l1d_buf[cur][1];
+        const uint64_t * restrict   b2 = l1d_buf[cur][2];
+        const uint64_t * restrict   b3 = l1d_buf[cur][3];
         const HVX_Vector * restrict wp = vptr + k * 32;
-        #pragma unroll(4)
-        for (uint32_t cp = 0; cp < 32; cp++) {
-            HVX_Vector v_w = wp[cp];
-            acc0 = hvx_vec_mpyacc_f32_f16(acc0, v_w, Q6_V_vsplat_R(b0[cp]));
-            acc1 = hvx_vec_mpyacc_f32_f16(acc1, v_w, Q6_V_vsplat_R(b1[cp]));
-            acc2 = hvx_vec_mpyacc_f32_f16(acc2, v_w, Q6_V_vsplat_R(b2[cp]));
-            acc3 = hvx_vec_mpyacc_f32_f16(acc3, v_w, Q6_V_vsplat_R(b3[cp]));
+        #pragma clang loop unroll(disable)
+        for (uint32_t cp = 0; cp < 16; cp++) {
+            const uint64_t p0 = b0[cp], p1 = b1[cp], p2 = b2[cp], p3 = b3[cp];
+            const HVX_Vector w0 = wp[2 * cp + 0];
+            const HVX_Vector w1 = wp[2 * cp + 1];
+            acc0 = hvx_vec_mpyacc_f32_f16(acc0, w0, Q6_V_vsplat_R((uint32_t) p0));
+            acc1 = hvx_vec_mpyacc_f32_f16(acc1, w0, Q6_V_vsplat_R((uint32_t) p1));
+            acc2 = hvx_vec_mpyacc_f32_f16(acc2, w0, Q6_V_vsplat_R((uint32_t) p2));
+            acc3 = hvx_vec_mpyacc_f32_f16(acc3, w0, Q6_V_vsplat_R((uint32_t) p3));
+            acc0 = hvx_vec_mpyacc_f32_f16(acc0, w1, Q6_V_vsplat_R((uint32_t) (p0 >> 32)));
+            acc1 = hvx_vec_mpyacc_f32_f16(acc1, w1, Q6_V_vsplat_R((uint32_t) (p1 >> 32)));
+            acc2 = hvx_vec_mpyacc_f32_f16(acc2, w1, Q6_V_vsplat_R((uint32_t) (p2 >> 32)));
+            acc3 = hvx_vec_mpyacc_f32_f16(acc3, w1, Q6_V_vsplat_R((uint32_t) (p3 >> 32)));
         }
     }
     if (rem) {
@@ -3192,12 +3198,12 @@ static __attribute__((noinline)) void tiled_vec_dot_f16_32x4(
         *(HVX_Vector *) l1d_buf[0][1] = v_act1[n_chunks];
         *(HVX_Vector *) l1d_buf[0][2] = v_act2[n_chunks];
         *(HVX_Vector *) l1d_buf[0][3] = v_act3[n_chunks];
-        const uint32_t * restrict   b0 = l1d_buf[0][0];
-        const uint32_t * restrict   b1 = l1d_buf[0][1];
-        const uint32_t * restrict   b2 = l1d_buf[0][2];
-        const uint32_t * restrict   b3 = l1d_buf[0][3];
+        const uint32_t * restrict   b0 = (const uint32_t *) l1d_buf[0][0];
+        const uint32_t * restrict   b1 = (const uint32_t *) l1d_buf[0][1];
+        const uint32_t * restrict   b2 = (const uint32_t *) l1d_buf[0][2];
+        const uint32_t * restrict   b3 = (const uint32_t *) l1d_buf[0][3];
         const HVX_Vector * restrict wp = vptr + n_chunks * 32;
-        #pragma unroll(4)
+        #pragma clang loop unroll(disable)
         for (uint32_t cp = 0; cp < rem; cp++) {
             HVX_Vector v_w = wp[cp];
             acc0 = hvx_vec_mpyacc_f32_f16(acc0, v_w, Q6_V_vsplat_R(b0[cp]));
