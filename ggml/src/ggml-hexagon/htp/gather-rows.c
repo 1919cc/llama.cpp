@@ -127,9 +127,32 @@ static __attribute__((noinline)) void gather_rows_init_tables_f16(
     }
 }
 
+// 4-wide register-buffered in-place loops break vbuf aliasing so HVX pipelines loads and converts
 static __attribute__((noinline)) void gather_rows_widen_f16_to_f32(uint8_t * restrict buf, uint32_t nvec) {
     HVX_Vector * restrict vbuf = (HVX_Vector *) buf;
-    for (int32_t v = (int32_t) nvec - 1; v >= 0; v--) {
+    const uint32_t n4 = nvec >> 2;
+    uint32_t v = nvec;
+    for (uint32_t g = 0; g < n4; ++g) {
+        v -= 4;
+        const HVX_Vector     s0 = vbuf[v + 0];
+        const HVX_Vector     s1 = vbuf[v + 1];
+        const HVX_Vector     s2 = vbuf[v + 2];
+        const HVX_Vector     s3 = vbuf[v + 3];
+        const HVX_VectorPair p3 = hvx_vec_f16_to_f32(s3);
+        const HVX_VectorPair p2 = hvx_vec_f16_to_f32(s2);
+        const HVX_VectorPair p1 = hvx_vec_f16_to_f32(s1);
+        const HVX_VectorPair p0 = hvx_vec_f16_to_f32(s0);
+        vbuf[2 * v + 6] = Q6_V_lo_W(p3);
+        vbuf[2 * v + 7] = Q6_V_hi_W(p3);
+        vbuf[2 * v + 4] = Q6_V_lo_W(p2);
+        vbuf[2 * v + 5] = Q6_V_hi_W(p2);
+        vbuf[2 * v + 2] = Q6_V_lo_W(p1);
+        vbuf[2 * v + 3] = Q6_V_hi_W(p1);
+        vbuf[2 * v + 0] = Q6_V_lo_W(p0);
+        vbuf[2 * v + 1] = Q6_V_hi_W(p0);
+    }
+    while (v > 0) {
+        --v;
         const HVX_VectorPair vp = hvx_vec_f16_to_f32(vbuf[v]);
         vbuf[2 * v + 0] = Q6_V_lo_W(vp);
         vbuf[2 * v + 1] = Q6_V_hi_W(vp);
@@ -138,12 +161,28 @@ static __attribute__((noinline)) void gather_rows_widen_f16_to_f32(uint8_t * res
 
 static __attribute__((noinline)) void gather_rows_pack_f32_to_f16(uint8_t * restrict buf, uint32_t nvec) {
     HVX_Vector * restrict vbuf = (HVX_Vector *) buf;
-    uint32_t v = 0;
-    for (; v + 1 < nvec; v += 2) {
-        vbuf[v >> 1] = hvx_vec_f32_to_f16(vbuf[v], vbuf[v + 1]);
+    const uint32_t npairs = nvec >> 1;
+    const uint32_t n4     = npairs >> 2;
+    uint32_t i = 0;
+    for (uint32_t g = 0; g < n4; ++g, i += 4) {
+        const HVX_Vector a0 = vbuf[2 * i + 0];
+        const HVX_Vector b0 = vbuf[2 * i + 1];
+        const HVX_Vector a1 = vbuf[2 * i + 2];
+        const HVX_Vector b1 = vbuf[2 * i + 3];
+        const HVX_Vector a2 = vbuf[2 * i + 4];
+        const HVX_Vector b2 = vbuf[2 * i + 5];
+        const HVX_Vector a3 = vbuf[2 * i + 6];
+        const HVX_Vector b3 = vbuf[2 * i + 7];
+        vbuf[i + 0] = hvx_vec_f32_to_f16(a0, b0);
+        vbuf[i + 1] = hvx_vec_f32_to_f16(a1, b1);
+        vbuf[i + 2] = hvx_vec_f32_to_f16(a2, b2);
+        vbuf[i + 3] = hvx_vec_f32_to_f16(a3, b3);
     }
-    if (v < nvec) {
-        vbuf[v >> 1] = hvx_vec_f32_to_f16(vbuf[v], Q6_V_vzero());
+    for (; i < npairs; ++i) {
+        vbuf[i] = hvx_vec_f32_to_f16(vbuf[2 * i], vbuf[2 * i + 1]);
+    }
+    if (nvec & 1u) {
+        vbuf[npairs] = hvx_vec_f32_to_f16(vbuf[nvec - 1], Q6_V_vzero());
     }
 }
 
