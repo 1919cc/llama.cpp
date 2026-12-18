@@ -21,9 +21,7 @@ static inline uint32_t concat_type_size(uint32_t type) {
     return (type == HTP_TYPE_F16) ? 2 : 4;
 }
 
-static inline HVX_Vector hvx_vec_clamp_f16_f32(HVX_Vector x) {
-    const HVX_Vector f16_max = hvx_vec_splat_f32(65504.0f);
-    const HVX_Vector f16_min = hvx_vec_splat_f32(-65504.0f);
+static inline HVX_Vector hvx_vec_clamp_f16_f32_v(HVX_Vector x, HVX_Vector f16_min, HVX_Vector f16_max) {
     return Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x, f16_min), f16_max);
 }
 
@@ -35,22 +33,23 @@ static __attribute__((noinline)) void concat_cvt_f16_to_f32_aa(
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
     HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
 
-    uint32_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        const HVX_VectorPair vp = hvx_vec_f16_to_f32(*vsrc++);
-        *vdst++ = Q6_V_lo_W(vp);
-        *vdst++ = Q6_V_hi_W(vp);
+    const uint32_t nvec = n >> 6;
+    const uint32_t rem  = n & 63u;
+    _Pragma("unroll(4)")
+    for (uint32_t i = 0; i < nvec; ++i) {
+        const HVX_VectorPair vp = hvx_vec_f16_to_f32(vsrc[i]);
+        vdst[i * 2 + 0] = Q6_V_lo_W(vp);
+        vdst[i * 2 + 1] = Q6_V_hi_W(vp);
     }
-    if (i < n) {
-        const HVX_VectorPair vp = hvx_vec_f16_to_f32(*vsrc);
-        const uint32_t rem = n - i;
-        if (rem >= 32) {
-            *vdst++ = Q6_V_lo_W(vp);
-            if (rem > 32) {
-                hvx_vec_store_a(vdst, (rem - 32) * sizeof(float), Q6_V_hi_W(vp));
+    if (rem) {
+        const HVX_VectorPair vp = hvx_vec_f16_to_f32(vsrc[nvec]);
+        if (rem >= 32u) {
+            vdst[nvec * 2] = Q6_V_lo_W(vp);
+            if (rem > 32u) {
+                hvx_vec_store_a(&vdst[nvec * 2 + 1], (rem - 32u) * sizeof(float), Q6_V_hi_W(vp));
             }
         } else {
-            hvx_vec_store_a(vdst, rem * sizeof(float), Q6_V_lo_W(vp));
+            hvx_vec_store_a(&vdst[nvec * 2], rem * sizeof(float), Q6_V_lo_W(vp));
         }
     }
 }
@@ -62,20 +61,22 @@ static __attribute__((noinline)) void concat_cvt_f32_to_f16_aa(
 
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
     HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
+    const HVX_Vector f16_max         = Q6_V_vsplat_R(0x477fe000); //  65504.0f
+    const HVX_Vector f16_min         = Q6_V_vsplat_R(0xc77fe000); // -65504.0f
 
-    uint32_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        const HVX_Vector v0 = hvx_vec_clamp_f16_f32(vsrc[0]);
-        const HVX_Vector v1 = hvx_vec_clamp_f16_f32(vsrc[1]);
-        vsrc += 2;
-        *vdst++ = hvx_vec_f32_to_f16(v0, v1);
+    const uint32_t nvec = n >> 6;
+    const uint32_t rem  = n & 63u;
+    _Pragma("unroll(4)")
+    for (uint32_t i = 0; i < nvec; ++i) {
+        const HVX_Vector v0 = hvx_vec_clamp_f16_f32_v(vsrc[i * 2 + 0], f16_min, f16_max);
+        const HVX_Vector v1 = hvx_vec_clamp_f16_f32_v(vsrc[i * 2 + 1], f16_min, f16_max);
+        vdst[i] = hvx_vec_f32_to_f16(v0, v1);
     }
-    if (i < n) {
-        const uint32_t rem = n - i;
-        const HVX_Vector v0 = hvx_vec_clamp_f16_f32(vsrc[0]);
-        const HVX_Vector v1 = (rem > 32) ? hvx_vec_clamp_f16_f32(vsrc[1]) : Q6_V_vzero();
+    if (rem) {
+        const HVX_Vector v0 = hvx_vec_clamp_f16_f32_v(vsrc[nvec * 2 + 0], f16_min, f16_max);
+        const HVX_Vector v1 = (rem > 32u) ? hvx_vec_clamp_f16_f32_v(vsrc[nvec * 2 + 1], f16_min, f16_max) : Q6_V_vzero();
         const HVX_Vector out = hvx_vec_f32_to_f16(v0, v1);
-        hvx_vec_store_a(vdst, rem * sizeof(__fp16), out);
+        hvx_vec_store_a(&vdst[nvec], rem * sizeof(__fp16), out);
     }
 }
 
@@ -163,6 +164,7 @@ static __attribute__((noinline)) void concat_transpose_cvt_f16_to_f32(
         hvx_transpose_64x64_h_gather(spad2, 128,
                                      src_base + c * src_stride, src_stride,
                                      offsets, nrows, MIN(ncols - c, 64));
+        _Pragma("unroll(4)")
         for (uint32_t r = 0; r < nrows; r++) {
             const HVX_Vector v = *(const HVX_Vector *) (spad2 + r * 128);
             const HVX_VectorPair vp = hvx_vec_f16_to_f32(v);
@@ -193,18 +195,22 @@ static __attribute__((noinline)) void concat_transpose_cvt_f32_to_f16(
                                          src_base + (c + 32) * src_stride, src_stride,
                                          offsets, nrows, chunk_cols - 32);
         }
+        const HVX_Vector f16_max = Q6_V_vsplat_R(0x477fe000);
+        const HVX_Vector f16_min = Q6_V_vsplat_R(0xc77fe000);
         if (chunk_cols > 32) {
+            _Pragma("unroll(4)")
             for (uint32_t r = 0; r < nrows; r++) {
                 const HVX_Vector * restrict vsrc = (const HVX_Vector *) (spad2 + r * 256);
-                const HVX_Vector v0 = hvx_vec_clamp_f16_f32(vsrc[0]);
-                const HVX_Vector v1 = hvx_vec_clamp_f16_f32(vsrc[1]);
+                const HVX_Vector v0 = hvx_vec_clamp_f16_f32_v(vsrc[0], f16_min, f16_max);
+                const HVX_Vector v1 = hvx_vec_clamp_f16_f32_v(vsrc[1], f16_min, f16_max);
                 *(HVX_Vector *) (dst_base + r * dst_stride + c * sizeof(__fp16)) = hvx_vec_f32_to_f16(v0, v1);
             }
         } else {
             const HVX_Vector zero = Q6_V_vzero();
+            _Pragma("unroll(4)")
             for (uint32_t r = 0; r < nrows; r++) {
                 const HVX_Vector * restrict vsrc = (const HVX_Vector *) (spad2 + r * 256);
-                const HVX_Vector v0 = hvx_vec_clamp_f16_f32(vsrc[0]);
+                const HVX_Vector v0 = hvx_vec_clamp_f16_f32_v(vsrc[0], f16_min, f16_max);
                 *(HVX_Vector *) (dst_base + r * dst_stride + c * sizeof(__fp16)) = hvx_vec_f32_to_f16(v0, zero);
             }
         }
