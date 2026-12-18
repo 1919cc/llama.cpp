@@ -733,6 +733,120 @@ int op_sum(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+static const int32_t c_argmax_lane_idx_f32[32] __attribute__((aligned(128))) = {
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+};
+
+// 4-way argmax using one shared index counter; lane offsets (+32/+64/+96) and base_idx are added after the loop
+#if __HVX_ARCH__ >= 85
+static inline void hvx_argmax_chunk_f32_4way(
+#else
+static void __attribute__((noinline)) hvx_argmax_chunk_f32_4way(
+#endif
+    const uint8_t * restrict src,
+    uint32_t                 cnt,
+    uint32_t                 base_idx,
+    float *                  best_val,
+    int32_t *                best_idx
+) {
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+    const HVX_Vector v_step128       = Q6_V_vsplat_R(128);
+    const HVX_Vector v_step32        = Q6_V_vsplat_R(32);
+    HVX_Vector       v_cur           = *(const HVX_Vector *) c_argmax_lane_idx_f32;
+    HVX_Vector       vmax0           = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector       vmax1           = vmax0;
+    HVX_Vector       vmax2           = vmax0;
+    HVX_Vector       vmax3           = vmax0;
+    HVX_Vector       vidx0           = Q6_V_vzero();
+    HVX_Vector       vidx1           = vidx0;
+    HVX_Vector       vidx2           = vidx0;
+    HVX_Vector       vidx3           = vidx0;
+
+    const uint32_t nvec  = cnt / VLEN_FP32;
+    const uint32_t nloe  = cnt % VLEN_FP32;
+    const uint32_t nvec4 = nvec >> 2;
+
+    for (uint32_t g = 0; g < nvec4; ++g) {
+        const uint32_t       vi = g << 2;
+        const HVX_Vector     v0 = vsrc[vi + 0];
+        const HVX_Vector     v1 = vsrc[vi + 1];
+        const HVX_Vector     v2 = vsrc[vi + 2];
+        const HVX_Vector     v3 = vsrc[vi + 3];
+        const HVX_VectorPred p0 = Q6_Q_vcmp_gt_VsfVsf(v0, vmax0);
+        const HVX_VectorPred p1 = Q6_Q_vcmp_gt_VsfVsf(v1, vmax1);
+        const HVX_VectorPred p2 = Q6_Q_vcmp_gt_VsfVsf(v2, vmax2);
+        const HVX_VectorPred p3 = Q6_Q_vcmp_gt_VsfVsf(v3, vmax3);
+        vmax0 = Q6_V_vmux_QVV(p0, v0, vmax0);
+        vidx0 = Q6_V_vmux_QVV(p0, v_cur, vidx0);
+        vmax1 = Q6_V_vmux_QVV(p1, v1, vmax1);
+        vidx1 = Q6_V_vmux_QVV(p1, v_cur, vidx1);
+        vmax2 = Q6_V_vmux_QVV(p2, v2, vmax2);
+        vidx2 = Q6_V_vmux_QVV(p2, v_cur, vidx2);
+        vmax3 = Q6_V_vmux_QVV(p3, v3, vmax3);
+        vidx3 = Q6_V_vmux_QVV(p3, v_cur, vidx3);
+        v_cur = Q6_Vw_vadd_VwVw(v_cur, v_step128);
+    }
+
+    vidx1 = Q6_Vw_vadd_VwVw(vidx1, v_step32);
+    vidx2 = Q6_Vw_vadd_VwVw(vidx2, Q6_V_vsplat_R(64));
+    vidx3 = Q6_Vw_vadd_VwVw(vidx3, Q6_V_vsplat_R(96));
+
+    const HVX_VectorPred t01 = Q6_Q_or_QQ(
+        Q6_Q_vcmp_gt_VsfVsf(vmax1, vmax0),
+        Q6_Q_and_QQn(Q6_Q_vcmp_gt_VwVw(vidx0, vidx1), Q6_Q_vcmp_gt_VsfVsf(vmax0, vmax1)));
+    const HVX_Vector vm01 = Q6_V_vmux_QVV(t01, vmax1, vmax0);
+    const HVX_Vector vi01 = Q6_V_vmux_QVV(t01, vidx1, vidx0);
+
+    const HVX_VectorPred t23 = Q6_Q_or_QQ(
+        Q6_Q_vcmp_gt_VsfVsf(vmax3, vmax2),
+        Q6_Q_and_QQn(Q6_Q_vcmp_gt_VwVw(vidx2, vidx3), Q6_Q_vcmp_gt_VsfVsf(vmax2, vmax3)));
+    const HVX_Vector vm23 = Q6_V_vmux_QVV(t23, vmax3, vmax2);
+    const HVX_Vector vi23 = Q6_V_vmux_QVV(t23, vidx3, vidx2);
+
+    const HVX_VectorPred t02 = Q6_Q_or_QQ(
+        Q6_Q_vcmp_gt_VsfVsf(vm23, vm01),
+        Q6_Q_and_QQn(Q6_Q_vcmp_gt_VwVw(vi01, vi23), Q6_Q_vcmp_gt_VsfVsf(vm01, vm23)));
+    HVX_Vector vmax = Q6_V_vmux_QVV(t02, vm23, vm01);
+    HVX_Vector vidx = Q6_V_vmux_QVV(t02, vi23, vi01);
+
+    for (uint32_t vi = nvec4 << 2; vi < nvec; ++vi) {
+        const HVX_Vector     v    = vsrc[vi];
+        const HVX_VectorPred pred = Q6_Q_vcmp_gt_VsfVsf(v, vmax);
+        vmax  = Q6_V_vmux_QVV(pred, v, vmax);
+        vidx  = Q6_V_vmux_QVV(pred, v_cur, vidx);
+        v_cur = Q6_Vw_vadd_VwVw(v_cur, v_step32);
+    }
+
+    if (nloe) {
+        const HVX_Vector     v     = vsrc[nvec];
+        const HVX_VectorPred valid = Q6_Q_vsetq_R(nloe * sizeof(float));
+        const HVX_VectorPred pred  = Q6_Q_and_QQ(valid, Q6_Q_vcmp_gt_VsfVsf(v, vmax));
+        vmax = Q6_V_vmux_QVV(pred, v, vmax);
+        vidx = Q6_V_vmux_QVV(pred, v_cur, vidx);
+    }
+
+    for (uint32_t shift = 64; shift >= 4; shift >>= 1) {
+        const HVX_Vector     v_val_r = Q6_V_vror_VR(vmax, shift);
+        const HVX_Vector     v_idx_r = Q6_V_vror_VR(vidx, shift);
+        const HVX_VectorPred gt      = Q6_Q_vcmp_gt_VsfVsf(v_val_r, vmax);
+        const HVX_VectorPred lt_idx  = Q6_Q_vcmp_gt_VwVw(vidx, v_idx_r);
+        const HVX_VectorPred take    = Q6_Q_or_QQ(gt, Q6_Q_and_QQn(lt_idx, Q6_Q_vcmp_gt_VsfVsf(vmax, v_val_r)));
+        vmax = Q6_V_vmux_QVV(take, v_val_r, vmax);
+        vidx = Q6_V_vmux_QVV(take, v_idx_r, vidx);
+    }
+
+    const int32_t val_bits = Q6_R_vextract_VR(vmax, 0);
+    float         c_val;
+    memcpy(&c_val, &val_bits, sizeof(float));
+    const int32_t c_idx = (int32_t) base_idx + Q6_R_vextract_VR(vidx, 0);
+
+    if (c_val > *best_val) {
+        *best_val = c_val;
+        *best_idx = c_idx;
+    }
+}
+
 static void __attribute__((noinline)) hvx_argmax_chunk_f32(
     const uint8_t * restrict src,
     uint32_t                 cnt,
@@ -740,16 +854,19 @@ static void __attribute__((noinline)) hvx_argmax_chunk_f32(
     float *                  best_val,
     int32_t *                best_idx
 ) {
-    static const int32_t c_lane_idx[32] __attribute__((aligned(128))) = {
-         0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-    };
+#if __HVX_ARCH__ >= 85
+    hvx_argmax_chunk_f32_4way(src, cnt, base_idx, best_val, best_idx);
+#else
+    if (cnt >= 1024u) {
+        hvx_argmax_chunk_f32_4way(src, cnt, base_idx, best_val, best_idx);
+        return;
+    }
 
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
     const HVX_Vector v_step64        = Q6_V_vsplat_R(64);
     const HVX_Vector v_step32        = Q6_V_vsplat_R(32);
     const HVX_Vector v_base          = Q6_V_vsplat_R((int32_t) base_idx);
-    HVX_Vector       v_cur0          = Q6_Vw_vadd_VwVw(*(const HVX_Vector *) c_lane_idx, v_base);
+    HVX_Vector       v_cur0          = Q6_Vw_vadd_VwVw(*(const HVX_Vector *) c_argmax_lane_idx_f32, v_base);
     HVX_Vector       v_cur1          = Q6_Vw_vadd_VwVw(v_cur0, v_step32);
     HVX_Vector       vmax0           = hvx_vec_splat_f32(-INFINITY);
     HVX_Vector       vmax1           = vmax0;
@@ -816,6 +933,7 @@ static void __attribute__((noinline)) hvx_argmax_chunk_f32(
         *best_val = c_val;
         *best_idx = c_idx;
     }
+#endif
 }
 
 static void __attribute__((noinline)) hvx_argmax_block_f16_u16(
