@@ -218,11 +218,92 @@ static inline HVX_Vector hvx_vec_reduce_max2_f32(HVX_Vector in, HVX_Vector _max)
         return scalar_reduce(v);                                                            \
     } while(0)
 
+#define hvx_reduce_sum_f32_body(src_type)                                                   \
+    do {                                                                                    \
+        const src_type * restrict vsrc = (const src_type *) src;                            \
+        const uint32_t nvec  = (uint32_t) num_elems / 32u;                                  \
+        const uint32_t nloe  = (uint32_t) num_elems % 32u;                                  \
+        const uint32_t nvec4 = nvec >> 2;                                                   \
+                                                                                            \
+        HVX_Vector acc0 = Q6_V_vzero();                                                     \
+        HVX_Vector acc1 = Q6_V_vzero();                                                     \
+        HVX_Vector acc2 = Q6_V_vzero();                                                     \
+        HVX_Vector acc3 = Q6_V_vzero();                                                     \
+                                                                                            \
+        for (uint32_t g = 0; g < nvec4; ++g) {                                              \
+            const uint32_t i = g << 2;                                                      \
+            acc0 = Q6_Vqf32_vadd_Vqf32Vsf(acc0, vsrc[i + 0]);                               \
+            acc1 = Q6_Vqf32_vadd_Vqf32Vsf(acc1, vsrc[i + 1]);                               \
+            acc2 = Q6_Vqf32_vadd_Vqf32Vsf(acc2, vsrc[i + 2]);                               \
+            acc3 = Q6_Vqf32_vadd_Vqf32Vsf(acc3, vsrc[i + 3]);                               \
+        }                                                                                   \
+        uint32_t i = nvec4 << 2;                                                            \
+        if (nvec & 2u) {                                                                    \
+            acc0 = Q6_Vqf32_vadd_Vqf32Vsf(acc0, vsrc[i + 0]);                               \
+            acc1 = Q6_Vqf32_vadd_Vqf32Vsf(acc1, vsrc[i + 1]);                               \
+            i += 2u;                                                                        \
+        }                                                                                   \
+        if (nvec & 1u) {                                                                    \
+            acc2 = Q6_Vqf32_vadd_Vqf32Vsf(acc2, vsrc[i]);                                   \
+        }                                                                                   \
+        if (nloe) {                                                                         \
+            const HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * sizeof(float));                \
+            acc3 = Q6_Vqf32_vadd_Vqf32Vsf(acc3, Q6_V_vand_QV(bmask, vsrc[nvec]));           \
+        }                                                                                   \
+        HVX_Vector acc = Q6_Vqf32_vadd_Vqf32Vqf32(                                          \
+            Q6_Vqf32_vadd_Vqf32Vqf32(acc0, acc1),                                           \
+            Q6_Vqf32_vadd_Vqf32Vqf32(acc2, acc3));                                          \
+        return hvx_vec_get_f32(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(acc)));           \
+    } while (0)
+
+#define hvx_sum_of_squares_f32_body(src_type)                                               \
+    do {                                                                                    \
+        const src_type * restrict vsrc = (const src_type *) src;                            \
+        const uint32_t nvec  = (uint32_t) num_elems / 32u;                                  \
+        const uint32_t nloe  = (uint32_t) num_elems % 32u;                                  \
+        const uint32_t nvec4 = nvec >> 2;                                                   \
+                                                                                            \
+        HVX_Vector acc0 = Q6_V_vzero();                                                     \
+        HVX_Vector acc1 = Q6_V_vzero();                                                     \
+        HVX_Vector acc2 = Q6_V_vzero();                                                     \
+        HVX_Vector acc3 = Q6_V_vzero();                                                     \
+                                                                                            \
+        for (uint32_t g = 0; g < nvec4; ++g) {                                              \
+            const uint32_t i  = g << 2;                                                     \
+            const HVX_Vector v0 = vsrc[i + 0];                                              \
+            const HVX_Vector v1 = vsrc[i + 1];                                              \
+            const HVX_Vector v2 = vsrc[i + 2];                                              \
+            const HVX_Vector v3 = vsrc[i + 3];                                              \
+            acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(v0, v0));            \
+            acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(v1, v1));            \
+            acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(v2, v2));            \
+            acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vmpy_VsfVsf(v3, v3));            \
+        }                                                                                   \
+        uint32_t i = nvec4 << 2;                                                            \
+        if (nvec & 2u) {                                                                    \
+            const HVX_Vector v0 = vsrc[i + 0];                                              \
+            const HVX_Vector v1 = vsrc[i + 1];                                              \
+            acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(v0, v0));            \
+            acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(v1, v1));            \
+            i += 2u;                                                                        \
+        }                                                                                   \
+        if (nvec & 1u) {                                                                    \
+            const HVX_Vector v = vsrc[i];                                                   \
+            acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(v, v));              \
+        }                                                                                   \
+        if (nloe) {                                                                         \
+            const HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * sizeof(float));                \
+            const HVX_Vector v = Q6_V_vand_QV(bmask, vsrc[nvec]);                           \
+            acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vmpy_VsfVsf(v, v));              \
+        }                                                                                   \
+        HVX_Vector acc = Q6_Vqf32_vadd_Vqf32Vqf32(                                          \
+            Q6_Vqf32_vadd_Vqf32Vqf32(acc0, acc1),                                           \
+            Q6_Vqf32_vadd_Vqf32Vqf32(acc2, acc3));                                          \
+        return hvx_vec_get_f32(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(acc)));           \
+    } while (0)
+
 #define HVX_REDUCE_MAX_OP(acc, val) Q6_Vsf_vmax_VsfVsf(acc, val)
-#define HVX_REDUCE_SUM_OP(acc, val) Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_equals_Vqf32(acc), val)
-#define HVX_SUM_SQ_OP(acc, val) Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(val, val))
 #define HVX_REDUCE_MAX_SCALAR(v) hvx_vec_get_f32(v)
-#define HVX_REDUCE_SUM_SCALAR(v) hvx_vec_get_f32(Q6_Vsf_equals_Vqf32(v))
 
 // Max variants
 
@@ -248,14 +329,12 @@ static inline float hvx_reduce_max_f32(const uint8_t * restrict src, const int n
 // Sum variants
 
 static inline float hvx_reduce_sum_f32_a(const uint8_t * restrict src, const int num_elems) {
-    HVX_Vector init_vec = Q6_V_vsplat_R(0);
     assert((unsigned long) src % 128 == 0);
-    hvx_reduce_loop_body(HVX_Vector, init_vec, init_vec, HVX_REDUCE_SUM_OP, hvx_vec_reduce_sum_qf32, HVX_REDUCE_SUM_SCALAR);
+    hvx_reduce_sum_f32_body(HVX_Vector);
 }
 
 static inline float hvx_reduce_sum_f32_u(const uint8_t * restrict src, const int num_elems) {
-    HVX_Vector init_vec = Q6_V_vsplat_R(0);
-    hvx_reduce_loop_body(HVX_UVector, init_vec, init_vec, HVX_REDUCE_SUM_OP, hvx_vec_reduce_sum_qf32, HVX_REDUCE_SUM_SCALAR);
+    hvx_reduce_sum_f32_body(HVX_UVector);
 }
 
 static inline float hvx_reduce_sum_f32(const uint8_t * restrict src, const int num_elems) {
@@ -269,14 +348,12 @@ static inline float hvx_reduce_sum_f32(const uint8_t * restrict src, const int n
 // Sum of squares variants
 
 static inline float hvx_sum_of_squares_f32_a(const uint8_t * restrict src, const int num_elems) {
-    HVX_Vector init_vec = Q6_V_vsplat_R(0);
     assert((uintptr_t) src % 128 == 0);
-    hvx_reduce_loop_body(HVX_Vector, init_vec, init_vec, HVX_SUM_SQ_OP, hvx_vec_reduce_sum_qf32, HVX_REDUCE_SUM_SCALAR);
+    hvx_sum_of_squares_f32_body(HVX_Vector);
 }
 
 static inline float hvx_sum_of_squares_f32_u(const uint8_t * restrict src, const int num_elems) {
-    HVX_Vector init_vec = Q6_V_vsplat_R(0);
-    hvx_reduce_loop_body(HVX_UVector, init_vec, init_vec, HVX_SUM_SQ_OP, hvx_vec_reduce_sum_qf32, HVX_REDUCE_SUM_SCALAR);
+    hvx_sum_of_squares_f32_body(HVX_UVector);
 }
 
 static inline float hvx_sum_of_squares_f32(const uint8_t * restrict src, const int num_elems) {
@@ -359,37 +436,64 @@ static inline void hvx_argmax_f32(
         16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
     };
 
-    const HVX_Vector v_init_idx = *(const HVX_Vector *) c_lane_idx;
-    const HVX_Vector v_step     = Q6_V_vsplat_R(32);
-    HVX_Vector v_cur_idx        = Q6_Vw_vadd_VwVw(v_init_idx, Q6_V_vsplat_R((int32_t) offset));
-    HVX_Vector v_max_val        = hvx_vec_splat_f32(-INFINITY);
-    HVX_Vector v_max_idx        = v_cur_idx;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+    const HVX_Vector v_step64 = Q6_V_vsplat_R(64);
+    const HVX_Vector v_step32 = Q6_V_vsplat_R(32);
+    const HVX_Vector v_base   = Q6_V_vsplat_R((int32_t) offset);
+    HVX_Vector v_cur0 = Q6_Vw_vadd_VwVw(*(const HVX_Vector *) c_lane_idx, v_base);
+    HVX_Vector v_cur1 = Q6_Vw_vadd_VwVw(v_cur0, v_step32);
+    HVX_Vector vmax0  = hvx_vec_splat_f32(-INFINITY);
+    HVX_Vector vmax1  = vmax0;
+    HVX_Vector vidx0  = v_base;
+    HVX_Vector vidx1  = v_base;
 
-    const HVX_Vector * vsrc = (const HVX_Vector *) src;
-    const uint32_t nvec = n / 32;
+    const uint32_t nvec  = n / 32u;
+    const uint32_t nvec2 = nvec >> 1;
 
-    for (uint32_t vi = 0; vi < nvec; vi++) {
-        HVX_Vector v = vsrc[vi];
-        HVX_VectorPred pred = Q6_Q_vcmp_gt_VsfVsf(v, v_max_val);
-        v_max_val = Q6_V_vmux_QVV(pred, v, v_max_val);
-        v_max_idx = Q6_V_vmux_QVV(pred, v_cur_idx, v_max_idx);
-        v_cur_idx = Q6_Vw_vadd_VwVw(v_cur_idx, v_step);
+    for (uint32_t g = 0; g < nvec2; ++g) {
+        const uint32_t vi = g << 1;
+        const HVX_Vector v0 = vsrc[vi + 0];
+        const HVX_Vector v1 = vsrc[vi + 1];
+        const HVX_VectorPred p0 = Q6_Q_vcmp_gt_VsfVsf(v0, vmax0);
+        const HVX_VectorPred p1 = Q6_Q_vcmp_gt_VsfVsf(v1, vmax1);
+        vmax0  = Q6_V_vmux_QVV(p0, v0, vmax0);
+        vidx0  = Q6_V_vmux_QVV(p0, v_cur0, vidx0);
+        vmax1  = Q6_V_vmux_QVV(p1, v1, vmax1);
+        vidx1  = Q6_V_vmux_QVV(p1, v_cur1, vidx1);
+        v_cur0 = Q6_Vw_vadd_VwVw(v_cur0, v_step64);
+        v_cur1 = Q6_Vw_vadd_VwVw(v_cur1, v_step64);
     }
 
-    HVX_VectorAlias u_val, u_idx;
-    u_val.v = v_max_val;
-    u_idx.v = v_max_idx;
+    // Tie-break on equal values by choosing the lower index (IEEE-754 exact via !lt).
+    const HVX_VectorPred gt1   = Q6_Q_vcmp_gt_VsfVsf(vmax1, vmax0);
+    const HVX_VectorPred lt1   = Q6_Q_vcmp_gt_VsfVsf(vmax0, vmax1);
+    const HVX_VectorPred take1 = Q6_Q_or_QQ(gt1, Q6_Q_and_QQn(Q6_Q_vcmp_gt_VwVw(vidx0, vidx1), lt1));
+    HVX_Vector vmax = Q6_V_vmux_QVV(take1, vmax1, vmax0);
+    HVX_Vector vidx = Q6_V_vmux_QVV(take1, vidx1, vidx0);
 
-    float best_val = u_val.fp32[0];
-    int32_t best_idx = (int32_t) u_idx.w[0];
-    for (int i = 1; i < 32; i++) {
-        if (u_val.fp32[i] > best_val) {
-            best_val = u_val.fp32[i];
-            best_idx = (int32_t) u_idx.w[i];
-        }
+    if (nvec & 1u) {
+        const HVX_Vector v = vsrc[nvec - 1u];
+        const HVX_VectorPred pred = Q6_Q_vcmp_gt_VsfVsf(v, vmax);
+        vmax = Q6_V_vmux_QVV(pred, v, vmax);
+        vidx = Q6_V_vmux_QVV(pred, v_cur0, vidx);
     }
 
-    for (uint32_t i = nvec * 32; i < n; i++) {
+    for (uint32_t shift = 64; shift >= 4; shift >>= 1) {
+        const HVX_Vector v_val_r    = Q6_V_vror_VR(vmax, shift);
+        const HVX_Vector v_idx_r    = Q6_V_vror_VR(vidx, shift);
+        const HVX_VectorPred gt     = Q6_Q_vcmp_gt_VsfVsf(v_val_r, vmax);
+        const HVX_VectorPred lt     = Q6_Q_vcmp_gt_VsfVsf(vmax, v_val_r);
+        const HVX_VectorPred lt_idx = Q6_Q_vcmp_gt_VwVw(vidx, v_idx_r);
+        const HVX_VectorPred take   = Q6_Q_or_QQ(gt, Q6_Q_and_QQn(lt_idx, lt));
+        vmax = Q6_V_vmux_QVV(take, v_val_r, vmax);
+        vidx = Q6_V_vmux_QVV(take, v_idx_r, vidx);
+    }
+
+    union { int32_t i; float f; } u_best = { .i = Q6_R_vextract_VR(vmax, 0) };
+    float best_val   = u_best.f;
+    int32_t best_idx = Q6_R_vextract_VR(vidx, 0);
+
+    for (uint32_t i = nvec * 32u; i < n; i++) {
         if (src[i] > best_val) {
             best_val = src[i];
             best_idx = (int32_t) (offset + i);
@@ -414,10 +518,9 @@ static inline HVX_Vector hvx_vec_reduce_abs_max_half_f16(HVX_Vector v) {
 }
 
 #undef hvx_reduce_loop_body
+#undef hvx_reduce_sum_f32_body
+#undef hvx_sum_of_squares_f32_body
 #undef HVX_REDUCE_MAX_OP
-#undef HVX_REDUCE_SUM_OP
 #undef HVX_REDUCE_MAX_SCALAR
-#undef HVX_REDUCE_SUM_SCALAR
-#undef HVX_SUM_SQ_OP
 
 #endif /* HVX_REDUCE_H */
