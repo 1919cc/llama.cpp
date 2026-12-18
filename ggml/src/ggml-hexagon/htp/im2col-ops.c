@@ -145,7 +145,17 @@ static void im2col_blocked_dma_stage(struct htp_im2col_context * ictx, dma_queue
     }
 }
 
-#define IM2COL_BLOCKED_COMPUTE_BODY(FNAME, DST_CTYPE, COPY_FN, SPLAT_FN)                         \
+static inline void im2col_store_small_f16(uint16_t * out, const float * vrow, uint32_t kw_bytes, HVX_Vector zero) {
+    const HVX_Vector v0 = hvx_vmemu(vrow);
+    hvx_vec_store_u(out, kw_bytes, hvx_vec_f32_to_f16(v0, zero));
+}
+
+static inline void im2col_store_small_f32(float * out, const float * vrow, uint32_t kw_bytes, HVX_Vector zero) {
+    (void) zero;
+    hvx_vec_store_u(out, kw_bytes, hvx_vmemu(vrow));
+}
+
+#define IM2COL_BLOCKED_COMPUTE_BODY(FNAME, DST_CTYPE, COPY_FN, SPLAT_FN, STORE_SMALL_FN)         \
 static void FNAME(                                                                               \
     const struct htp_im2col_context * ictx,                                                      \
     void * restrict dstb_raw, const float * restrict srcb,                                       \
@@ -161,42 +171,67 @@ static void FNAME(                                                              
     const uint32_t Wb = ictx->pe_wb;                                                             \
     const uint32_t patch_stride = ictx->patch_stride;                                            \
     const int32_t  win0 = (int32_t) c0 * s0 - p0;                                                \
+    const HVX_Vector zero = Q6_V_vzero();                                                        \
+    const uint32_t kw_bytes = KW * (uint32_t) sizeof(DST_CTYPE);                                 \
                                                                                                  \
     for (uint32_t j = 0; j < nb; j++) {                                                          \
         const uint32_t iow       = c0 + j;                                                       \
         DST_CTYPE *    dst_patch = dstb + (size_t) j * patch_stride;                             \
         const int32_t  iiw0      = (int32_t) iow * s0 - p0;                                      \
+        const int32_t  lo        = iiw0 < 0 ? -iiw0 : 0;                                         \
+        int32_t        hi        = (int32_t) IW - iiw0;                                          \
+        if (hi > (int32_t) KW) {                                                                 \
+            hi = (int32_t) KW;                                                                   \
+        }                                                                                        \
+        const bool     full_kw   = (d0 == 1) && (lo == 0) && (hi == (int32_t) KW);               \
+        const int32_t  src_off   = iiw0 + lo - win0;                                             \
+        const uint32_t copy_n    = (hi > lo) ? (uint32_t) (hi - lo) : 0;                         \
+                                                                                                 \
         for (uint32_t ikh = 0; ikh < KH; ikh++) {                                                \
             const int32_t iih = (int32_t) ioh * s1 + (int32_t) ikh * d1 - p1;                    \
             const int     okh = (iih >= 0 && iih < (int32_t) IH);                                \
-            for (uint32_t iic = 0; iic < IC; iic++) {                                            \
-                DST_CTYPE * out_run = dst_patch + (size_t) (iic * KH + ikh) * KW;                \
-                if (!okh) {                                                                      \
-                    SPLAT_FN(out_run, 0, KW);                                                    \
-                    continue;                                                                    \
-                }                                                                                \
-                const float * vrow = srcb + (size_t) (iic * KH + ikh) * Wb;                      \
-                if (d0 == 1) {                                                                   \
-                    const int32_t lo = iiw0 < 0 ? -iiw0 : 0;                                     \
-                    int32_t       hi = (int32_t) IW - iiw0;                                      \
-                    if (hi > (int32_t) KW) {                                                     \
-                        hi = (int32_t) KW;                                                       \
-                    }                                                                            \
-                    if (hi <= lo) {                                                              \
-                        SPLAT_FN(out_run, 0, KW);                                                \
+            if (!okh || (d0 == 1 && copy_n == 0)) {                                              \
+                for (uint32_t iic = 0; iic < IC; iic++) {                                        \
+                    DST_CTYPE * out_run = dst_patch + (size_t) (iic * KH + ikh) * KW;            \
+                    if (kw_bytes <= VLEN) {                                                      \
+                        hvx_vec_store_u(out_run, kw_bytes, zero);                                \
                     } else {                                                                     \
-                        if (lo > 0) {                                                            \
-                            SPLAT_FN(out_run, 0, (uint32_t) lo);                                 \
-                        }                                                                        \
-                        COPY_FN((uint8_t *) (out_run + lo),                                      \
-                                (const uint8_t *) (vrow + (iiw0 + lo - win0)),                   \
-                                (uint32_t) (hi - lo));                                           \
-                        if (hi < (int32_t) KW) {                                                 \
-                            SPLAT_FN(out_run + hi, 0, (uint32_t) (KW - hi));                     \
-                        }                                                                        \
+                        SPLAT_FN(out_run, 0, KW);                                                \
                     }                                                                            \
-                    continue;                                                                    \
                 }                                                                                \
+                continue;                                                                        \
+            }                                                                                    \
+            if (full_kw && KW <= VLEN_FP32) {                                                    \
+                const float * vrow  = srcb + (size_t) ikh * Wb + src_off;                        \
+                DST_CTYPE *   out   = dst_patch + (size_t) ikh * KW;                             \
+                const size_t  vstep = (size_t) KH * Wb;                                          \
+                const size_t  ostep = (size_t) KH * KW;                                          \
+                for (uint32_t iic = 0; iic < IC; iic++) {                                        \
+                    STORE_SMALL_FN(out, vrow, kw_bytes, zero);                                   \
+                    vrow += vstep;                                                               \
+                    out  += ostep;                                                               \
+                }                                                                                \
+                continue;                                                                        \
+            }                                                                                    \
+            if (d0 == 1) {                                                                       \
+                for (uint32_t iic = 0; iic < IC; iic++) {                                        \
+                    DST_CTYPE *   out_run = dst_patch + (size_t) (iic * KH + ikh) * KW;          \
+                    const float * vrow    = srcb + (size_t) (iic * KH + ikh) * Wb;               \
+                    if (lo > 0) {                                                                \
+                        SPLAT_FN(out_run, 0, (uint32_t) lo);                                     \
+                    }                                                                            \
+                    COPY_FN((uint8_t *) (out_run + lo),                                          \
+                            (const uint8_t *) (vrow + src_off),                                  \
+                            copy_n);                                                             \
+                    if (hi < (int32_t) KW) {                                                     \
+                        SPLAT_FN(out_run + hi, 0, (uint32_t) (KW - hi));                         \
+                    }                                                                            \
+                }                                                                                \
+                continue;                                                                        \
+            }                                                                                    \
+            for (uint32_t iic = 0; iic < IC; iic++) {                                            \
+                DST_CTYPE *   out_run = dst_patch + (size_t) (iic * KH + ikh) * KW;              \
+                const float * vrow    = srcb + (size_t) (iic * KH + ikh) * Wb;                   \
                 for (uint32_t ikw = 0; ikw < KW; ikw += 64) {                                    \
                     const uint32_t chunk = MIN(KW - ikw, 64);                                    \
                     for (uint32_t c = 0; c < chunk; c++) {                                       \
@@ -210,8 +245,8 @@ static void FNAME(                                                              
     }                                                                                            \
 }
 
-IM2COL_BLOCKED_COMPUTE_BODY(im2col_blocked_compute_f16, uint16_t, hvx_copy_f16_f32_uu, hvx_splat_u16_u)
-IM2COL_BLOCKED_COMPUTE_BODY(im2col_blocked_compute_f32, float,    hvx_copy_f32_uu,     hvx_splat_f32_u)
+IM2COL_BLOCKED_COMPUTE_BODY(im2col_blocked_compute_f16, uint16_t, hvx_copy_f16_f32_uu, hvx_splat_u16_u, im2col_store_small_f16)
+IM2COL_BLOCKED_COMPUTE_BODY(im2col_blocked_compute_f32, float,    hvx_copy_f32_uu,     hvx_splat_f32_u, im2col_store_small_f32)
 
 // Offsets of one output patch in the staged window, for KH == 1: lane k reads channel k / KW at tap k % KW.
 // Lanes past the patch read the first element and are not stored.
@@ -313,8 +348,8 @@ static void FNAME(                                                              
     }                                                                                            \
 }
 
-IM2COL_GATHER_COMPUTE_BODY(im2col_gather_compute_f16, uint16_t, hvx_copy_f16_f32_uu)
-IM2COL_GATHER_COMPUTE_BODY(im2col_gather_compute_f32, float,    hvx_copy_f32_uu)
+IM2COL_GATHER_COMPUTE_BODY(im2col_gather_compute_f16, uint16_t, hvx_copy_f16_f32_ua)
+IM2COL_GATHER_COMPUTE_BODY(im2col_gather_compute_f32, float,    hvx_copy_f32_ua)
 
 static void im2col_blocked_dma_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
