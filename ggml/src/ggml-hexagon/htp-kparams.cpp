@@ -2133,10 +2133,21 @@ static bool htp_kparams_solve_repeat_get_rows(
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
-    if (src0->type != GGML_TYPE_F32  && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_I32  &&
-        src0->type != GGML_TYPE_Q1_0 && src0->type != GGML_TYPE_Q2_0 && src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q8_0 &&
-        src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
-        return false;
+    const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
+    const int  wtype = tiled ? htp_tiled_type(src0->type) : src0->type;
+
+    if (tiled) {
+        if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
+            wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_K &&
+            wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
+            return false;
+        }
+    } else {
+        if (wtype != GGML_TYPE_F32  && wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_BF16 && wtype != GGML_TYPE_I32  &&
+            wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q8_0 &&
+            wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
+            return false;
+        }
     }
 
     if (!ggml_is_contiguous_rows(src0) || !ggml_is_contiguous_rows(src1) || !ggml_is_contiguous_rows(dst)) {
@@ -2146,8 +2157,6 @@ static bool htp_kparams_solve_repeat_get_rows(
     if (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64) {
         return false;
     }
-
-    const bool tiled = ggml_hexagon_tensor_is_tiled(src0);
 
     if (src0->type == GGML_TYPE_I32) {
         if (dst->type != GGML_TYPE_I32 || tiled) {
@@ -2165,8 +2174,6 @@ static bool htp_kparams_solve_repeat_get_rows(
     const uint32_t ne11 = src1->ne[1];
     const uint32_t ne12 = src1->ne[2];
     const uint32_t nr   = ne10 * ne11 * ne12;
-
-    const int wtype = tiled ? htp_tiled_type(src0->type) : src0->type;
 
     if (tiled) {
         kparams->kernel_type = HTP_GET_ROWS_KERNEL_TILED;
