@@ -62,8 +62,19 @@ static __attribute__((noinline)) void timestep_compute_rows(float * restrict out
         float * out_sin = out_cos + col_stride;
 
         // sincos constants fill the register file, pipelining this loop spills them
+        uint32_t b = 0;
         #pragma clang loop pipeline(disable) unroll(disable)
-        for (uint32_t b = 0; b < nb; ++b) {
+        for (; b + 1 < nb; b += 2) {
+            HVX_Vector v_cos0, v_sin0, v_cos1, v_sin1;
+            const HVX_Vector x0 = hvx_vec_mul_f32_f32(v_t, hvx_vmem(freq + (b + 0) * HTP_TIMESTEP_BLOCK));
+            const HVX_Vector x1 = hvx_vec_mul_f32_f32(v_t, hvx_vmem(freq + (b + 1) * HTP_TIMESTEP_BLOCK));
+            hvx_vec_sincos_f32_pair(x0, x1, &v_cos0, &v_sin0, &v_cos1, &v_sin1);
+            hvx_vmem(out_cos + (b + 0) * HTP_TIMESTEP_BLOCK) = v_cos0;
+            hvx_vmem(out_sin + (b + 0) * HTP_TIMESTEP_BLOCK) = v_sin0;
+            hvx_vmem(out_cos + (b + 1) * HTP_TIMESTEP_BLOCK) = v_cos1;
+            hvx_vmem(out_sin + (b + 1) * HTP_TIMESTEP_BLOCK) = v_sin1;
+        }
+        if (b < nb) {
             HVX_Vector v_cos;
             HVX_Vector v_sin;
             hvx_vec_sincos_f32(hvx_vec_mul_f32_f32(v_t, hvx_vmem(freq + b * HTP_TIMESTEP_BLOCK)), &v_cos, &v_sin);
