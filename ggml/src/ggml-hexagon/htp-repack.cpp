@@ -363,9 +363,12 @@ private:
     int job_nct_ = 0;
 };
 
+// set while the caller runs repacks on its own threads
+static thread_local bool repack_on_caller = false;
+
 template <typename Fn>
 static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
-    if (slice_bytes <= 128 * 1024 || n_col_tiles <= 1) {
+    if (slice_bytes <= 128 * 1024 || n_col_tiles <= 1 || repack_on_caller) {
         fn(0, n_col_tiles);
         return;
     }
@@ -2804,6 +2807,30 @@ bool htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size
     range.ne[3] = 1;
     if (size > 0) {
         htp_repack_tensor_tiled(&range, data, size);
+    }
+    return true;
+}
+
+bool htp_repack_tensor_tiled_rows(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    const size_t  row    = ggml_row_size(tensor->type, tensor->ne[0]);
+    const size_t  matrix = (size_t) tensor->ne[1] * row;
+    const int64_t i0     = offset % matrix / row;
+    const int64_t n      = size / row;
+    if (offset % row != 0 || size % row != 0 || i0 % 32 != 0 || i0 + n > tensor->ne[1] || (n % 32 != 0 && i0 + n != tensor->ne[1])) {
+        return false;
+    }
+    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+
+    // the tiles of 32 rows are contiguous, so the range is a matrix of fewer rows
+    ggml_tensor range = *tensor;
+    range.data  = (uint8_t *) tensor->data + (offset / matrix * hex_round_up(tensor->ne[1], 32) + i0) * htp_tiled_row_size(tensor->type, tensor->ne[0]);
+    range.ne[1] = n;
+    range.ne[2] = 1;
+    range.ne[3] = 1;
+    if (size > 0) {
+        repack_on_caller = true;
+        htp_repack_tensor_tiled(&range, data, size);
+        repack_on_caller = false;
     }
     return true;
 }

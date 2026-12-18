@@ -3846,8 +3846,24 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
     return &dev_ctx->buffer_type;
 }
 
+// the rows that ggml_backend_hexagon_set_rows writes are multiples of this, 0 if the tensor cannot be written in parts
+static int64_t ggml_backend_hexagon_set_rows_align(const ggml_tensor * tensor) {
+    return (ggml_hexagon_tensor_get_flags(tensor) & HTP_TENSOR_TILED) ? 32 : 0;
+}
+
+// several threads can write different rows of a weight at once, the caller synchronizes the backend first
+static void ggml_backend_hexagon_set_rows(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(htp_repack_tensor_tiled_rows(tensor, data, offset, size));
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_set_rows_align") == 0) {
+        return (void *) ggml_backend_hexagon_set_rows_align;
+    }
+    if (strcmp(name, "ggml_backend_set_rows") == 0) {
+        return (void *) ggml_backend_hexagon_set_rows;
+    }
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *) ggml_backend_hexagon_split_buffer_type;
     }
