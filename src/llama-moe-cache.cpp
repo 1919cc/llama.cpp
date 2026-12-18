@@ -556,6 +556,7 @@ struct moe_cache_reader {
 
     static constexpr int32_t n_threads = 8;
     static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+    static constexpr size_t  rows_size = 512ull*1024;    // per read that its worker writes to the device
     static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
 
 #ifdef _WIN32
@@ -572,11 +573,15 @@ struct moe_cache_reader {
         native_file fd;
     };
 
+    // see ggml_backend_hexagon_set_rows
+    using set_rows_align_t = int64_t (*)(const ggml_tensor * tensor);
+    using set_rows_t       = void    (*)(ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+
     // a read into a slot and the upload from it
     struct piece {
         native_file     fd;
         size_t          offs;   // aligned
-        size_t          size;   // aligned
+        size_t          size;   // aligned, 0 if buf is already read
         size_t          n_need; // bytes that must be read, less than size at the end of the file
         size_t          align;
         uint8_t       * buf;    // the slot, nullptr if the piece is uploaded from src
@@ -585,6 +590,7 @@ struct moe_cache_reader {
         const uint8_t * src;
         size_t          skew;   // of src in buf
         size_t          n;      // bytes uploaded
+        set_rows_t      set_rows = nullptr; // the worker uploads the piece with it
     };
 
     struct slot {
@@ -599,6 +605,8 @@ struct moe_cache_reader {
         size_t slot_size;
         size_t next = 0;        // slot of the next piece
         bool   unified = false; // CPU buffer, the device can store the weights in another layout: upload whole experts
+        set_rows_align_t set_rows_align = nullptr; // the device can also be written by rows, from several threads
+        set_rows_t       set_rows       = nullptr;
     };
 
     // an expert that is read before the graph selects it
@@ -687,6 +695,9 @@ struct moe_cache_reader {
                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                 pad  = align_max;
                 st.unified   = true;
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                st.set_rows_align = (set_rows_align_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_rows_align");
+                st.set_rows       = (set_rows_t)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_rows");
                 st.slot_size = std::max(slot_size, GGML_PAD(max_expert, align_max) + align_max);
                 buf.reset(ggml_backend_buft_alloc_buffer(buft, n_slots*st.slot_size + pad));
             }
@@ -862,7 +873,10 @@ struct moe_cache_reader {
             const size_t i = n_taken++;
             const piece p = pieces[i];
             lock.unlock();
-            const bool res = read_piece(p);
+            const bool res = p.size == 0 || read_piece(p);
+            if (p.set_rows != nullptr) {
+                p.set_rows(p.dst, res && p.buf != nullptr ? p.buf + p.skew : p.src, p.dst_offs, p.n);
+            }
             lock.lock();
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
@@ -937,16 +951,32 @@ struct moe_cache_reader {
         // the workers are idle between uploads
         pieces.clear();
         std::vector<std::pair<ahead *, range>> ready;
+        auto add_read = [&](const file & f, const range & r, size_t done, size_t n, set_rows_t set_rows) {
+            const size_t offs   = (r.src - f.addr) + done;
+            const size_t skew   = offs & (f.align - 1);
+            const size_t n_read = GGML_PAD(skew + n, f.align);
+            const size_t start  = offs - skew;
+            pieces.push_back({ f.fd, start, n_read, std::min(n_read, f.size - start), f.align, nullptr, r.dst, r.offs + done, r.src + done, skew, n, set_rows });
+        };
+        // bytes of the rows after offs that a worker writes, within an expert
+        auto n_rows = [&](const ggml_tensor * dst, size_t offs) {
+            const size_t align = st.set_rows_align(dst)*dst->nb[1];
+            return std::min(dst->nb[2] - offs % dst->nb[2], std::max(align, rows_size/align*align));
+        };
+        auto use_rows = [&](const ggml_tensor * dst) {
+            return st.set_rows != nullptr && st.set_rows_align(dst) > 0;
+        };
+        bool any_rows = false;
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
             if (f == nullptr) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
             }
+            const size_t expert = r.dst->nb[2];
+            const bool   rows   = use_rows(r.dst);
+            any_rows = any_rows || rows;
             for (size_t done = 0; done < r.size; ) {
-                const size_t offs   = (r.src - f->addr) + done;
-                const size_t skew   = offs & (f->align - 1);
-                const size_t expert = r.dst->nb[2];
                 if (!aheads.empty() && r.size % expert == 0 && done % expert == 0) {
                     if (ahead * a = find_ahead(r.src + done, expert)) {
                         ready.push_back({ a, { r.dst, r.offs + done, r.src + done, expert } });
@@ -954,15 +984,22 @@ struct moe_cache_reader {
                         continue;
                     }
                 }
-                size_t n = std::min(r.size - done, st.slot_size - skew);
-                if (st.unified && n < r.size - done) {
-                    n -= n % expert;
+                size_t n;
+                if (rows) {
+                    n = std::min(r.size - done, n_rows(r.dst, r.offs + done));
+                } else {
+                    n = std::min(r.size - done, st.slot_size - ((r.src - f->addr + done) & (f->align - 1)));
+                    if (st.unified && n < r.size - done) {
+                        n -= n % expert;
+                    }
                 }
-                const size_t n_read = GGML_PAD(skew + n, f->align);
-                const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+                add_read(*f, r, done, n, rows ? st.set_rows : nullptr);
                 done += n;
             }
+        }
+        // the workers write to the device
+        if (any_rows) {
+            ggml_backend_synchronize(backend);
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -984,7 +1021,9 @@ struct moe_cache_reader {
                     }
                     s.busy = false;
                 }
-                pieces[n_disp].buf = s.data;
+                if (pieces[n_disp].size > 0) {
+                    pieces[n_disp].buf = s.data;
+                }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     n_ready = ++n_disp;
@@ -1004,16 +1043,29 @@ struct moe_cache_reader {
                 cv_done.wait(lock, [&, a = a] { return a->state != AHEAD_READING; });
                 res = a->state == AHEAD_READ;
             }
-            ggml_backend_tensor_set_async(backend, r.dst, res ? a->p.buf + a->p.skew : r.src, r.offs, r.size);
             bytes_ahead_used += res ? r.size : 0;
-            ahead_backend     = backend;
+            if (use_rows(r.dst)) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    for (size_t done = 0, n; done < r.size; done += n) {
+                        n = n_rows(r.dst, r.offs + done);
+                        pieces.push_back({ a->p.fd, 0, 0, 0, 0, res ? a->p.buf : nullptr, r.dst, r.offs + done, r.src + done, a->p.skew + done, n, st.set_rows });
+                    }
+                    state.resize(pieces.size(), 0);
+                }
+                dispatch(0);
+                continue;
+            }
+            ggml_backend_tensor_set_async(backend, r.dst, res ? a->p.buf + a->p.skew : r.src, r.offs, r.size);
+            ahead_backend = backend;
         }
 
         for (size_t i = 0; i < pieces.size(); ++i) {
             dispatch(i);
 
             const piece & p = pieces[i];
-            if (p.buf != nullptr) {
+            const bool read = i < n_disp;
+            if (read) {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
                 if (state[i] == 2 && ok) {
@@ -1021,7 +1073,12 @@ struct moe_cache_reader {
                     ok = false;
                 }
             }
-            if (p.buf != nullptr && state[i] == 1) {
+            if (p.set_rows != nullptr) {
+                if (!read) {
+                    p.set_rows(p.dst, p.src, p.dst_offs, p.n);
+                }
+                bytes += read && p.size > 0 && state[i] == 1 ? p.n : 0;
+            } else if (read && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
                 slot & s = st.slots[(st.next + i) % st.slots.size()];
                 if (s.event) {
