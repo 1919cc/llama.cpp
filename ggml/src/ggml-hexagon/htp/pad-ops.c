@@ -252,17 +252,28 @@ static void __attribute__((noinline)) pad_const_compute(void * ctx, const struct
 
     const uint32_t copy_len   = ov_end - ov_start;
     const uint32_t copy_bytes = copy_len * (uint32_t) s->type_size;
-    const uint32_t dst_off    = ov_start - task->off;
+    const uint32_t left_bytes = (ov_start - task->off) * (uint32_t) s->type_size;
 
-    if (copy_len < task->len) {
-        hvx_splat_u8_a(dst_spad, 0, total_bytes);
+    if (left_bytes > 0) {
+        hvx_splat_u8_a(dst_spad, 0, left_bytes);
     }
 
-    uint8_t * dst_interior = dst_spad + (size_t) dst_off * s->type_size;
+    uint8_t * dst_interior = dst_spad + left_bytes;
     if (((uintptr_t) dst_interior & (VLEN - 1)) == 0) {
         hvx_copy_aa(dst_interior, src_spad, copy_bytes, 1);
     } else {
         hvx_copy_ua(dst_interior, src_spad, copy_bytes, 1);
+    }
+
+    const uint32_t right_off = left_bytes + copy_bytes;
+    if (right_off < total_bytes) {
+        uint8_t *      dst_right   = dst_spad + right_off;
+        const uint32_t right_bytes = total_bytes - right_off;
+        if (((uintptr_t) dst_right & (VLEN - 1)) == 0) {
+            hvx_splat_u8_a(dst_right, 0, right_bytes);
+        } else {
+            hvx_splat_u8_u(dst_right, 0, right_bytes);
+        }
     }
 }
 
