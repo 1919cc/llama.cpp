@@ -25,20 +25,24 @@ static inline HVX_Vector hvx_vec_exp_f32(HVX_Vector in_vec) {
 #if __HVX_ARCH__ >= 79
     const HVX_Vector log2e   = Q6_V_vsplat_R(EXP_LOG2E);
     const HVX_Vector logn2   = Q6_V_vsplat_R(EXP_LOGN2);
+    const HVX_Vector magic   = Q6_V_vsplat_R(0x4B400000); // 3 * 2^22 for IEEE round-to-nearest
     const HVX_Vector zero_v  = Q6_V_vzero();
     const HVX_Vector range_r = Q6_V_vsplat_R(EXP_RANGE_R);
     const HVX_Vector range_l = Q6_V_vsplat_R(EXP_RANGE_L);
 
     in_vec = Q6_Vsf_vmin_VsfVsf(range_r, Q6_Vsf_vmax_VsfVsf(range_l, in_vec));
 
-    HVX_Vector f_v = hvx_vec_floor_f32(Q6_Vsf_vmpy_VsfVsf(log2e, in_vec));
-    HVX_Vector k_v = hvx_vec_truncate_f32(f_v);
+    // Force IEEE sf rounding before subtracting magic so xqf-gen cannot keep n_mag in qf32.
+    HVX_Vector n_mag = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(log2e, in_vec), magic);
+    __asm__("" : "+v"(n_mag));
+    HVX_Vector f_v = Q6_Vsf_vsub_VsfVsf(n_mag, magic);
+    HVX_Vector k_v = Q6_Vw_vsub_VwVw(n_mag, magic);
 
     HVX_Vector x_v = Q6_Vsf_vsub_VsfVsf(in_vec, Q6_Vsf_vmpy_VsfVsf(f_v, logn2));
     HVX_Vector z_v = Q6_Vsf_vmpy_VsfVsf(x_v, x_v);
 
-    HVX_Vector y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_vsplat_R(EXP_COEFF_5), x_v), Q6_V_vsplat_R(EXP_COEFF_4));
-    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_3));
+    // Centered x in [-ln(2)/2, ln(2)/2] reaches < 1 ULP with degree-6 Taylor.
+    HVX_Vector y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_vsplat_R(EXP_COEFF_4), x_v), Q6_V_vsplat_R(EXP_COEFF_3));
     y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_2));
     y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_1));
     y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_0));
