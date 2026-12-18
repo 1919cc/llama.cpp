@@ -154,6 +154,18 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
         layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+
+        // optional: the expert inputs are rotated with a sign flip and a normalized block Hadamard transform
+        const auto add_rot = [&](ggml_tensor * w, llm_tensor signs, llm_tensor had) {
+            const int64_t n = w->ne[0];
+            const int64_t b = std::min<int64_t>(n & -n, 1024);
+            ggml_tensor * t_had = create_tensor(tn(had, "weight", i), {b, b}, TENSOR_NOT_REQUIRED);
+            if (t_had) {
+                hdmd.rot[w] = { t_had, create_tensor(tn(signs, "weight", i), {n}, 0) };
+            }
+        };
+        add_rot(layer.ffn_gate_up_exps, LLM_TENSOR_FFN_ROT_LAT_SIGNS, LLM_TENSOR_FFN_ROT_LAT_HAD);
+        add_rot(layer.ffn_down_exps,    LLM_TENSOR_FFN_ROT_FF_SIGNS,  LLM_TENSOR_FFN_ROT_FF_HAD);
     }
 }
 

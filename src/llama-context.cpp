@@ -85,7 +85,7 @@ static void llama_verify_hadamard_graph(
         const ggml_tensor * src = unwrap(node->src[1]);
         const bool transformed = src && src->op == GGML_OP_MUL_MAT &&
             ((const int32_t *) src->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD &&
-            src->src[0] == it->second.rot;
+            ggml_are_same_shape(src->src[0], it->second.rot); // layers that share a cache bank can have their own copy of the rotation
         if (!transformed) {
             throw std::runtime_error(format(
                 "Hadamard-folded weight '%s' is consumed without its activation transform; "
