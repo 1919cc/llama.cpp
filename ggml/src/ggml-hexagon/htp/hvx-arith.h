@@ -155,7 +155,7 @@ static inline void hvx_mul_mul_f32_aa(uint8_t * restrict dst, const uint8_t * re
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
         HVX_Vector v1 = HVX_OP_MUL_F32(vsrc0[i], vsrc1[i]);
-        vdst[i] = HVX_OP_MUL(v1, vsrc2[i]);
+        vdst[i] = HVX_OP_MUL_F32(v1, vsrc2[i]);
     }
 
     if (nloe) {
@@ -420,13 +420,7 @@ static inline void hvx_min_scalar_f16(uint8_t * restrict dst, const uint8_t * re
 
 // CLAMP Scalar variants
 
-#define HVX_OP_CLAMP_SCALAR(v)                                           \
-    ({                                                                   \
-        HVX_VectorPred pred_cap_right = Q6_Q_vcmp_gt_VsfVsf(v, max_vec); \
-        HVX_VectorPred pred_cap_left  = Q6_Q_vcmp_gt_VsfVsf(min_vec, v); \
-        HVX_Vector tmp = Q6_V_vmux_QVV(pred_cap_right, max_vec, v);      \
-        Q6_V_vmux_QVV(pred_cap_left, min_vec, tmp);                      \
-    })
+#define HVX_OP_CLAMP_SCALAR(v) Q6_Vsf_vmax_VsfVsf(min_vec, Q6_Vsf_vmin_VsfVsf(max_vec, v))
 
 static inline void hvx_clamp_scalar_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, const float min, const float max, uint32_t n) {
     const HVX_Vector min_vec = hvx_vec_splat_f32(min);
@@ -468,13 +462,7 @@ static inline void hvx_clamp_scalar_f32(uint8_t * restrict dst, const uint8_t * 
     }
 }
 
-#define HVX_OP_CLAMP_SCALAR_F16(v)                                       \
-    ({                                                                   \
-        HVX_VectorPred pred_cap_right = Q6_Q_vcmp_gt_VhfVhf(v, max_vec); \
-        HVX_VectorPred pred_cap_left  = Q6_Q_vcmp_gt_VhfVhf(min_vec, v); \
-        HVX_Vector tmp = Q6_V_vmux_QVV(pred_cap_right, max_vec, v);      \
-        Q6_V_vmux_QVV(pred_cap_left, min_vec, tmp);                      \
-    })
+#define HVX_OP_CLAMP_SCALAR_F16(v) Q6_Vhf_vmax_VhfVhf(min_vec, Q6_Vhf_vmin_VhfVhf(max_vec, v))
 
 static inline void hvx_clamp_scalar_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src, const _Float16 min, const _Float16 max, uint32_t n) {
     const HVX_Vector min_vec = hvx_vec_splat_f16(min);
@@ -708,6 +696,11 @@ static inline void hvx_sgn_f16_aa(uint8_t * restrict dst, const uint8_t * restri
     HVX_Vector * restrict vdst = (HVX_Vector *) dst;
     HVX_Vector * restrict vsrc = (HVX_Vector *) src;
 
+    const HVX_Vector zero      = Q6_V_vzero();
+    const HVX_Vector one       = Q6_Vh_vsplat_R(0x3c00);
+    const HVX_Vector sign_mask = Q6_Vh_vsplat_R(0x8000);
+    const HVX_Vector abs_mask  = Q6_Vh_vsplat_R(0x7fff);
+
     const uint32_t elem_size = sizeof(_Float16);
     const uint32_t epv       = 128 / elem_size;
     const uint32_t nvec      = n / epv;
@@ -717,13 +710,18 @@ static inline void hvx_sgn_f16_aa(uint8_t * restrict dst, const uint8_t * restri
 
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
-        vdst[i] = hvx_vec_f32_to_f16(hvx_vec_sgn_f32(Q6_V_lo_W(p)), hvx_vec_sgn_f32(Q6_V_hi_W(p)));
+        const HVX_Vector v          = vsrc[i];
+        const HVX_Vector mag        = Q6_V_vand_VV(v, abs_mask);
+        const HVX_Vector signed_one = Q6_V_vor_VV(one, Q6_V_vand_VV(v, sign_mask));
+        const HVX_VectorPred nz     = Q6_Q_vcmp_gt_VhfVhf(mag, zero);
+        vdst[i] = Q6_V_vmux_QVV(nz, signed_one, zero);
     }
     if (nloe) {
-        HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
-        HVX_Vector v = hvx_vec_f32_to_f16(hvx_vec_sgn_f32(Q6_V_lo_W(p)), hvx_vec_sgn_f32(Q6_V_hi_W(p)));
-        hvx_vec_store_a((void *) &vdst[i], nloe * elem_size, v);
+        const HVX_Vector v          = vsrc[i];
+        const HVX_Vector mag        = Q6_V_vand_VV(v, abs_mask);
+        const HVX_Vector signed_one = Q6_V_vor_VV(one, Q6_V_vand_VV(v, sign_mask));
+        const HVX_VectorPred nz     = Q6_Q_vcmp_gt_VhfVhf(mag, zero);
+        hvx_vec_store_a((void *) &vdst[i], nloe * elem_size, Q6_V_vmux_QVV(nz, signed_one, zero));
     }
 }
 
