@@ -439,10 +439,11 @@ struct layer_ctx {
 };
 
 // asynchronously prefetch warm cold expert slices into OS page cache
-static void prefetch_expert_slices(const hot_group & g, const std::vector<int32_t> & experts) {
+static void prefetch_expert_slices(const hot_group & g, const int32_t * experts, size_t n_experts) {
 #if defined(__linux__)
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-    for (int32_t e : experts) {
+    for (size_t idx = 0; idx < n_experts; ++idx) {
+        const int32_t e = experts[idx];
         for (const ggml_tensor * w : g.ws) {
             const uintptr_t addr = (uintptr_t) w->data + (size_t) e * w->nb[2];
             const uintptr_t beg  = addr / page * page;
@@ -453,7 +454,44 @@ static void prefetch_expert_slices(const hot_group & g, const std::vector<int32_
 #else
     GGML_UNUSED(g);
     GGML_UNUSED(experts);
+    GGML_UNUSED(n_experts);
 #endif
+}
+
+static void prefetch_expert_slices(const hot_group & g, const std::vector<int32_t> & experts) {
+    prefetch_expert_slices(g, experts.data(), experts.size());
+}
+
+// compact online top-4 cold successor table per (layer, expert) for zero-file SpecPrefetch
+struct online_trans_slot {
+    uint8_t  id[4]  = { 0, 0, 0, 0 };
+    uint16_t cnt[4] = { 0, 0, 0, 0 };
+};
+
+static inline void online_trans_record(online_trans_slot & s, uint8_t target) {
+    int      min_i = 0;
+    uint16_t min_c = s.cnt[0];
+    for (int k = 0; k < 4; ++k) {
+        if (s.cnt[k] > 0 && s.id[k] == target) {
+            if (++s.cnt[k] >= 16384) {
+                for (int j = 0; j < 4; ++j) {
+                    s.cnt[j] >>= 1;
+                }
+            }
+            return;
+        }
+        if (s.cnt[k] < min_c) {
+            min_c = s.cnt[k];
+            min_i = k;
+        }
+    }
+    if (min_c == 0) {
+        s.id[min_i]  = target;
+        s.cnt[min_i] = 1;
+    } else if (--s.cnt[min_i] == 0) {
+        s.id[min_i]  = target;
+        s.cnt[min_i] = 1;
+    }
 }
 
 thread_local bool g_in_ctx_predictor = false;
@@ -749,6 +787,45 @@ public:
             h.n_all_hot_layers += all_hot;
         }
 
+        if (h.lookahead_k <= 0) {
+            return;
+        }
+
+        // update online cross-layer cold transition table from previous logical layer
+        if (il > 0 && (size_t) (il - 1) < h.online_trans.size() && !h.online_trans[il - 1].empty() &&
+            (size_t) (il - 1) < h.cur_tok_lo.size()) {
+            auto & prev_tab = h.online_trans[il - 1];
+            const int32_t * row0 = (const int32_t *) ids->data;
+            uint64_t m0 = h.cur_tok_lo[il - 1];
+            while (m0) {
+                const uint32_t ep = (uint32_t) __builtin_ctzll(m0);
+                m0 &= m0 - 1;
+                if (ep < prev_tab.size()) {
+                    online_trans_slot & sl = prev_tab[ep];
+                    for (int64_t i = 0; i < ids->ne[0]; ++i) {
+                        const int32_t e = row0[i];
+                        if (e >= 0 && (size_t) e < g->slot_of.size() && e < 256 && g->slot_of[e] < 0) {
+                            online_trans_record(sl, (uint8_t) e);
+                        }
+                    }
+                }
+            }
+            uint64_t m1 = h.cur_tok_hi[il - 1];
+            while (m1) {
+                const uint32_t ep = 64u + (uint32_t) __builtin_ctzll(m1);
+                m1 &= m1 - 1;
+                if (ep < prev_tab.size()) {
+                    online_trans_slot & sl = prev_tab[ep];
+                    for (int64_t i = 0; i < ids->ne[0]; ++i) {
+                        const int32_t e = row0[i];
+                        if (e >= 0 && (size_t) e < g->slot_of.size() && e < 256 && g->slot_of[e] < 0) {
+                            online_trans_record(sl, (uint8_t) e);
+                        }
+                    }
+                }
+            }
+        }
+
         // update per-logical-layer token-window recency (decay=0.50/token)
         if ((size_t) il < h.recency.size()) {
             auto & rec = h.recency[il];
@@ -766,7 +843,7 @@ public:
 
         // V3 1-layer-ahead cold-expert prefetch: logical-48 Markov + recency + loop memory + logical prefill
         const int next_il = il + 1;
-        if (h.lookahead_k > 0 && next_il < (int) h.layer_ctxs.size() && h.layer_ctxs[next_il].g != nullptr) {
+        if (next_il < (int) h.layer_ctxs.size() && h.layer_ctxs[next_il].g != nullptr) {
             const layer_ctx & next_lc = h.layer_ctxs[next_il];
             const hot_group & g_next  = *next_lc.g;
             const size_t n_e = g_next.slot_of.size();
@@ -788,7 +865,7 @@ public:
                 votes[e] = v;
             }
 
-            // cross-layer Markov transition votes (v3 logical-layer conditional prob, or v2 physical fallback)
+            // cross-layer Markov transition votes (v3/v2 .hep table, or online Space-Saving fallback)
             const uint32_t tk = h.predictor.top_k_trans;
             if (tk > 0 && n_e == h.predictor.hdr.n_experts) {
                 const bool is_v3_log = h.predictor.n_logical_layers == (uint32_t) h.layer_ctxs.size();
@@ -814,24 +891,55 @@ public:
                         }
                     }
                 }
+            } else if ((size_t) il < h.online_trans.size() && !h.online_trans[il].empty()) {
+                const auto & tab = h.online_trans[il];
+                const int32_t * row0 = (const int32_t *) ids->data;
+                for (int64_t i = 0; i < ids->ne[0]; ++i) {
+                    const int32_t e_cur = row0[i];
+                    if (e_cur < 0 || (size_t) e_cur >= tab.size()) {
+                        continue;
+                    }
+                    const online_trans_slot & sl = tab[e_cur];
+                    const uint32_t tot = (uint32_t) sl.cnt[0] + sl.cnt[1] + sl.cnt[2] + sl.cnt[3];
+                    if (tot < 2) {
+                        continue;
+                    }
+                    const float inv_t = 3.0f / (float) tot;
+                    for (int k = 0; k < 4; ++k) {
+                        const uint8_t e_nxt = sl.id[k];
+                        if (sl.cnt[k] > 0 && (size_t) e_nxt < cap && g_next.slot_of[e_nxt] < 0) {
+                            votes[e_nxt] += (float) sl.cnt[k] * inv_t;
+                        }
+                    }
+                }
             }
 
             // same-token looped-pass memory (pass 1 -> pass 2 overlaps much more than pass 0 -> pass 1)
             if (next_lc.prev_pass_il >= 0 && (size_t) next_lc.prev_pass_il < h.cur_tok_lo.size()) {
                 const float w_loop = next_lc.pass_idx >= 2 ? 1.25f : 0.20f;
-                const uint64_t lo = h.cur_tok_lo[next_lc.prev_pass_il];
-                const uint64_t hi = h.cur_tok_hi[next_lc.prev_pass_il];
-                for (size_t e = 0; e < std::min<size_t>(cap, 128); ++e) {
-                    if (g_next.slot_of[e] < 0 && bit_test(lo, hi, (int32_t) e)) {
+                uint64_t m0 = h.cur_tok_lo[next_lc.prev_pass_il];
+                while (m0) {
+                    const size_t e = (size_t) __builtin_ctzll(m0);
+                    m0 &= m0 - 1;
+                    if (e < cap && g_next.slot_of[e] < 0) {
+                        votes[e] += w_loop;
+                    }
+                }
+                uint64_t m1 = h.cur_tok_hi[next_lc.prev_pass_il];
+                while (m1) {
+                    const size_t e = 64u + (size_t) __builtin_ctzll(m1);
+                    m1 &= m1 - 1;
+                    if (e < cap && g_next.slot_of[e] < 0) {
                         votes[e] += w_loop;
                     }
                 }
             }
 
-            std::vector<int32_t> picks;
-            picks.reserve((size_t) h.lookahead_k);
+            int32_t picks[16];
+            size_t  n_picks = 0;
+            const int k_lim = std::min(h.lookahead_k, 16);
             uint64_t m_lo = 0ULL, m_hi = 0ULL;
-            for (int p = 0; p < h.lookahead_k; ++p) {
+            for (int p = 0; p < k_lim; ++p) {
                 int32_t best_e = -1;
                 float   best_v = 0.0f;
                 for (size_t e = 0; e < cap; ++e) {
@@ -844,16 +952,16 @@ public:
                     break;
                 }
                 votes[best_e] = -1.0f;
-                picks.push_back(best_e);
+                picks[n_picks++] = best_e;
                 bit_set(m_lo, m_hi, best_e);
             }
             if ((size_t) next_il < h.pred_cold_lo.size()) {
                 h.pred_cold_lo[next_il] = m_lo;
                 h.pred_cold_hi[next_il] = m_hi;
             }
-            if (!picks.empty()) {
-                prefetch_expert_slices(g_next, picks);
-                h.n_lookahead_prefetches += (int64_t) picks.size();
+            if (n_picks > 0) {
+                prefetch_expert_slices(g_next, picks, n_picks);
+                h.n_lookahead_prefetches += (int64_t) n_picks;
             }
         }
     }
@@ -1030,6 +1138,7 @@ private:
         pf_log_norm.resize(n_log);
         pf_log_has_mass.assign(n_log, 0);
         recency.resize(n_log);
+        online_trans.resize(lookahead_k > 0 ? n_log : 0);
         cur_tok_lo.assign(n_log, 0ULL);
         cur_tok_hi.assign(n_log, 0ULL);
         pred_cold_lo.assign(n_log, 0ULL);
@@ -1058,6 +1167,9 @@ private:
             pf_log[il].assign(n_e, 0.0f);
             pf_log_norm[il].assign(n_e, 0.0f);
             recency[il].assign(n_e, 0.0f);
+            if (lookahead_k > 0 && n_e <= 256) {
+                online_trans[il].assign(n_e, online_trans_slot{});
+            }
         }
 
         // 1. Optional static profile prior
@@ -1529,6 +1641,7 @@ private:
     std::vector<std::vector<float>>         pf_log_norm;     // [n_logical_layers][n_expert]
     std::vector<uint8_t>                    pf_log_has_mass; // [n_logical_layers]
     std::vector<std::vector<float>>         recency;         // [n_logical_layers][n_expert]
+    std::vector<std::vector<online_trans_slot>> online_trans; // [n_logical_layers][n_expert]
     std::vector<uint64_t>                   cur_tok_lo;      // [n_logical_layers] bits 0..63
     std::vector<uint64_t>                   cur_tok_hi;      // [n_logical_layers] bits 64..127
     std::vector<uint64_t>                   pred_cold_lo;    // [n_logical_layers] bits 0..63
