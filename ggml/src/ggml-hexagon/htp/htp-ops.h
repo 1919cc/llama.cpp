@@ -247,6 +247,8 @@ enum htp_power_mode {
     HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE = 6,
     HTP_POWER_MODE_BURST                      = 7,
     HTP_POWER_MODE_ADAPTIVE                   = 8, // burst, with the core/HMX clocks lowered for memory-bound opbatches
+    HTP_POWER_MODE_CAPPED                     = 9, // fixed low clocks, with a faster bus for memory-bound opbatches
+    HTP_POWER_MODE_CAPPED_LOW                 = 10,
 
     HTP_POWER_MODE_COUNT
 };

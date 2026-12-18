@@ -366,7 +366,8 @@ Notes:
 
 - `GGML_HEXAGON_POWER_MODE=default`
   Controls the DCVS/HMX power mode requested from the HTP DSP for the session. Modes are listed
-  from lowest to highest power. All modes except `burst` and `adaptive` leave DCVS enabled and keep the HTP awake.
+  from lowest to highest power, followed by the modes that change clocks per graph. All modes keep the HTP awake.
+  `burst`, `adaptive`, `capped` and `capped_low` disable DCVS, the other modes leave it enabled.
 
   - `low_power_saver`
   - `power_saver`
@@ -379,6 +380,11 @@ Notes:
   - `adaptive` (`burst`, but with the core and HMX clocks lowered while decoding one token at a time. The bus stays at its
     maximum clock, so decode, which is limited by memory bandwidth, uses less energy per token for a small loss of
     speed. Prompt processing and batches of 2 or more tokens run at full clock)
+  - `capped` (low fixed clocks for the NPU and the bus, for devices with a small sustained power budget. Decoding one
+    token at a time gets a faster bus than prompt processing, because it needs the bandwidth and uses less NPU power.
+    The clocks were chosen on SM8975. The mode limits the clocks, not the power in watts, so check the power on other
+    devices. Other users of the bus, such as a busy CPU, can still raise its clock)
+  - `capped_low` (like `capped`, one step lower)
   - `default` (currently aliases to `burst`)
 
   Unknown values are logged as a warning and fall back to `burst`.
