@@ -72,11 +72,11 @@ struct set_rows_context {
 };
 
 static __attribute__((noinline)) void set_rows_row_f32_f32(void * restrict dst, const void * restrict src, uint32_t n) {
-    hvx_copy_f32_uu((uint8_t *) dst, (const uint8_t *) src, n);
+    hvx_copy_f32_aa((uint8_t *) dst, (const uint8_t *) src, n);
 }
 
 static __attribute__((noinline)) void set_rows_row_f16_f32(void * restrict dst, const void * restrict src, uint32_t n) {
-    hvx_copy_f16_f32_uu((uint8_t *) dst, (const uint8_t *) src, n);
+    hvx_copy_f16_f32_aa((uint8_t *) dst, (const uint8_t *) src, n);
 }
 
 static __attribute__((noinline)) void set_rows_row_q8_0_f32(void * restrict dst, const void * restrict src, uint32_t n) {
@@ -88,11 +88,11 @@ static __attribute__((noinline)) void set_rows_row_q4_0_f32(void * restrict dst,
 }
 
 static __attribute__((noinline)) void set_rows_row_f32_f16(void * restrict dst, const void * restrict src, uint32_t n) {
-    hvx_copy_f32_f16_uu((uint8_t *) dst, (const uint8_t *) src, n);
+    hvx_copy_f32_f16_aa((uint8_t *) dst, (const uint8_t *) src, n);
 }
 
 static __attribute__((noinline)) void set_rows_row_f16_f16(void * restrict dst, const void * restrict src, uint32_t n) {
-    hvx_copy_f16_uu((uint8_t *) dst, (const uint8_t *) src, n);
+    hvx_copy_f16_aa((uint8_t *) dst, (const uint8_t *) src, n);
 }
 
 static __attribute__((noinline)) void set_rows_row_q8_0_f16(void * restrict dst, const void * restrict src, uint32_t n) {
