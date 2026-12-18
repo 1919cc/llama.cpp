@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama-hparams.h"
 #include "ggml-backend.h"
 
 #include <map>
@@ -20,6 +21,7 @@ struct llama_moe_cache_layer {
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
     ggml_tensor * inp;               // the input of the router, to predict the experts of the next layer
+    llama_expert_gating_func_type gating_op;
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup

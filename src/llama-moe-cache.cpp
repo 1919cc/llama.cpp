@@ -1343,6 +1343,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        ggml_tensor * router_b = nullptr;   // added to the scores of the router before the selection
         ggml_tensor * router = nullptr;     // predicts the experts of this layer from the input of the previous one, if set
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
@@ -1949,8 +1950,9 @@ struct llama_moe_cache::impl {
                     } else if (!reader->aheads.empty() && cpu_share == 0.0f) {
                         for (size_t il = 1; il < layers.size(); ++il) {
                             const auto & ml = model.layers[il];
-                            if (layers[il].ig >= 0 && layers[il - 1].ig >= 0 && ml.ffn_gate_inp != nullptr && ml.ffn_exp_probs_b == nullptr) {
-                                layers[il].router = ml.ffn_gate_inp;
+                            if (layers[il].ig >= 0 && layers[il - 1].ig >= 0 && ml.ffn_gate_inp != nullptr) {
+                                layers[il].router   = ml.ffn_gate_inp;
+                                layers[il].router_b = ml.ffn_exp_probs_b;
                             }
                         }
                     }
@@ -3373,9 +3375,16 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // predict the experts of the next layer with its router and the input of this layer, their reads start before the next lookup
     // the prediction follows the selected experts, so that the callback reads both at once
     int32_t n_pred = 0;
+    ggml_tensor * next_b = il + 1 < (int32_t) pimpl->layers.size() ? pimpl->layers[il + 1].router_b : nullptr;
+    const bool next_sigmoid = next_b != nullptr && !g.hparams.router_bias_on_logits;
     if (pimpl->reader && layer.inp != nullptr && il + 1 < (int32_t) pimpl->layers.size() && pimpl->layers[il + 1].router != nullptr &&
+            (!next_sigmoid || layer.gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) &&
             selected_experts->ne[1] <= impl::max_in_graph && layer.inp->ne[1] == selected_experts->ne[1]) {
         ggml_tensor * logits = ggml_mul_mat(ctx0, pimpl->layers[il + 1].router, layer.inp);
+        ggml_prec_set_acc(logits, GGML_PREC_F32);
+        if (next_b != nullptr) {
+            logits = ggml_add(ctx0, next_sigmoid ? ggml_sigmoid(ctx0, logits) : logits, next_b);
+        }
         ggml_tensor * next   = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, selected_experts->ne[0]));
         ggml_tensor * both   = ggml_concat(ctx0, ids, ggml_reshape_1d(ctx0, next, ggml_nelements(next)), 0);
         if (ggml_backend_supports_op(pimpl->backend(il), both)) {

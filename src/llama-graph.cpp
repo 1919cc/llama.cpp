@@ -2646,7 +2646,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b, probs_in == nullptr ? cur : nullptr }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b, probs_in == nullptr ? cur : nullptr, gating_op }, selected_experts);
 
     // the hot experts of the layer computed on its device, the others on the CPU (see llama-hot-experts.h)
     const llama_hot_experts_ids hot = cache.slots == nullptr ? llama_hot_experts_split(ctx0, gf, model, il, selected_experts) : llama_hot_experts_ids{};
