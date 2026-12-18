@@ -95,6 +95,16 @@ static inline HVX_Vector conv2d_dw_splat_w_f16(const void * ptr) {
     return Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(vh, v1)));
 }
 
+static inline uint32_t conv2d_dw_read_w_bits_f32(const void * ptr) {
+    uint32_t bits;
+    memcpy(&bits, ptr, sizeof(bits));
+    return bits;
+}
+
+static inline uint32_t conv2d_dw_read_w_bits_f16(const void * ptr) {
+    return (uint32_t) Q6_R_vextract_VR(conv2d_dw_splat_w_f16(ptr), 0);
+}
+
 static inline HVX_Vector conv2d_dw_load_w_f32(const void * ptr) {
     return hvx_vmemu(ptr);
 }
@@ -485,7 +495,7 @@ static void conv2d_dw_whcn_s2_k3x3_##SUFFIX(                                    
 DEFINE_CONV2D_DW_WHCN_S2_K3X3(f32, conv2d_dw_splat_w_f32)
 DEFINE_CONV2D_DW_WHCN_S2_K3X3(f16, conv2d_dw_splat_w_f16)
 
-#define DEFINE_CONV2D_DW_WHCN_S1(SUFFIX, SPLAT_W_FN)                                                  \
+#define DEFINE_CONV2D_DW_WHCN_S1(SUFFIX, SPLAT_W_FN, READ_W_BITS_FN)                                  \
 __attribute__((noinline))                                                                             \
 static void conv2d_dw_whcn_s1_##SUFFIX(                                                               \
     const float * in_vtcm,                                                                            \
@@ -502,52 +512,96 @@ static void conv2d_dw_whcn_s1_##SUFFIX(                                         
     const int32_t  s1              = kp->s1;                                                          \
     const int32_t  d1              = kp->d1;                                                          \
     const int32_t  w               = (int32_t) kp->w;                                                 \
+    const uint32_t kh_n            = kp->kh;                                                          \
+    const uint32_t kw_n            = kp->kw;                                                          \
     const HVX_Vector zero          = Q6_V_vzero();                                                    \
+                                                                                                      \
+    uint32_t   w_bits[64];                                                                            \
+    const bool use_wbuf = (kh_n * kw_n <= 64u);                                                       \
+    if (use_wbuf) {                                                                                   \
+        for (uint32_t kh = 0; kh < kh_n; ++kh) {                                                      \
+            const char * w_row = w_chan + (size_t) kh * src0->nb[1];                                  \
+            for (uint32_t kw = 0; kw < kw_n; ++kw) {                                                  \
+                w_bits[kh * kw_n + kw] = READ_W_BITS_FN(w_row + (size_t) kw * src0->nb[0]);           \
+            }                                                                                         \
+        }                                                                                             \
+    }                                                                                                 \
                                                                                                       \
     for (uint32_t ohi = 0; ohi < slice->oh_len; ++ohi) {                                              \
         const uint32_t oh = slice->oh_start + ohi;                                                    \
         float * out_row   = out_vtcm + (size_t) ohi * kp->ow;                                         \
                                                                                                       \
         for (uint32_t ox = 0; ox < kp->ow; ox += 32) {                                                \
-            const uint32_t rem    = kp->ow - ox;                                                      \
-            const uint32_t nbytes = (rem < 32) ? (rem * sizeof(float)) : 128;                         \
-            HVX_Vector acc0       = zero;                                                             \
-            HVX_Vector acc1       = zero;                                                             \
-            HVX_Vector acc2       = zero;                                                             \
-            HVX_Vector acc3       = zero;                                                             \
+            const uint32_t rem      = kp->ow - ox;                                                    \
+            const uint32_t nbytes   = (rem < 32) ? (rem * sizeof(float)) : 128;                       \
+            const int32_t  iw_start = (int32_t) ox - p0;                                              \
+            const bool     interior = (iw_start >= 0) && (iw_start + (int32_t) kw_n + 30 < w);        \
+            HVX_Vector acc0         = zero;                                                           \
+            HVX_Vector acc1         = zero;                                                           \
+            HVX_Vector acc2         = zero;                                                           \
+            HVX_Vector acc3         = zero;                                                           \
                                                                                                       \
-            for (uint32_t kh = 0; kh < kp->kh; ++kh) {                                                \
-                const int32_t ih = (int32_t) (oh * s1 + kh * d1) - p1;                                \
-                if (ih < 0 || ih >= (int32_t) kp->h) {                                                \
-                    continue;                                                                         \
+            if (interior && use_wbuf) {                                                               \
+                for (uint32_t kh = 0; kh < kh_n; ++kh) {                                              \
+                    const int32_t ih = (int32_t) (oh * s1 + kh * d1) - p1;                            \
+                    if (ih < 0 || ih >= (int32_t) kp->h) {                                            \
+                        continue;                                                                     \
+                    }                                                                                 \
+                    const float *    in_ptr = in_vtcm + (size_t) (ih - slice->ih_first) * kp->w + iw_start; \
+                    const uint32_t * w_row  = w_bits + kh * kw_n;                                     \
+                    uint32_t         kw     = 0;                                                      \
+                    for (; kw + 4 <= kw_n; kw += 4) {                                                 \
+                        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(hvx_vmemu(in_ptr + kw + 0), Q6_V_vsplat_R(w_row[kw + 0]))); \
+                        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(hvx_vmemu(in_ptr + kw + 1), Q6_V_vsplat_R(w_row[kw + 1]))); \
+                        acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(hvx_vmemu(in_ptr + kw + 2), Q6_V_vsplat_R(w_row[kw + 2]))); \
+                        acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vmpy_VsfVsf(hvx_vmemu(in_ptr + kw + 3), Q6_V_vsplat_R(w_row[kw + 3]))); \
+                    }                                                                                 \
+                    if (kw < kw_n) {                                                                  \
+                        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(hvx_vmemu(in_ptr + kw), Q6_V_vsplat_R(w_row[kw]))); \
+                        kw++;                                                                         \
+                    }                                                                                 \
+                    if (kw < kw_n) {                                                                  \
+                        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(hvx_vmemu(in_ptr + kw), Q6_V_vsplat_R(w_row[kw]))); \
+                        kw++;                                                                         \
+                    }                                                                                 \
+                    if (kw < kw_n) {                                                                  \
+                        acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(hvx_vmemu(in_ptr + kw), Q6_V_vsplat_R(w_row[kw]))); \
+                    }                                                                                 \
                 }                                                                                     \
-                const float * in_row = in_vtcm + (size_t) (ih - slice->ih_first) * kp->w;             \
-                const char *  w_row  = w_chan + (size_t) kh * src0->nb[1];                            \
-                                                                                                      \
-                for (uint32_t kw = 0; kw < kp->kw; ++kw) {                                            \
-                    const HVX_Vector w_v     = SPLAT_W_FN(w_row + (size_t) kw * src0->nb[0]);         \
-                    const int32_t    base_iw = (int32_t) ox - p0 + (int32_t) kw;                      \
-                    HVX_Vector       in_v;                                                            \
-                                                                                                      \
-                    if (base_iw >= 0) {                                                               \
-                        in_v = hvx_vmemu(in_row + base_iw);                                           \
-                    } else {                                                                          \
-                        const int32_t pad  = -base_iw;                                                \
-                        const HVX_Vector v = hvx_vmemu(in_row);                                       \
-                        in_v = Q6_V_valign_VVR(v, zero, 128 - (uint32_t) pad * sizeof(float));        \
+            } else {                                                                                  \
+                for (uint32_t kh = 0; kh < kh_n; ++kh) {                                              \
+                    const int32_t ih = (int32_t) (oh * s1 + kh * d1) - p1;                            \
+                    if (ih < 0 || ih >= (int32_t) kp->h) {                                            \
+                        continue;                                                                     \
                     }                                                                                 \
-                    if (base_iw + 31 >= w) {                                                          \
-                        const int32_t valid    = w - base_iw;                                         \
-                        const HVX_VectorPred q = Q6_Q_vsetq_R(MAX(0, valid) * sizeof(float));         \
-                        in_v = Q6_V_vmux_QVV(q, in_v, zero);                                          \
-                    }                                                                                 \
+                    const float * in_row = in_vtcm + (size_t) (ih - slice->ih_first) * kp->w;         \
+                    const char *  w_row  = w_chan + (size_t) kh * src0->nb[1];                        \
                                                                                                       \
-                    const HVX_Vector prod = Q6_Vqf32_vmpy_VsfVsf(in_v, w_v);                          \
-                    switch (kw & 3) {                                                                 \
-                        case 0: acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, prod); break;                   \
-                        case 1: acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, prod); break;                   \
-                        case 2: acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, prod); break;                   \
-                        case 3: acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, prod); break;                   \
+                    for (uint32_t kw = 0; kw < kw_n; ++kw) {                                          \
+                        const HVX_Vector w_v     = use_wbuf ? Q6_V_vsplat_R(w_bits[kh * kw_n + kw]) : SPLAT_W_FN(w_row + (size_t) kw * src0->nb[0]); \
+                        const int32_t    base_iw = iw_start + (int32_t) kw;                           \
+                        HVX_Vector       in_v;                                                        \
+                                                                                                      \
+                        if (base_iw >= 0) {                                                           \
+                            in_v = hvx_vmemu(in_row + base_iw);                                       \
+                        } else {                                                                      \
+                            const int32_t pad  = -base_iw;                                            \
+                            const HVX_Vector v = hvx_vmemu(in_row);                                   \
+                            in_v = Q6_V_valign_VVR(v, zero, 128 - (uint32_t) pad * sizeof(float));    \
+                        }                                                                             \
+                        if (base_iw + 31 >= w) {                                                      \
+                            const int32_t valid    = w - base_iw;                                     \
+                            const HVX_VectorPred q = Q6_Q_vsetq_R(MAX(0, valid) * sizeof(float));     \
+                            in_v = Q6_V_vmux_QVV(q, in_v, zero);                                      \
+                        }                                                                             \
+                                                                                                      \
+                        const HVX_Vector prod = Q6_Vqf32_vmpy_VsfVsf(in_v, w_v);                      \
+                        switch (kw & 3) {                                                             \
+                            case 0: acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, prod); break;               \
+                            case 1: acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, prod); break;               \
+                            case 2: acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, prod); break;               \
+                            case 3: acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, prod); break;               \
+                        }                                                                             \
                     }                                                                                 \
                 }                                                                                     \
             }                                                                                         \
@@ -565,10 +619,10 @@ static void conv2d_dw_whcn_s1_##SUFFIX(                                         
     }                                                                                                 \
 }
 
-DEFINE_CONV2D_DW_WHCN_S1(f32, conv2d_dw_splat_w_f32)
-DEFINE_CONV2D_DW_WHCN_S1(f16, conv2d_dw_splat_w_f16)
+DEFINE_CONV2D_DW_WHCN_S1(f32, conv2d_dw_splat_w_f32, conv2d_dw_read_w_bits_f32)
+DEFINE_CONV2D_DW_WHCN_S1(f16, conv2d_dw_splat_w_f16, conv2d_dw_read_w_bits_f16)
 
-#define DEFINE_CONV2D_DW_WHCN_S2(SUFFIX, SPLAT_W_FN)                                                  \
+#define DEFINE_CONV2D_DW_WHCN_S2(SUFFIX, SPLAT_W_FN, READ_W_BITS_FN)                                  \
 __attribute__((noinline))                                                                             \
 static void conv2d_dw_whcn_s2_##SUFFIX(                                                               \
     const float * in_vtcm,                                                                            \
@@ -585,64 +639,109 @@ static void conv2d_dw_whcn_s2_##SUFFIX(                                         
     const int32_t  s1              = kp->s1;                                                          \
     const int32_t  d1              = kp->d1;                                                          \
     const int32_t  w               = (int32_t) kp->w;                                                 \
+    const uint32_t kh_n            = kp->kh;                                                          \
+    const uint32_t kw_n            = kp->kw;                                                          \
     const HVX_Vector zero          = Q6_V_vzero();                                                    \
+                                                                                                      \
+    uint32_t   w_bits[64];                                                                            \
+    const bool use_wbuf = (kh_n * kw_n <= 64u);                                                       \
+    if (use_wbuf) {                                                                                   \
+        for (uint32_t kh = 0; kh < kh_n; ++kh) {                                                      \
+            const char * w_row = w_chan + (size_t) kh * src0->nb[1];                                  \
+            for (uint32_t kw = 0; kw < kw_n; ++kw) {                                                  \
+                w_bits[kh * kw_n + kw] = READ_W_BITS_FN(w_row + (size_t) kw * src0->nb[0]);           \
+            }                                                                                         \
+        }                                                                                             \
+    }                                                                                                 \
                                                                                                       \
     for (uint32_t ohi = 0; ohi < slice->oh_len; ++ohi) {                                              \
         const uint32_t oh = slice->oh_start + ohi;                                                    \
         float * out_row   = out_vtcm + (size_t) ohi * kp->ow;                                         \
                                                                                                       \
         for (uint32_t ox = 0; ox < kp->ow; ox += 32) {                                                \
-            const uint32_t rem    = kp->ow - ox;                                                      \
-            const uint32_t nbytes = (rem < 32) ? (rem * sizeof(float)) : 128;                         \
-            HVX_Vector acc0       = zero;                                                             \
-            HVX_Vector acc1       = zero;                                                             \
-            HVX_Vector acc2       = zero;                                                             \
-            HVX_Vector acc3       = zero;                                                             \
+            const uint32_t rem      = kp->ow - ox;                                                    \
+            const uint32_t nbytes   = (rem < 32) ? (rem * sizeof(float)) : 128;                       \
+            const int32_t  iw_start = (int32_t) (2 * ox) - p0;                                        \
+            const bool     interior = (iw_start >= 0) && (iw_start + (int32_t) kw_n + 62 < w);        \
+            HVX_Vector acc0         = zero;                                                           \
+            HVX_Vector acc1         = zero;                                                           \
+            HVX_Vector acc2         = zero;                                                           \
+            HVX_Vector acc3         = zero;                                                           \
                                                                                                       \
-            for (uint32_t kh = 0; kh < kp->kh; ++kh) {                                                \
-                const int32_t ih = (int32_t) (oh * s1 + kh * d1) - p1;                                \
-                if (ih < 0 || ih >= (int32_t) kp->h) {                                                \
-                    continue;                                                                         \
+            if (interior && use_wbuf) {                                                               \
+                for (uint32_t kh = 0; kh < kh_n; ++kh) {                                              \
+                    const int32_t ih = (int32_t) (oh * s1 + kh * d1) - p1;                            \
+                    if (ih < 0 || ih >= (int32_t) kp->h) {                                            \
+                        continue;                                                                     \
+                    }                                                                                 \
+                    const float *    in_ptr = in_vtcm + (size_t) (ih - slice->ih_first) * kp->w + iw_start; \
+                    const uint32_t * w_row  = w_bits + kh * kw_n;                                     \
+                    uint32_t         kw     = 0;                                                      \
+                    for (; kw + 4 <= kw_n; kw += 4) {                                                 \
+                        const HVX_VectorPair vp0 = Q6_W_vdeal_VVR(hvx_vmemu(in_ptr + kw + 32), hvx_vmemu(in_ptr + kw + 0), -4); \
+                        const HVX_VectorPair vp1 = Q6_W_vdeal_VVR(hvx_vmemu(in_ptr + kw + 34), hvx_vmemu(in_ptr + kw + 2), -4); \
+                        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp0), Q6_V_vsplat_R(w_row[kw + 0]))); \
+                        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp0), Q6_V_vsplat_R(w_row[kw + 1]))); \
+                        acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp1), Q6_V_vsplat_R(w_row[kw + 2]))); \
+                        acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp1), Q6_V_vsplat_R(w_row[kw + 3]))); \
+                    }                                                                                 \
+                    if (kw + 2 <= kw_n) {                                                             \
+                        const HVX_VectorPair vp0 = Q6_W_vdeal_VVR(hvx_vmemu(in_ptr + kw + 32), hvx_vmemu(in_ptr + kw + 0), -4); \
+                        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp0), Q6_V_vsplat_R(w_row[kw + 0]))); \
+                        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(vp0), Q6_V_vsplat_R(w_row[kw + 1]))); \
+                        kw += 2;                                                                      \
+                    }                                                                                 \
+                    if (kw < kw_n) {                                                                  \
+                        const HVX_VectorPair vp0 = Q6_W_vdeal_VVR(hvx_vmemu(in_ptr + kw + 32), hvx_vmemu(in_ptr + kw + 0), -4); \
+                        acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(vp0), Q6_V_vsplat_R(w_row[kw]))); \
+                    }                                                                                 \
                 }                                                                                     \
-                const float * in_row = in_vtcm + (size_t) (ih - slice->ih_first) * kp->w;             \
-                const char *  w_row  = w_chan + (size_t) kh * src0->nb[1];                            \
+            } else {                                                                                  \
+                for (uint32_t kh = 0; kh < kh_n; ++kh) {                                              \
+                    const int32_t ih = (int32_t) (oh * s1 + kh * d1) - p1;                            \
+                    if (ih < 0 || ih >= (int32_t) kp->h) {                                            \
+                        continue;                                                                     \
+                    }                                                                                 \
+                    const float * in_row = in_vtcm + (size_t) (ih - slice->ih_first) * kp->w;         \
+                    const char *  w_row  = w_chan + (size_t) kh * src0->nb[1];                        \
                                                                                                       \
-                for (uint32_t kw = 0; kw < kp->kw; ++kw) {                                            \
-                    const HVX_Vector w_v     = SPLAT_W_FN(w_row + (size_t) kw * src0->nb[0]);         \
-                    const int32_t    base_iw = (int32_t) (2 * ox) - p0 + (int32_t) kw;                \
-                    HVX_Vector       in_v;                                                            \
+                    for (uint32_t kw = 0; kw < kw_n; ++kw) {                                          \
+                        const HVX_Vector w_v     = use_wbuf ? Q6_V_vsplat_R(w_bits[kh * kw_n + kw]) : SPLAT_W_FN(w_row + (size_t) kw * src0->nb[0]); \
+                        const int32_t    base_iw = iw_start + (int32_t) kw;                           \
+                        HVX_Vector       in_v;                                                        \
                                                                                                       \
-                    if (base_iw >= 0) {                                                               \
-                        const HVX_Vector v0 = hvx_vmemu(in_row + base_iw);                            \
-                        const HVX_Vector v1 = hvx_vmemu(in_row + base_iw + 32);                       \
-                        in_v = Q6_V_lo_W(Q6_W_vdeal_VVR(v1, v0, -4));                                 \
-                    } else {                                                                          \
-                        const int32_t pad       = -base_iw;                                           \
-                        const HVX_Vector v0     = hvx_vmemu(in_row);                                  \
-                        const HVX_Vector v1     = hvx_vmemu(in_row + 32);                             \
-                        const HVX_VectorPair vp = Q6_W_vdeal_VVR(v1, v0, -4);                         \
-                        if (pad & 1) {                                                                \
-                            const uint32_t shift_lanes = (uint32_t) (pad + 1) / 2;                    \
-                            const HVX_Vector v_odd     = Q6_V_hi_W(vp);                               \
-                            in_v = Q6_V_valign_VVR(v_odd, zero, 128 - shift_lanes * sizeof(float));   \
+                        if (base_iw >= 0) {                                                           \
+                            const HVX_Vector v0 = hvx_vmemu(in_row + base_iw);                        \
+                            const HVX_Vector v1 = hvx_vmemu(in_row + base_iw + 32);                   \
+                            in_v = Q6_V_lo_W(Q6_W_vdeal_VVR(v1, v0, -4));                             \
                         } else {                                                                      \
-                            const uint32_t shift_lanes = (uint32_t) pad / 2;                          \
-                            const HVX_Vector v_even    = Q6_V_lo_W(vp);                               \
-                            in_v = Q6_V_valign_VVR(v_even, zero, 128 - shift_lanes * sizeof(float));  \
+                            const int32_t pad       = -base_iw;                                       \
+                            const HVX_Vector v0     = hvx_vmemu(in_row);                              \
+                            const HVX_Vector v1     = hvx_vmemu(in_row + 32);                         \
+                            const HVX_VectorPair vp = Q6_W_vdeal_VVR(v1, v0, -4);                     \
+                            if (pad & 1) {                                                            \
+                                const uint32_t shift_lanes = (uint32_t) (pad + 1) / 2;                \
+                                const HVX_Vector v_odd     = Q6_V_hi_W(vp);                           \
+                                in_v = Q6_V_valign_VVR(v_odd, zero, 128 - shift_lanes * sizeof(float));   \
+                            } else {                                                                  \
+                                const uint32_t shift_lanes = (uint32_t) pad / 2;                      \
+                                const HVX_Vector v_even    = Q6_V_lo_W(vp);                           \
+                                in_v = Q6_V_valign_VVR(v_even, zero, 128 - shift_lanes * sizeof(float));  \
+                            }                                                                         \
                         }                                                                             \
-                    }                                                                                 \
-                    if (base_iw + 62 >= w) {                                                          \
-                        const int32_t valid    = (w - base_iw + 1) / 2;                               \
-                        const HVX_VectorPred q = Q6_Q_vsetq_R(MAX(0, valid) * sizeof(float));         \
-                        in_v = Q6_V_vmux_QVV(q, in_v, zero);                                          \
-                    }                                                                                 \
+                        if (base_iw + 62 >= w) {                                                      \
+                            const int32_t valid    = (w - base_iw + 1) / 2;                           \
+                            const HVX_VectorPred q = Q6_Q_vsetq_R(MAX(0, valid) * sizeof(float));     \
+                            in_v = Q6_V_vmux_QVV(q, in_v, zero);                                      \
+                        }                                                                             \
                                                                                                       \
-                    const HVX_Vector prod = Q6_Vqf32_vmpy_VsfVsf(in_v, w_v);                          \
-                    switch (kw & 3) {                                                                 \
-                        case 0: acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, prod); break;                   \
-                        case 1: acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, prod); break;                   \
-                        case 2: acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, prod); break;                   \
-                        case 3: acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, prod); break;                   \
+                        const HVX_Vector prod = Q6_Vqf32_vmpy_VsfVsf(in_v, w_v);                      \
+                        switch (kw & 3) {                                                             \
+                            case 0: acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, prod); break;               \
+                            case 1: acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, prod); break;               \
+                            case 2: acc2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc2, prod); break;               \
+                            case 3: acc3 = Q6_Vqf32_vadd_Vqf32Vqf32(acc3, prod); break;               \
+                        }                                                                             \
                     }                                                                                 \
                 }                                                                                     \
             }                                                                                         \
@@ -660,8 +759,8 @@ static void conv2d_dw_whcn_s2_##SUFFIX(                                         
     }                                                                                                 \
 }
 
-DEFINE_CONV2D_DW_WHCN_S2(f32, conv2d_dw_splat_w_f32)
-DEFINE_CONV2D_DW_WHCN_S2(f16, conv2d_dw_splat_w_f16)
+DEFINE_CONV2D_DW_WHCN_S2(f32, conv2d_dw_splat_w_f32, conv2d_dw_read_w_bits_f32)
+DEFINE_CONV2D_DW_WHCN_S2(f16, conv2d_dw_splat_w_f16, conv2d_dw_read_w_bits_f16)
 
 #define DEFINE_CONV2D_DW_CWHN(SUFFIX, LOAD_W_FN)                                                      \
 __attribute__((noinline))                                                                             \
