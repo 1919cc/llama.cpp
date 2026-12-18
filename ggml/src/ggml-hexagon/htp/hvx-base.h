@@ -76,15 +76,12 @@ static inline float hvx_vec_get_f32(HVX_Vector v) {
 }
 
 static inline int32_t hvx_vec_get_i32(HVX_Vector v) {
-    int32_t __attribute__((aligned(128))) x;
-    hvx_vec_store_a(&x, 4, v);
-    return x;
+    return Q6_R_vextract_VR(v, 0);
 }
 
 static inline _Float16 hvx_vec_get_f16(HVX_Vector v) {
-    _Float16 __attribute__((aligned(128))) x;
-    hvx_vec_store_a(&x, 2, v);
-    return x;
+    union { __fp16 f; uint16_t i; } u = { .i = (uint16_t) (Q6_R_vextract_VR(v, 0) & 0xffffu) };
+    return u.f;
 }
 
 static inline HVX_Vector hvx_vec_abs_f16(HVX_Vector v) {
@@ -523,19 +520,21 @@ static inline void hvx_gather_sync(void * vtcm_addr) {
 
 // Lane k = k * stride. Offsets for the _gather transposes.
 static inline HVX_Vector hvx_vec_gather_offsets_w(uint32_t stride) {
-    int32_t offsets[32] __attribute__((aligned(128)));
-    for (int k = 0; k < 32; k++) {
-        offsets[k] = k * stride;
-    }
-    return *(HVX_Vector *) offsets;
+    static const int32_t c_lane_w[32] __attribute__((aligned(128))) = {
+         0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    };
+    return Q6_Vw_vmpyie_VwVuh(Q6_V_vsplat_R((int32_t) stride), *(const HVX_Vector *) c_lane_w);
 }
 
 static inline HVX_Vector hvx_vec_gather_offsets_h(uint32_t stride) {
-    int16_t offsets[64] __attribute__((aligned(128)));
-    for (int k = 0; k < 64; k++) {
-        offsets[k] = k * stride;
-    }
-    return *(HVX_Vector *) offsets;
+    static const int16_t c_lane_h[64] __attribute__((aligned(128))) = {
+         0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+    };
+    return Q6_Vh_vmpyi_VhVh(*(const HVX_Vector *) c_lane_h, Q6_Vh_vsplat_R((int32_t) stride));
 }
 
 // Rows [0, nrows) of the transpose of ncols src vectors (src_stride apart) to dst.
