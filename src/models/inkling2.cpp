@@ -156,16 +156,17 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
 
         // optional: the expert inputs are rotated with a sign flip and a normalized block Hadamard transform
-        const auto add_rot = [&](ggml_tensor * w, llm_tensor signs, llm_tensor had) {
+        const auto add_rot = [&](ggml_tensor * w, llm_tensor signs, llm_tensor had, ggml_tensor *& t_signs, ggml_tensor *& t_had) {
             const int64_t n = w->ne[0];
             const int64_t b = std::min<int64_t>(n & -n, 1024);
-            ggml_tensor * t_had = create_tensor(tn(had, "weight", i), {b, b}, TENSOR_NOT_REQUIRED);
+            t_had = create_tensor(tn(had, "weight", i), {b, b}, TENSOR_NOT_REQUIRED);
             if (t_had) {
-                hdmd.rot[w] = { t_had, create_tensor(tn(signs, "weight", i), {n}, 0) };
+                t_signs     = create_tensor(tn(signs, "weight", i), {n}, 0);
+                hdmd.rot[w] = { t_had, t_signs };
             }
         };
-        add_rot(layer.ffn_gate_up_exps, LLM_TENSOR_FFN_ROT_LAT_SIGNS, LLM_TENSOR_FFN_ROT_LAT_HAD);
-        add_rot(layer.ffn_down_exps,    LLM_TENSOR_FFN_ROT_FF_SIGNS,  LLM_TENSOR_FFN_ROT_FF_HAD);
+        add_rot(layer.ffn_gate_up_exps, LLM_TENSOR_FFN_ROT_LAT_SIGNS, LLM_TENSOR_FFN_ROT_LAT_HAD, layer.ffn_rot_lat_signs, layer.ffn_rot_lat_had);
+        add_rot(layer.ffn_down_exps,    LLM_TENSOR_FFN_ROT_FF_SIGNS,  LLM_TENSOR_FFN_ROT_FF_HAD,  layer.ffn_rot_ff_signs,  layer.ffn_rot_ff_had);
     }
 }
 

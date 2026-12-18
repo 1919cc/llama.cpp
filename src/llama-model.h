@@ -681,6 +681,10 @@ struct llama_layer {
     struct ggml_tensor * attn_res_query   = nullptr;
     struct ggml_tensor * ffn_post_conv    = nullptr;
     struct ggml_tensor * ffn_res_query    = nullptr;
+    struct ggml_tensor * ffn_rot_lat_signs = nullptr;
+    struct ggml_tensor * ffn_rot_lat_had   = nullptr;
+    struct ggml_tensor * ffn_rot_ff_signs  = nullptr;
+    struct ggml_tensor * ffn_rot_ff_had    = nullptr;
 
     struct llama_layer_posnet posnet;
 
