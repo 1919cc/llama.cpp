@@ -1205,7 +1205,12 @@ static bool llama_moe_cache_can_compute(ggml_backend_t backend, const ggml_tenso
     }
     ggml_tensor * x   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, w->ne[0], 1, 1);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 1);
-    return ggml_backend_supports_op(backend, ggml_mul_mat_id(ctx.get(), experts, x, ids));
+    ggml_tensor * scale = ggml_needs_scale(w->type) ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, experts->ne[2]) : nullptr;
+    ggml_tensor * mm    = ggml_mul_mat_id_ext(ctx.get(), experts, x, ids, scale, nullptr);
+    if (w->type == GGML_TYPE_NVFP4) {
+        ggml_prec_set_acc(mm, GGML_PREC_BF16); // as llm_graph_context::set_prec_mm_id
+    }
+    return ggml_backend_supports_op(backend, mm);
 }
 
 struct llama_moe_cache::impl {
@@ -1701,8 +1706,8 @@ struct llama_moe_cache::impl {
                             ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
                         }
                         const int64_t rows = g.scale_rows[ip][k];
-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, cached->ne[2], 0) :
+                            ggml_view_2d(ctx, scale_bank, rows, cached->ne[2], scale_bank->nb[1], 0);
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
                     set_binding(l.experts[ip], { g.id, il, (int32_t) ip, cached, bound });
