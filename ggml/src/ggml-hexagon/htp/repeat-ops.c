@@ -71,35 +71,48 @@ static inline void repeat_row_addrs(
     *dst_addr = rctx->data_dst + (size_t) i1 * dst->nb[1] + (size_t) i2 * dst->nb[2] + (size_t) i3 * dst->nb[3];
 }
 
-static inline HVX_Vector repeat_clamp_f16_finite(HVX_Vector v) {
-    const HVX_Vector     max_f16 = hvx_vec_splat_f32(65504.0f);
-    const HVX_Vector     min_f16 = hvx_vec_splat_f32(-65504.0f);
-    const HVX_Vector     inf     = hvx_vec_splat_f32(INFINITY);
-    const HVX_VectorPred finite  = Q6_Q_vcmp_gt_VsfVsf(inf, hvx_vec_abs_f32(v));
-    const HVX_VectorPred high    = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(v, max_f16));
-    const HVX_VectorPred low     = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(min_f16, v));
-    v = Q6_V_vmux_QVV(high, max_f16, v);
-    return Q6_V_vmux_QVV(low, min_f16, v);
+static inline HVX_Vector repeat_clamp_f16_finite(
+    HVX_Vector v, HVX_Vector max_f16, HVX_Vector min_f16, HVX_Vector abs_mask, HVX_Vector inf_bits
+) {
+    const HVX_Vector     abs_v   = Q6_V_vand_VV(v, abs_mask);
+    const HVX_VectorPred finite  = Q6_Q_vcmp_gt_VwVw(inf_bits, abs_v);
+    const HVX_Vector     clamped = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v));
+    return Q6_V_vmux_QVV(finite, clamped, v);
 }
 
 static inline void repeat_row_f32_to_f16_a(uint8_t * restrict dst_ptr, const uint8_t * restrict src_ptr, uint32_t n) {
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src_ptr;
     HVX_Vector       * restrict vdst = (HVX_Vector *) dst_ptr;
 
+    const HVX_Vector max_f16  = hvx_vec_splat_f32(65504.0f);
+    const HVX_Vector min_f16  = hvx_vec_splat_f32(-65504.0f);
+    const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector inf_bits = Q6_V_vsplat_R(0x7f800000);
+
     const uint32_t n_vec = n / 64;
     const uint32_t n_rem = n % 64;
 
     for (uint32_t i = 0; i < n_vec; i++) {
-        const HVX_Vector v0 = repeat_clamp_f16_finite(vsrc[2 * i + 0]);
-        const HVX_Vector v1 = repeat_clamp_f16_finite(vsrc[2 * i + 1]);
+        const HVX_Vector v0 = repeat_clamp_f16_finite(vsrc[2 * i + 0], max_f16, min_f16, abs_mask, inf_bits);
+        const HVX_Vector v1 = repeat_clamp_f16_finite(vsrc[2 * i + 1], max_f16, min_f16, abs_mask, inf_bits);
         vdst[i] = hvx_vec_f32_to_f16(v0, v1);
     }
 
     if (n_rem > 0) {
-        const HVX_Vector v0 = repeat_clamp_f16_finite(vsrc[2 * n_vec + 0]);
-        const HVX_Vector v1 = (n_rem > 32) ? repeat_clamp_f16_finite(vsrc[2 * n_vec + 1]) : Q6_V_vzero();
+        const HVX_Vector v0 = repeat_clamp_f16_finite(vsrc[2 * n_vec + 0], max_f16, min_f16, abs_mask, inf_bits);
+        const HVX_Vector v1 = (n_rem > 32) ? repeat_clamp_f16_finite(vsrc[2 * n_vec + 1], max_f16, min_f16, abs_mask, inf_bits) : Q6_V_vzero();
         const HVX_Vector v  = hvx_vec_f32_to_f16(v0, v1);
         hvx_vec_store_a(&vdst[n_vec], n_rem * sizeof(__fp16), v);
+    }
+}
+
+static inline void repeat_fill_double_ua(uint8_t * dst_vtcm, uint32_t unit_bytes, uint32_t reps) {
+    const uint32_t total  = unit_bytes * reps;
+    uint32_t       filled = unit_bytes;
+    while (filled < total) {
+        const uint32_t chunk = (filled < total - filled) ? filled : (total - filled);
+        hvx_copy_ua(dst_vtcm + filled, dst_vtcm, chunk, 1);
+        filled += chunk;
     }
 }
 
@@ -124,6 +137,10 @@ static void __attribute__((noinline)) repeat_fill_vtcm_same(
     }
 
     hvx_copy_aa(dst_vtcm, src_vtcm, unit_bytes, 1);
+    if (unit_bytes < VLEN && reps >= 4) {
+        repeat_fill_double_ua(dst_vtcm, unit_bytes, reps);
+        return;
+    }
     for (uint32_t r = 1; r < reps; r++) {
         hvx_copy_ua(dst_vtcm + (size_t) r * unit_bytes, src_vtcm, unit_bytes, 1);
     }
@@ -148,7 +165,11 @@ static void __attribute__((noinline)) repeat_fill_vtcm_f32_to_f16(
         return;
     }
 
-    const size_t unit_bytes = (size_t) n_elems * sizeof(__fp16);
+    const uint32_t unit_bytes = n_elems * (uint32_t) sizeof(__fp16);
+    if (unit_bytes < VLEN && reps >= 4) {
+        repeat_fill_double_ua(dst_vtcm, unit_bytes, reps);
+        return;
+    }
     for (uint32_t r = 1; r < reps; r++) {
         hvx_copy_f16_ua(dst_vtcm + (size_t) r * unit_bytes, dst_vtcm, n_elems);
     }
