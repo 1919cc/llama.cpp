@@ -98,12 +98,32 @@ static inline HVX_Vector hvx_vec_floor_f32(HVX_Vector in_vec) {
 #endif
 }
 
-// ceil(x) = -floor(-x); keep +-0 as is since floor(-0) returns -1
+// Direct HVX ceil(x): avoids double negation + second floor + zero-check mask.
 static inline HVX_Vector hvx_vec_ceil_f32(HVX_Vector in_vec) {
+#if __HVX_ARCH__ >= 73
+    const HVX_Vector v_max_int = Q6_V_vsplat_R(0x4b000000); // 2^23 = 8388608.0f
+    const HVX_Vector v_one     = Q6_V_vsplat_R(0x3f800000); // 1.0f
+    const HVX_Vector v_sign    = Q6_V_vsplat_R(0x80000000);
+    const HVX_Vector v_abs     = hvx_vec_abs_f32(in_vec);
+
+    HVX_Vector t = Q6_Vsf_equals_Vw(Q6_Vw_equals_Vsf(in_vec));
+#if __HVX_ARCH__ >= 79
+    HVX_Vector t_p1 = Q6_Vsf_vadd_VsfVsf(t, v_one);
+#else
+    HVX_Vector t_p1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(t, v_one));
+#endif
+    // Preserve sign of -0.0 when in_vec is in (-1, 0].
+    HVX_Vector     t_signed = Q6_V_vor_VV(t, Q6_V_vand_VV(in_vec, v_sign));
+    HVX_VectorPred q_gt     = Q6_Q_vcmp_gt_VsfVsf(in_vec, t);
+    HVX_Vector     ce_sm    = Q6_V_vmux_QVV(q_gt, t_p1, t_signed);
+    HVX_VectorPred q_huge   = Q6_Q_vcmp_gt_VsfVsf(v_max_int, v_abs);
+    return Q6_V_vmux_QVV(q_huge, ce_sm, in_vec);
+#else
     HVX_Vector     vout   = hvx_vec_neg_f32(hvx_vec_floor_f32(hvx_vec_neg_f32(in_vec)));
     HVX_Vector     vabs   = Q6_V_vand_VV(in_vec, Q6_V_vsplat_R(0x7fffffff));
     HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VwVw(vabs, Q6_V_vzero());
     return Q6_V_vmux_QVV(q_zero, in_vec, vout);
+#endif
 }
 
 #endif /* HVX_FLOOR_H */
