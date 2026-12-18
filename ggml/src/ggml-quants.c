@@ -2445,10 +2445,132 @@ size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT ds
 
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+// exact ((uint16_t) q * 256 + 242) / 243 == q + (((13 * q + 242) * 135) >> 15) for q in [0, 242]
+static inline uint8x16_t ggml_neon_base3_ceil_div243_u8x16(uint8x16_t q) {
+    const int16x8_t v242 = vdupq_n_s16(242);
+    const int16x8_t v13  = vdupq_n_s16(13);
+    const int16x8_t v135 = vdupq_n_s16(135);
+    int16x8_t t_lo = vmlaq_s16(v242, vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(q))), v13);
+    int16x8_t t_hi = vmlaq_s16(v242, vreinterpretq_s16_u16(vmovl_high_u8(q)), v13);
+    int16x8_t c_lo = vqdmulhq_s16(t_lo, v135);
+    int16x8_t c_hi = vqdmulhq_s16(t_hi, v135);
+    uint8x16_t corr = vcombine_u8(vmovn_u16(vreinterpretq_u16_s16(c_lo)), vmovn_u16(vreinterpretq_u16_s16(c_hi)));
+    return vaddq_u8(q, corr);
+}
+
+static inline uint8x8_t ggml_neon_base3_ceil_div243_u8x8(uint8x8_t q) {
+    int16x8_t t = vmlaq_s16(vdupq_n_s16(242), vreinterpretq_s16_u16(vmovl_u8(q)), vdupq_n_s16(13));
+    int16x8_t c = vqdmulhq_s16(t, vdupq_n_s16(135));
+    return vadd_u8(q, vmovn_u16(vreinterpretq_u16_s16(c)));
+}
+
+static inline uint8_t ggml_base3_ceil_div243_scalar(uint8_t q) {
+    return (uint8_t) (q + (uint8_t) ((((uint32_t) q * 13u + 242u) * 270u) >> 16));
+}
+
+static inline uint8x16_t ggml_neon_quant_trit16(const float * GGML_RESTRICT x, float32x4_t vid) {
+    int32x4_t i0 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(x +  0), vid));
+    int32x4_t i1 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(x +  4), vid));
+    int32x4_t i2 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(x +  8), vid));
+    int32x4_t i3 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(x + 12), vid));
+    int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+    int16x8_t s1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+    int8x16_t b  = vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1));
+    return vreinterpretq_u8_s8(vaddq_s8(b, vdupq_n_s8(1)));
+}
+
+static inline uint8x8_t ggml_neon_quant_trit8(const float * GGML_RESTRICT x, float32x4_t vid) {
+    int32x4_t i0 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(x + 0), vid));
+    int32x4_t i1 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(x + 4), vid));
+    int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+    return vreinterpret_u8_s8(vadd_s8(vqmovn_s16(s0), vdup_n_s8(1)));
+}
+
+static inline uint8x16_t ggml_neon_base3_trit16(uint8x16_t q) {
+    uint16x8_t lo = vmull_u8(vget_low_u8(q), vdup_n_u8(3));
+    uint16x8_t hi = vmull_high_u8(q, vdupq_n_u8(3));
+    return vshrn_high_n_u16(vshrn_n_u16(lo, 8), hi, 8);
+}
+
+static inline uint8x8_t ggml_neon_base3_trit8(uint8x8_t q) {
+    uint16x8_t prod = vmull_u8(q, vdup_n_u8(3));
+    return vshrn_n_u16(prod, 8);
+}
+
+static inline void ggml_neon_store_trit_u8x16(float * GGML_RESTRICT y, uint8x16_t xi, float32x4_t vd) {
+    const int16x8_t v1 = vdupq_n_s16(1);
+    int16x8_t s_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(xi))), v1);
+    int16x8_t s_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(xi)), v1);
+    vst1q_f32(y +  0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s_lo))), vd));
+    vst1q_f32(y +  4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(s_lo)),          vd));
+    vst1q_f32(y +  8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s_hi))), vd));
+    vst1q_f32(y + 12, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(s_hi)),          vd));
+}
+
+static inline void ggml_neon_store_trit_u8x8(float * GGML_RESTRICT y, uint8x8_t xi, float32x4_t vd) {
+    int16x8_t s = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(xi)), vdupq_n_s16(1));
+    vst1q_f32(y + 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s))), vd));
+    vst1q_f32(y + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(s)),          vd));
+}
+#endif
+
 void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
+#if defined(__ARM_NEON) && defined(__aarch64__) && QK_K == 256
+    const uint8x16_t v3_16 = vdupq_n_u8(3);
+
+    for (int64_t i = 0; i < nb; i++) {
+        float32x4_t vmax0 = vdupq_n_f32(0.0f);
+        float32x4_t vmax1 = vdupq_n_f32(0.0f);
+        float32x4_t vmax2 = vdupq_n_f32(0.0f);
+        float32x4_t vmax3 = vdupq_n_f32(0.0f);
+        for (int j = 0; j < QK_K; j += 16) {
+            vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(x + j +  0)));
+            vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(x + j +  4)));
+            vmax2 = vmaxq_f32(vmax2, vabsq_f32(vld1q_f32(x + j +  8)));
+            vmax3 = vmaxq_f32(vmax3, vabsq_f32(vld1q_f32(x + j + 12)));
+        }
+
+        const float d  = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+        const float id = d ? 1.0f/d : 0.0f;
+        const float32x4_t vid = vdupq_n_f32(id);
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        // 5 elements per byte, along 32 bytes
+        uint8x16_t q0 = ggml_neon_quant_trit16(x +  0, vid);
+        uint8x16_t q1 = ggml_neon_quant_trit16(x + 16, vid);
+        for (size_t n = 1; n < 5; ++n) {
+            q0 = vaddq_u8(vmulq_u8(q0, v3_16), ggml_neon_quant_trit16(x + n*32 +  0, vid));
+            q1 = vaddq_u8(vmulq_u8(q1, v3_16), ggml_neon_quant_trit16(x + n*32 + 16, vid));
+        }
+        vst1q_u8(y[i].qs +  0, ggml_neon_base3_ceil_div243_u8x16(q0));
+        vst1q_u8(y[i].qs + 16, ggml_neon_base3_ceil_div243_u8x16(q1));
+        x += 5*32;
+
+        // along 16 bytes
+        uint8x16_t q2 = ggml_neon_quant_trit16(x, vid);
+        for (size_t n = 1; n < 5; ++n) {
+            q2 = vaddq_u8(vmulq_u8(q2, v3_16), ggml_neon_quant_trit16(x + n*16, vid));
+        }
+        vst1q_u8(y[i].qs + 32, ggml_neon_base3_ceil_div243_u8x16(q2));
+        x += 5*16;
+
+        // 4 elements per byte
+        for (size_t j = 0; j < sizeof(y->qh); ++j) {
+            uint8_t q = 0;
+            for (size_t m = 0; m < 4; ++m) {
+                int xi = lroundf(x[j + m*sizeof(y->qh)] * id) + 1;
+                q = (uint8_t) (q * 3 + xi);
+            }
+            y[i].qh[j] = ggml_base3_ceil_div243_scalar((uint8_t) (q * 3));
+        }
+        x += 4*sizeof(y->qh);
+    }
+#else
     for (int64_t i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
 
@@ -2509,12 +2631,47 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
         }
         x += 4*sizeof(y->qh);
     }
+#endif
 }
 
 void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
+#if defined(__ARM_NEON) && defined(__aarch64__) && QK_K == 256
+    for (int64_t i = 0; i < nb; i++) {
+        float32x4_t vmax0 = vdupq_n_f32(0.0f);
+        float32x4_t vmax1 = vdupq_n_f32(0.0f);
+        float32x4_t vmax2 = vdupq_n_f32(0.0f);
+        float32x4_t vmax3 = vdupq_n_f32(0.0f);
+        for (int j = 0; j < QK_K; j += 16) {
+            vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(x + j +  0)));
+            vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(x + j +  4)));
+            vmax2 = vmaxq_f32(vmax2, vabsq_f32(vld1q_f32(x + j +  8)));
+            vmax3 = vmaxq_f32(vmax3, vabsq_f32(vld1q_f32(x + j + 12)));
+        }
+
+        const float d  = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+        const float id = d ? 1.0f/d : 0.0f;
+        const float32x4_t vid = vdupq_n_f32(id);
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        for (size_t j = 0; j < sizeof(y->qs); j += 32) {
+            uint8x16_t b0 = ggml_neon_quant_trit16(x +  0, vid);
+            uint8x16_t b1 = ggml_neon_quant_trit16(x + 16, vid);
+            b0 = vorrq_u8(b0, vshlq_n_u8(ggml_neon_quant_trit16(x +  32, vid), 2));
+            b1 = vorrq_u8(b1, vshlq_n_u8(ggml_neon_quant_trit16(x +  48, vid), 2));
+            b0 = vorrq_u8(b0, vshlq_n_u8(ggml_neon_quant_trit16(x +  64, vid), 4));
+            b1 = vorrq_u8(b1, vshlq_n_u8(ggml_neon_quant_trit16(x +  80, vid), 4));
+            b0 = vorrq_u8(b0, vshlq_n_u8(ggml_neon_quant_trit16(x +  96, vid), 6));
+            b1 = vorrq_u8(b1, vshlq_n_u8(ggml_neon_quant_trit16(x + 112, vid), 6));
+            vst1q_u8(y[i].qs + j +  0, b0);
+            vst1q_u8(y[i].qs + j + 16, b1);
+            x += 4*32;
+        }
+    }
+#else
     for (int64_t i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
 
@@ -2541,6 +2698,7 @@ void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RE
             x += 4*32;
         }
     }
+#endif
 }
 
 // replace each weight with its best level, so that the reference functions find the scale and the codes without loss
@@ -2600,6 +2758,44 @@ void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_REST
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
+#if defined(__ARM_NEON) && defined(__aarch64__) && QK_K == 256
+    const uint8x16_t v3_16 = vdupq_n_u8(3);
+    const uint8_t pow3[4] = {1, 3, 9, 27};
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float32x4_t vd = vdupq_n_f32(d);
+
+        uint8x16_t q0 = vld1q_u8(x[i].qs +  0);
+        uint8x16_t q1 = vld1q_u8(x[i].qs + 16);
+        for (size_t n = 0; n < 5; ++n) {
+            ggml_neon_store_trit_u8x16(y +  0, ggml_neon_base3_trit16(q0), vd);
+            ggml_neon_store_trit_u8x16(y + 16, ggml_neon_base3_trit16(q1), vd);
+            y += 32;
+            if (n < 4) {
+                q0 = vmulq_u8(q0, v3_16);
+                q1 = vmulq_u8(q1, v3_16);
+            }
+        }
+
+        uint8x16_t q2 = vld1q_u8(x[i].qs + 32);
+        for (size_t n = 0; n < 5; ++n) {
+            ggml_neon_store_trit_u8x16(y, ggml_neon_base3_trit16(q2), vd);
+            y += 16;
+            if (n < 4) {
+                q2 = vmulq_u8(q2, v3_16);
+            }
+        }
+
+        for (size_t n = 0; n < 4; ++n) {
+            for (size_t j = 0; j < sizeof(x->qh); ++j) {
+                uint8_t q = (uint8_t) (x[i].qh[j] * pow3[n]);
+                int16_t xi = ((uint16_t) q * 3) >> 8;
+                *y++ = (float) (xi - 1) * d;
+            }
+        }
+    }
+#else
     const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
 
     for (int64_t i = 0; i < nb; ++i) {
@@ -2633,12 +2829,35 @@ void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_REST
             }
         }
     }
+#endif
 }
 
 void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
+#if defined(__ARM_NEON) && defined(__aarch64__) && QK_K == 256
+    const uint8x16_t m3 = vdupq_n_u8(3);
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float32x4_t vd = vdupq_n_f32(d);
+
+        for (size_t j = 0; j < sizeof(x->qs); j += 32) {
+            uint8x16_t b0 = vld1q_u8(x[i].qs + j +  0);
+            uint8x16_t b1 = vld1q_u8(x[i].qs + j + 16);
+            ggml_neon_store_trit_u8x16(y +   0, vandq_u8(b0, m3), vd);
+            ggml_neon_store_trit_u8x16(y +  16, vandq_u8(b1, m3), vd);
+            ggml_neon_store_trit_u8x16(y +  32, vandq_u8(vshrq_n_u8(b0, 2), m3), vd);
+            ggml_neon_store_trit_u8x16(y +  48, vandq_u8(vshrq_n_u8(b1, 2), m3), vd);
+            ggml_neon_store_trit_u8x16(y +  64, vandq_u8(vshrq_n_u8(b0, 4), m3), vd);
+            ggml_neon_store_trit_u8x16(y +  80, vandq_u8(vshrq_n_u8(b1, 4), m3), vd);
+            ggml_neon_store_trit_u8x16(y +  96, vshrq_n_u8(b0, 6), vd);
+            ggml_neon_store_trit_u8x16(y + 112, vshrq_n_u8(b1, 6), vd);
+            y += 128;
+        }
+    }
+#else
     for (int64_t i = 0; i < nb; ++i) {
 
         const float d = GGML_FP16_TO_FP32(x[i].d);
@@ -2652,17 +2871,72 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
             }
         }
     }
+#endif
 }
 
 // ====================== Ternary, group 128 (de)-quantization
+#if !(defined(__ARM_NEON) && defined(__aarch64__) && QK_PTQ1_0 == 128)
 // qs is 24 bytes, which the TQ1_0 32-then-16 byte staging cannot cover, so the
 // stages are 32/16/8. With a 48-byte qs this is the same as TQ1_0.
 static const size_t ptq1_0_stages[3] = {32, 16, 8};
+#endif
 
 void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_PTQ1_0 == 0);
     const int64_t nb = k / QK_PTQ1_0;
 
+#if defined(__ARM_NEON) && defined(__aarch64__) && QK_PTQ1_0 == 128
+    const uint8x16_t v3_16 = vdupq_n_u8(3);
+    const uint8x8_t  v3_8  = vdup_n_u8(3);
+
+    for (int64_t i = 0; i < nb; i++) {
+        float32x4_t vmax0 = vdupq_n_f32(0.0f);
+        float32x4_t vmax1 = vdupq_n_f32(0.0f);
+        float32x4_t vmax2 = vdupq_n_f32(0.0f);
+        float32x4_t vmax3 = vdupq_n_f32(0.0f);
+        for (int j = 0; j < QK_PTQ1_0; j += 16) {
+            vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(x + j +  0)));
+            vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(x + j +  4)));
+            vmax2 = vmaxq_f32(vmax2, vabsq_f32(vld1q_f32(x + j +  8)));
+            vmax3 = vmaxq_f32(vmax3, vabsq_f32(vld1q_f32(x + j + 12)));
+        }
+
+        const float d  = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+        const float id = d ? 1.0f/d : 0.0f;
+        const float32x4_t vid = vdupq_n_f32(id);
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        // Stage 16: 80 elements -> 16 bytes
+        uint8x16_t q16 = ggml_neon_quant_trit16(x +  0, vid);
+        q16 = vaddq_u8(vmulq_u8(q16, v3_16), ggml_neon_quant_trit16(x + 16, vid));
+        q16 = vaddq_u8(vmulq_u8(q16, v3_16), ggml_neon_quant_trit16(x + 32, vid));
+        q16 = vaddq_u8(vmulq_u8(q16, v3_16), ggml_neon_quant_trit16(x + 48, vid));
+        q16 = vaddq_u8(vmulq_u8(q16, v3_16), ggml_neon_quant_trit16(x + 64, vid));
+        vst1q_u8(y[i].qs, ggml_neon_base3_ceil_div243_u8x16(q16));
+        x += 5*16;
+
+        // Stage 8: 40 elements -> 8 bytes
+        uint8x8_t q8 = ggml_neon_quant_trit8(x +  0, vid);
+        q8 = vadd_u8(vmul_u8(q8, v3_8), ggml_neon_quant_trit8(x +  8, vid));
+        q8 = vadd_u8(vmul_u8(q8, v3_8), ggml_neon_quant_trit8(x + 16, vid));
+        q8 = vadd_u8(vmul_u8(q8, v3_8), ggml_neon_quant_trit8(x + 24, vid));
+        q8 = vadd_u8(vmul_u8(q8, v3_8), ggml_neon_quant_trit8(x + 32, vid));
+        vst1_u8(y[i].qs + 16, ggml_neon_base3_ceil_div243_u8x8(q8));
+        x += 5*8;
+
+        // 4 elements per byte
+        for (size_t h = 0; h < sizeof(y->qh); ++h) {
+            uint8_t q = 0;
+            for (size_t m = 0; m < 4; ++m) {
+                int xi = lroundf(x[h + m*sizeof(y->qh)] * id) + 1;
+                q = (uint8_t) (q * 3 + xi);
+            }
+            y[i].qh[h] = ggml_base3_ceil_div243_scalar((uint8_t) (q * 3));
+        }
+        x += 4*sizeof(y->qh);
+    }
+#else
     for (int64_t i = 0; i < nb; i++) {
         float amax = 0.0f;
         for (int j = 0; j < QK_PTQ1_0; j++) {
@@ -2707,12 +2981,49 @@ void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_
         }
         x += 4*sizeof(y->qh);
     }
+#endif
 }
 
 void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_PTQ1_0 == 0);
     const int64_t nb = k / QK_PTQ1_0;
 
+#if defined(__ARM_NEON) && defined(__aarch64__) && QK_PTQ1_0 == 128
+    const uint8x16_t v3_16 = vdupq_n_u8(3);
+    const uint8x8_t  v3_8  = vdup_n_u8(3);
+    const uint8_t pow3[4] = {1, 3, 9, 27};
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float32x4_t vd = vdupq_n_f32(d);
+
+        uint8x16_t q16 = vld1q_u8(x[i].qs);
+        for (size_t n = 0; n < 5; ++n) {
+            ggml_neon_store_trit_u8x16(y, ggml_neon_base3_trit16(q16), vd);
+            y += 16;
+            if (n < 4) {
+                q16 = vmulq_u8(q16, v3_16);
+            }
+        }
+
+        uint8x8_t q8 = vld1_u8(x[i].qs + 16);
+        for (size_t n = 0; n < 5; ++n) {
+            ggml_neon_store_trit_u8x8(y, ggml_neon_base3_trit8(q8), vd);
+            y += 8;
+            if (n < 4) {
+                q8 = vmul_u8(q8, v3_8);
+            }
+        }
+
+        for (size_t n = 0; n < 4; ++n) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                uint8_t q = (uint8_t) (x[i].qh[h] * pow3[n]);
+                int16_t xi = ((uint16_t) q * 3) >> 8;
+                *y++ = (float) (xi - 1) * d;
+            }
+        }
+    }
+#else
     const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
 
     for (int64_t i = 0; i < nb; ++i) {
@@ -2739,6 +3050,7 @@ void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RE
             }
         }
     }
+#endif
 }
 
 size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
