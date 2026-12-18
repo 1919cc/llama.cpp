@@ -276,6 +276,156 @@ void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 #endif
 }
 
+void ggml_quantize_mat_q8_K_4x4(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(QK_K == 256);
+    assert(k % QK_K == 0);
+    const int nb = k / QK_K;
+
+    block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (int i = 0; i < nb; i++) {
+        const float * xp[4] = {
+            x + 0 * k + i * QK_K,
+            x + 1 * k + i * QK_K,
+            x + 2 * k + i * QK_K,
+            x + 3 * k + i * QK_K,
+        };
+        float32x4_t iscale_v[4];
+
+        for (int r = 0; r < 4; r++) {
+            float32x4_t vmax0 = vdupq_n_f32(0.0f);
+            float32x4_t vmin0 = vdupq_n_f32(0.0f);
+            float32x4_t vmax1 = vdupq_n_f32(0.0f);
+            float32x4_t vmin1 = vdupq_n_f32(0.0f);
+
+            for (int j = 0; j < QK_K; j += 8) {
+                const float32x4_t v0 = vld1q_f32(xp[r] + j + 0);
+                const float32x4_t v1 = vld1q_f32(xp[r] + j + 4);
+                vmax0 = vmaxq_f32(vmax0, v0);
+                vmin0 = vminq_f32(vmin0, v0);
+                vmax1 = vmaxq_f32(vmax1, v1);
+                vmin1 = vminq_f32(vmin1, v1);
+            }
+
+            const float max_pos = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+            const float min_neg = vminvq_f32(vminq_f32(vmin0, vmin1));
+            const float max_val = (max_pos > -min_neg) ? max_pos : min_neg;
+            const float iscale  = (max_val != 0.0f) ? (-127.0f / max_val) : 0.0f;
+
+            iscale_v[r] = vdupq_n_f32(iscale);
+            y[i].d[r]   = (max_val != 0.0f) ? (1.0f / iscale) : 0.0f;
+        }
+
+        for (int g = 0; g < 4; g++) {
+            for (int sb = 0; sb < 4; sb++) {
+                const int off = g * 64 + sb * 16;
+                uint32x4_t q32[4];
+
+                for (int r = 0; r < 4; r++) {
+                    const float * pr = xp[r] + off;
+                    const float32x4_t sc = iscale_v[r];
+                    const int16x8_t s01 = vmovn_high_s32(vmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr +  0), sc))),
+                                                         vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr +  4), sc)));
+                    const int16x8_t s23 = vmovn_high_s32(vmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr +  8), sc))),
+                                                         vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr + 12), sc)));
+                    const int8x16_t qr = vmovn_high_s16(vmovn_s16(s01), s23);
+                    y[i].bsums[g * 16 + r * 4 + sb] = vaddlvq_s8(qr);
+                    q32[r] = vreinterpretq_u32_s8(qr);
+                }
+
+                const uint32x4_t t0 = vzip1q_u32(q32[0], q32[1]);
+                const uint32x4_t t1 = vzip2q_u32(q32[0], q32[1]);
+                const uint32x4_t t2 = vzip1q_u32(q32[2], q32[3]);
+                const uint32x4_t t3 = vzip2q_u32(q32[2], q32[3]);
+                int8_t * dst = &y[i].qs[(g * 4 + sb) * 64];
+                vst1q_s8(dst +  0, vreinterpretq_s8_u64(vzip1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2))));
+                vst1q_s8(dst + 16, vreinterpretq_s8_u64(vzip2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2))));
+                vst1q_s8(dst + 32, vreinterpretq_s8_u64(vzip1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3))));
+                vst1q_s8(dst + 48, vreinterpretq_s8_u64(vzip2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3))));
+            }
+        }
+    }
+#else
+    UNUSED(nb);
+    UNUSED(y);
+    ggml_quantize_mat_q8_K_4x4_generic(x, vy, k);
+#endif
+}
+
+void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(QK_K == 256);
+    assert(k % QK_K == 0);
+    const int nb = k / QK_K;
+
+    block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (int i = 0; i < nb; i++) {
+        const float * xp[4] = {
+            x + 0 * k + i * QK_K,
+            x + 1 * k + i * QK_K,
+            x + 2 * k + i * QK_K,
+            x + 3 * k + i * QK_K,
+        };
+        float32x4_t iscale_v[4];
+
+        for (int r = 0; r < 4; r++) {
+            float32x4_t vmax0 = vdupq_n_f32(0.0f);
+            float32x4_t vmin0 = vdupq_n_f32(0.0f);
+            float32x4_t vmax1 = vdupq_n_f32(0.0f);
+            float32x4_t vmin1 = vdupq_n_f32(0.0f);
+
+            for (int j = 0; j < QK_K; j += 8) {
+                const float32x4_t v0 = vld1q_f32(xp[r] + j + 0);
+                const float32x4_t v1 = vld1q_f32(xp[r] + j + 4);
+                vmax0 = vmaxq_f32(vmax0, v0);
+                vmin0 = vminq_f32(vmin0, v0);
+                vmax1 = vmaxq_f32(vmax1, v1);
+                vmin1 = vminq_f32(vmin1, v1);
+            }
+
+            const float max_pos = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+            const float min_neg = vminvq_f32(vminq_f32(vmin0, vmin1));
+            const float max_val = (max_pos > -min_neg) ? max_pos : min_neg;
+            const float iscale  = (max_val != 0.0f) ? (-127.0f / max_val) : 0.0f;
+
+            iscale_v[r] = vdupq_n_f32(iscale);
+            y[i].d[r]   = (max_val != 0.0f) ? (1.0f / iscale) : 0.0f;
+        }
+
+        for (int g = 0; g < 4; g++) {
+            for (int sb = 0; sb < 4; sb++) {
+                const int off = g * 64 + sb * 16;
+                uint64x2_t q64[4];
+
+                for (int r = 0; r < 4; r++) {
+                    const float * pr = xp[r] + off;
+                    const float32x4_t sc = iscale_v[r];
+                    const int16x8_t s01 = vmovn_high_s32(vmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr +  0), sc))),
+                                                         vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr +  4), sc)));
+                    const int16x8_t s23 = vmovn_high_s32(vmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr +  8), sc))),
+                                                         vcvtnq_s32_f32(vmulq_f32(vld1q_f32(pr + 12), sc)));
+                    const int8x16_t qr = vmovn_high_s16(vmovn_s16(s01), s23);
+                    y[i].bsums[g * 16 + r * 4 + sb] = vaddlvq_s8(qr);
+                    q64[r] = vreinterpretq_u64_s8(qr);
+                }
+
+                int8_t * dst = &y[i].qs[(g * 4 + sb) * 64];
+                vst1q_s8(dst +  0, vreinterpretq_s8_u64(vzip1q_u64(q64[0], q64[1])));
+                vst1q_s8(dst + 16, vreinterpretq_s8_u64(vzip1q_u64(q64[2], q64[3])));
+                vst1q_s8(dst + 32, vreinterpretq_s8_u64(vzip2q_u64(q64[0], q64[1])));
+                vst1q_s8(dst + 48, vreinterpretq_s8_u64(vzip2q_u64(q64[2], q64[3])));
+            }
+        }
+    }
+#else
+    UNUSED(nb);
+    UNUSED(y);
+    ggml_quantize_mat_q8_K_4x8_generic(x, vy, k);
+#endif
+}
+
 void ggml_gemv_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk = QK8_0;
     const int nb = n / qk;
