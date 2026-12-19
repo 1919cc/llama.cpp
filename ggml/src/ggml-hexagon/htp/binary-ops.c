@@ -83,25 +83,69 @@ struct htp_binary_context {
     const uint32_t __attribute__((unused)) nb2 = dst->nb[2];        \
     const uint32_t __attribute__((unused)) nb3 = dst->nb[3];
 
-static inline uint32_t calc_block_size(const struct htp_binary_context * bctx, uint32_t ir, uint32_t end_row, uint32_t ne01, uint32_t ne02) {
-    uint32_t i03, i02, i01, rem;
-    i03 = fastdiv(ir, &bctx->src0_dim12_div);
-    rem = ir - i03 * (ne02 * ne01);
-    i02 = fastdiv(rem, &bctx->src0_dim1_div);
-    i01 = rem - i02 * ne01;
+struct binary_row_cursor {
+    uint32_t ir;
+    uint32_t ir_end;
+    uint32_t i01;
+    uint32_t i02;
+    uint32_t i03;
+    uint32_t rem;
+    uint32_t ne01;
+    uint32_t ne02;
+    uint32_t plane_rows;
+};
 
-    uint32_t rows_left = end_row - ir;
-    uint32_t block_limit = rows_left;
+static inline void binary_cursor_init(
+        struct binary_row_cursor * c, const struct htp_binary_context * bctx,
+        uint32_t start_row, uint32_t end_row, uint32_t ne01, uint32_t ne02) {
+    c->ir         = start_row;
+    c->ir_end     = end_row;
+    c->ne01       = ne01;
+    c->ne02       = ne02;
+    c->plane_rows = ne02 * ne01;
+    c->i03        = fastdiv(start_row, &bctx->src0_dim12_div);
+    c->rem        = start_row - c->i03 * c->plane_rows;
+    c->i02        = fastdiv(c->rem, &bctx->src0_dim1_div);
+    c->i01        = c->rem - c->i02 * ne01;
+}
 
+static inline uint32_t binary_cursor_step(
+        struct binary_row_cursor * c, const struct htp_binary_context * bctx,
+        uint32_t * out_i01, uint32_t * out_i02, uint32_t * out_i03) {
+    uint32_t block_limit = c->ir_end - c->ir;
     if (bctx->split_at_ne01) {
-        block_limit = MIN(block_limit, ne01 - i01);
+        block_limit = MIN(block_limit, c->ne01 - c->i01);
     }
     if (bctx->split_at_ne02) {
-         uint32_t rows_in_plane = (ne02 * ne01) - rem;
-         block_limit = MIN(block_limit, rows_in_plane);
+        block_limit = MIN(block_limit, c->plane_rows - c->rem);
     }
+    const uint32_t block_size = MIN(bctx->block_max, block_limit);
+    *out_i01 = c->i01;
+    *out_i02 = c->i02;
+    *out_i03 = c->i03;
 
-    return MIN(bctx->block_max, block_limit);
+    c->ir  += block_size;
+    c->i01 += block_size;
+    c->rem += block_size;
+    if (c->i01 >= c->ne01) {
+        if (c->i01 < 2u * c->ne01) {
+            c->i01 -= c->ne01;
+            if (++c->i02 == c->ne02) {
+                c->i02 = 0;
+                c->rem = c->i01;
+                ++c->i03;
+            }
+        } else {
+            const uint32_t i03 = fastdiv(c->ir, &bctx->src0_dim12_div);
+            const uint32_t rem = c->ir - i03 * c->plane_rows;
+            const uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
+            c->i03 = i03;
+            c->i02 = i02;
+            c->i01 = rem - i02 * c->ne01;
+            c->rem = rem;
+        }
+    }
+    return block_size;
 }
 
 // Out-of-line compute micro-kernels
@@ -345,10 +389,13 @@ static void compute_complex_##NAME(                                             
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1_plane,                         \
     uint32_t i01, uint32_t ne11, const struct fastdiv_values * div11, uint32_t src1_stride,  \
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                 \
+    uint32_t i11 = fastmodulo(i01, ne11, div11);                                             \
     for (uint32_t r = 0; r < n_rows; r++) {                                                  \
-        uint32_t i11 = fastmodulo(i01 + r, ne11, div11);                                     \
         const uint8_t * r_src1 = src1_plane + i11 * src1_stride;                             \
         HVX_FN(dst + r * dst_stride, src0 + r * src0_stride, r_src1, ne00);                  \
+        if (++i11 == ne11) {                                                                 \
+            i11 = 0;                                                                         \
+        }                                                                                    \
     }                                                                                        \
 }
 
@@ -371,14 +418,17 @@ static void compute_repeat_##NAME(                                              
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1_plane,                         \
     uint32_t i01, uint32_t ne11, const struct fastdiv_values * div11, uint32_t src1_stride,  \
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00, uint32_t ne10) {  \
+    uint32_t i11 = fastmodulo(i01, ne11, div11);                                             \
     for (uint32_t r = 0; r < n_rows; r++) {                                                  \
-        uint32_t i11 = fastmodulo(i01 + r, ne11, div11);                                     \
         const uint8_t * r_src1_row = src1_plane + i11 * src1_stride;                         \
         uint8_t * r_dst = dst + r * dst_stride;                                              \
         const uint8_t * r_src0 = src0 + r * src0_stride;                                     \
         for (uint32_t c = 0; c < ne00; c += ne10) {                                          \
             uint32_t len = MIN(ne10, ne00 - c);                                              \
             HVX_FN(r_dst + c * sizeof(TYPE), r_src0 + c * sizeof(TYPE), r_src1_row, len);    \
+        }                                                                                    \
+        if (++i11 == ne11) {                                                                 \
+            i11 = 0;                                                                         \
         }                                                                                    \
     }                                                                                        \
 }
@@ -791,12 +841,15 @@ static void compute_repeat_##OP_NAME##_##TYPES(                                 
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1_plane,                                   \
     uint32_t i01, uint32_t ne11, const struct fastdiv_values * div11, uint32_t src1_stride,            \
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00, uint32_t ne10) {            \
+    uint32_t i11 = fastmodulo(i01, ne11, div11);                                                       \
     for (uint32_t r = 0; r < n_rows; r++) {                                                            \
-        uint32_t i11 = fastmodulo(i01 + r, ne11, div11);                                               \
         const uint8_t * r_src1 = src1_plane + i11 * src1_stride;                                       \
         for (uint32_t c = 0; c < ne00; c += ne10) {                                                    \
             binary_##OP_NAME##_##TYPES(dst + r * dst_stride + (size_t) c * sizeof(DST_TYPE),           \
                 src0 + r * src0_stride + (size_t) c * sizeof(SRC0_TYPE), r_src1, MIN(ne10, ne00 - c)); \
+        }                                                                                              \
+        if (++i11 == ne11) {                                                                           \
+            i11 = 0;                                                                                   \
         }                                                                                              \
     }                                                                                                  \
 }
@@ -1140,29 +1193,36 @@ struct binary_io_pipe_state {
     uint32_t                          nb1,  nb2,  nb3;
     uint32_t                          ir;
     uint32_t                          ir_end;
+    struct binary_row_cursor          cur;
+    uint32_t                          ring_i01[4];
+    uint32_t                          ring_i02[4];
+    uint32_t                          ring_i03[4];
+    uint32_t                          slot;
 };
 
 static bool binary_io_next_task(void * ctx, struct dma_pipe_task * task) {
     struct binary_io_pipe_state * s = (struct binary_io_pipe_state *) ctx;
-    if (s->ir >= s->ir_end) {
+    if (s->cur.ir >= s->cur.ir_end) {
         return false;
     }
-    const uint32_t block_size = calc_block_size(s->bctx, s->ir, s->ir_end, s->ne01, s->ne02);
-    task->row = s->ir;
+    const uint32_t row = s->cur.ir;
+    const uint32_t idx = s->slot++ & 3u;
+    const uint32_t block_size = binary_cursor_step(
+        &s->cur, s->bctx, &s->ring_i01[idx], &s->ring_i02[idx], &s->ring_i03[idx]);
+    task->row = row;
     task->off = 0;
     task->len = block_size;
-    task->aux = 0;
-    s->ir += block_size;
+    task->aux = idx;
     return true;
 }
 
 static void binary_io_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
     struct binary_io_pipe_state * s = (struct binary_io_pipe_state *) ctx;
     const struct htp_binary_context * bctx = s->bctx;
-    const uint32_t i03 = fastdiv(task->row, &bctx->src0_dim12_div);
-    const uint32_t rem = task->row - i03 * (s->ne02 * s->ne01);
-    const uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
-    const uint32_t i01 = rem - i02 * s->ne01;
+    const uint32_t idx = task->aux;
+    const uint32_t i01 = s->ring_i01[idx];
+    const uint32_t i02 = s->ring_i02[idx];
+    const uint32_t i03 = s->ring_i03[idx];
     const dma_addr_t src0_addr = s->src0_data + (size_t) i03 * s->nb03 + (size_t) i02 * s->nb02 + (size_t) i01 * s->nb01;
     dma_queue_push(dma_q, dma_make_data(in_spad, src0_addr),
                    bctx->src0_row_size_aligned, s->nb01, bctx->src0_row_size, task->len);
@@ -1171,10 +1231,10 @@ static void binary_io_push_in(dma_queue * dma_q, void * ctx, const struct dma_pi
 static void binary_io_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
     struct binary_io_pipe_state * s = (struct binary_io_pipe_state *) ctx;
     const struct htp_binary_context * bctx = s->bctx;
-    const uint32_t i03 = fastdiv(task->row, &bctx->src0_dim12_div);
-    const uint32_t rem = task->row - i03 * (s->ne02 * s->ne01);
-    const uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
-    const uint32_t i01 = rem - i02 * s->ne01;
+    const uint32_t idx = task->aux;
+    const uint32_t i01 = s->ring_i01[idx];
+    const uint32_t i02 = s->ring_i02[idx];
+    const uint32_t i03 = s->ring_i03[idx];
     const dma_addr_t dst_addr = s->dst_data + (size_t) i03 * s->nb3 + (size_t) i02 * s->nb2 + (size_t) i01 * s->nb1;
     dma_queue_push(dma_q, dma_make_data(dst_addr, out_spad),
                    s->nb1, bctx->dst_row_size_aligned, bctx->dst_row_size, task->len);
@@ -1182,6 +1242,8 @@ static void binary_io_push_out(dma_queue * dma_q, void * ctx, const struct dma_p
 
 static void binary_io_run(const htp_thread_t * th, unsigned int ith, struct htp_binary_context * bctx,
                           struct binary_io_pipe_state * s, dma_pipe_compute_io_fn compute) {
+    binary_cursor_init(&s->cur, bctx, s->ir, s->ir_end, s->ne01, s->ne02);
+    s->slot = 0u;
     const struct htp_binary_vtcm_layout * layout = &bctx->vtcm_layout;
     uint8_t * src0_spad_base = VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_src0) + (ith * layout->src0_bytes_per_hvx);
     uint8_t * dst_spad_base  = VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_dst)  + (ith * layout->dst_bytes_per_hvx);
@@ -1195,10 +1257,10 @@ static void binary_io_run(const htp_thread_t * th, unsigned int ith, struct htp_
 static void binary_scalar_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
     struct binary_io_pipe_state * s = (struct binary_io_pipe_state *) ctx;
     const struct htp_binary_context * bctx = s->bctx;
-    const uint32_t i03 = fastdiv(task->row, &bctx->src0_dim12_div);
-    const uint32_t rem = task->row - i03 * (s->ne02 * s->ne01);
-    const uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
-    const uint32_t i01 = rem - i02 * s->ne01;
+    const uint32_t idx = task->aux;
+    const uint32_t i01 = s->ring_i01[idx];
+    const uint32_t i02 = s->ring_i02[idx];
+    const uint32_t i03 = s->ring_i03[idx];
 
     const uint32_t i13 = fastmodulo(i03, s->ne13, &bctx->src1_dim3_div);
     const uint32_t i12 = fastmodulo(i02, s->ne12, &bctx->src1_dim2_div);
@@ -1268,16 +1330,15 @@ static void binary_thread_vector_same_shape(const htp_thread_t * th, unsigned in
 
     dma_queue * dma_q = th->dma_q;
     const uint32_t n_srcs = bctx->n_srcs;
-    uint32_t ir_prefetch = start_row;
+    struct binary_row_cursor cur_p;
+    struct binary_row_cursor cur_c;
+    binary_cursor_init(&cur_p, bctx, start_row, end_row, ne01, ne02);
+    cur_c = cur_p;
     int spad_idx = 0;
 
-    for (int k = 0; k < 2 && ir_prefetch < end_row; k++) {
-        uint32_t current_block_size = calc_block_size(bctx, ir_prefetch, end_row, ne01, ne02);
-        uint32_t i03, i02, i01, rem;
-        i03 = fastdiv(ir_prefetch, &bctx->src0_dim12_div);
-        rem = ir_prefetch - i03 * (ne02 * ne01);
-        i02 = fastdiv(rem, &bctx->src0_dim1_div);
-        i01 = rem - i02 * ne01;
+    for (int k = 0; k < 2 && cur_p.ir < cur_p.ir_end; k++) {
+        uint32_t i01, i02, i03;
+        uint32_t current_block_size = binary_cursor_step(&cur_p, bctx, &i01, &i02, &i03);
 
         dma_addr_t src0_curr = src0->data + i03 * nb03 + i02 * nb02 + i01 * nb01;
         dma_addr_t dst_curr  = dst->data  + i03 * nb3  + i02 * nb2  + i01 * nb1;
@@ -1297,15 +1358,16 @@ static void binary_thread_vector_same_shape(const htp_thread_t * th, unsigned in
             uint8_t * s_spad = s1_spad + (s - 1) * 2 * src1_spad_half;
             dma_queue_push(dma_q, dma_make_data(s_spad, s_curr), bctx->src1_row_size_aligned, src_s->nb[1], src1_row_size, current_block_size);
         }
-        ir_prefetch += current_block_size;
         spad_idx ^= 1;
     }
 
     struct htp_thread_trace * tr = th->trace;
     compute_same_shape_t compute = (compute_same_shape_t) bctx->compute;
 
-    for (uint32_t ir = start_row; ir < end_row; ) {
-        uint32_t current_block_size = calc_block_size(bctx, ir, end_row, ne01, ne02);
+    while (cur_c.ir < cur_c.ir_end) {
+        const uint32_t ir = cur_c.ir;
+        uint32_t i01, i02, i03;
+        uint32_t current_block_size = binary_cursor_step(&cur_c, bctx, &i01, &i02, &i03);
         uint8_t * d_spad  = (uint8_t *) dma_queue_pop(dma_q).src;
         uint8_t * s0_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
         uint8_t * s1_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
@@ -1343,21 +1405,12 @@ static void binary_thread_vector_same_shape(const htp_thread_t * th, unsigned in
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
-        uint32_t i03, i02, i01, rem;
-        i03 = fastdiv(ir, &bctx->src0_dim12_div);
-        rem = ir - i03 * (ne02 * ne01);
-        i02 = fastdiv(rem, &bctx->src0_dim1_div);
-        i01 = rem - i02 * ne01;
         dma_addr_t dst_curr = dst->data + i03 * nb3 + i02 * nb2 + i01 * nb1;
         dma_queue_push(dma_q, dma_make_data(dst_curr, d_spad), nb1, bctx->dst_row_size_aligned, dst_row_size, current_block_size);
 
-        if (ir_prefetch < end_row) {
-            uint32_t next_block_size = calc_block_size(bctx, ir_prefetch, end_row, ne01, ne02);
-            uint32_t p03, p02, p01, prem;
-            p03 = fastdiv(ir_prefetch, &bctx->src0_dim12_div);
-            prem = ir_prefetch - p03 * (ne02 * ne01);
-            p02 = fastdiv(prem, &bctx->src0_dim1_div);
-            p01 = prem - p02 * ne01;
+        if (cur_p.ir < cur_p.ir_end) {
+            uint32_t p01, p02, p03;
+            uint32_t next_block_size = binary_cursor_step(&cur_p, bctx, &p01, &p02, &p03);
 
             dma_addr_t s0_next = src0->data + p03 * nb03 + p02 * nb02 + p01 * nb01;
             dma_queue_push(dma_q, dma_make_data(s0_spad, s0_next), bctx->src0_row_size_aligned, nb01, src0_row_size, next_block_size);
@@ -1371,10 +1424,7 @@ static void binary_thread_vector_same_shape(const htp_thread_t * th, unsigned in
                 uint8_t * s_spad = s1_spad + (s - 1) * 2 * src1_spad_half;
                 dma_queue_push(dma_q, dma_make_data(s_spad, s_next), bctx->src1_row_size_aligned, src_s->nb[1], src1_row_size, next_block_size);
             }
-
-            ir_prefetch += next_block_size;
         }
-        ir += current_block_size;
     }
 
     dma_queue_flush(dma_q);
@@ -1419,10 +1469,10 @@ static void binary_thread_vector_row_broadcast(const htp_thread_t * th, unsigned
 static void binary_complex_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
     struct binary_io_pipe_state * s = (struct binary_io_pipe_state *) ctx;
     const struct htp_binary_context * bctx = s->bctx;
-    const uint32_t i03 = fastdiv(task->row, &bctx->src0_dim12_div);
-    const uint32_t rem = task->row - i03 * (s->ne02 * s->ne01);
-    const uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
-    const uint32_t i01 = rem - i02 * s->ne01;
+    const uint32_t idx = task->aux;
+    const uint32_t i01 = s->ring_i01[idx];
+    const uint32_t i02 = s->ring_i02[idx];
+    const uint32_t i03 = s->ring_i03[idx];
 
     const uint32_t i13 = fastmodulo(i03, s->ne13, &bctx->src1_dim3_div);
     const uint32_t i12 = fastmodulo(i02, s->ne12, &bctx->src1_dim2_div);
@@ -1471,10 +1521,10 @@ static void binary_thread_vector_complex(const htp_thread_t * th, unsigned int n
 static void binary_repeat_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
     struct binary_io_pipe_state * s = (struct binary_io_pipe_state *) ctx;
     const struct htp_binary_context * bctx = s->bctx;
-    const uint32_t i03 = fastdiv(task->row, &bctx->src0_dim12_div);
-    const uint32_t rem = task->row - i03 * (s->ne02 * s->ne01);
-    const uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
-    const uint32_t i01 = rem - i02 * s->ne01;
+    const uint32_t idx = task->aux;
+    const uint32_t i01 = s->ring_i01[idx];
+    const uint32_t i02 = s->ring_i02[idx];
+    const uint32_t i03 = s->ring_i03[idx];
 
     const uint32_t i13 = fastmodulo(i03, s->ne13, &bctx->src1_dim3_div);
     const uint32_t i12 = fastmodulo(i02, s->ne12, &bctx->src1_dim2_div);
@@ -1523,10 +1573,9 @@ static void binary_thread_element_repeat(const htp_thread_t * th, unsigned int n
 static void binary_add_id_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
     struct binary_io_pipe_state * s = (struct binary_io_pipe_state *) ctx;
     const struct htp_binary_context * bctx = s->bctx;
-    const uint32_t i03 = fastdiv(task->row, &bctx->src0_dim12_div);
-    const uint32_t rem = task->row - i03 * (s->ne02 * s->ne01);
-    const uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
-    const uint32_t i01 = rem - i02 * s->ne01;
+    const uint32_t idx = task->aux;
+    const uint32_t i01 = s->ring_i01[idx];
+    const uint32_t i02 = s->ring_i02[idx];
 
     compute_add_id_t compute = (compute_add_id_t) bctx->compute;
     compute((uint8_t *) out_spad, (const uint8_t *) in_spad, s->vtcm_src1, s->vtcm_src2,
