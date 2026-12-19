@@ -1,0 +1,245 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "ggml/src/ggml-hexagon/htp/hvx-q2-vlut.h"
+
+static uint32_t next_rng(uint32_t & state) {
+    state = state * 1664525u + 1013904223u;
+    return state;
+}
+
+static int test_q1_0_pack_and_gemv() {
+    uint32_t rng = 0x13572468u;
+    const uint32_t ks[3] = { 128u, 389u, 1536u };
+    for (uint32_t ki = 0; ki < 3u; ++ki) {
+        const uint32_t K = ks[ki];
+        const uint32_t valid_rows = (ki == 1u) ? 93u : 128u;
+        const uint32_t n_bytes = hvx_q1_0_n_bytes_for_k(K);
+        const uint32_t n_nib   = hvx_q1_0_n_nibbles_for_k(K);
+
+        std::vector<int8_t>  w(valid_rows * K);
+        std::vector<int8_t>  w_rt(valid_rows * K, 0);
+        std::vector<uint8_t> pk(n_bytes * HVX_Q2_VLUT_TILE_ROWS, 0u);
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i] = (next_rng(rng) & 0x1000000u) ? (int8_t) 1 : (int8_t) -1;
+        }
+        hvx_q1_0_pack_tile128(pk.data(), w.data(), valid_rows, K, K);
+        hvx_q1_0_unpack_tile128(w_rt.data(), pk.data(), valid_rows, K, K);
+        if (std::memcmp(w.data(), w_rt.data(), w.size()) != 0) {
+            std::printf("FAIL suite1: Q1_0 lossless roundtrip failed K=%u\n", K);
+            return 1;
+        }
+
+        std::vector<int8_t>  act[4];
+        std::vector<int16_t> lut[4];
+        for (int t = 0; t < 4; ++t) {
+            act[t].resize(K);
+            lut[t].resize(n_nib * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+            for (uint32_t k = 0; k < K; ++k) {
+                act[t][k] = (int8_t) ((int32_t) ((next_rng(rng) >> 24) % 256u) - 128);
+            }
+            hvx_q1_0_build_lut(lut[t].data(), act[t].data(), K);
+        }
+
+        std::vector<int32_t> out4(4u * HVX_Q2_VLUT_TILE_ROWS, 0);
+        hvx_vlut16_nibble_gemv_128x4_scalar(
+            out4.data(), pk.data(), lut[0].data(), lut[1].data(), lut[2].data(), lut[3].data(), n_bytes);
+
+        std::vector<float> d_row(valid_rows);
+        std::vector<float> acc_f32(valid_rows, 0.25f);
+        for (uint32_t r = 0; r < valid_rows; ++r) {
+            d_row[r] = 0.01f * (float) (r + 1u);
+        }
+        for (int t = 0; t < 4; ++t) {
+            for (uint32_t r = 0; r < valid_rows; ++r) {
+                int32_t ref = 0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    ref += (int32_t) w[r * K + k] * (int32_t) act[t][k];
+                }
+                if (out4[(size_t) t * HVX_Q2_VLUT_TILE_ROWS + r] != ref) {
+                    std::printf("FAIL suite1: Q1_0 mismatch K=%u t=%d r=%u got=%d ref=%d\n",
+                                K, t, r, out4[(size_t) t * HVX_Q2_VLUT_TILE_ROWS + r], ref);
+                    return 1;
+                }
+            }
+        }
+        hvx_q1_0_apply_scale_f32(acc_f32.data(), out4.data(), d_row.data(), 0.5f, valid_rows);
+        for (uint32_t r = 0; r < valid_rows; ++r) {
+            float ref_f = 0.25f + 0.5f * d_row[r] * (float) out4[r];
+            if (std::fabs(acc_f32[r] - ref_f) > 1e-4f) {
+                std::printf("FAIL suite1: Q1_0 scale mismatch r=%u\n", r);
+                return 1;
+            }
+        }
+    }
+    std::printf("PASS suite1: Q1_0 (1.000 bpw) pack/unpack + N=1/N=4 vlut16 exact (K=128,389,1536)\n");
+    return 0;
+}
+
+static int test_q2_0_sym_and_tail() {
+    uint32_t rng = 0x2468ACE0u;
+    const uint32_t ks[3] = { 64u, 259u, 1536u };
+    for (uint32_t ki = 0; ki < 3u; ++ki) {
+        const uint32_t K = ks[ki];
+        const uint32_t valid_rows = (ki == 1u) ? 77u : 128u;
+        const uint32_t n_bytes = hvx_q2_n_bytes_for_k(K);
+        const uint32_t n_nib   = hvx_q2_n_nibbles_for_k(K);
+
+        std::vector<uint8_t> q(valid_rows * K);
+        std::vector<uint8_t> q_rt(valid_rows * K, 0u);
+        std::vector<uint8_t> pk(n_bytes * HVX_Q2_VLUT_TILE_ROWS, 0u);
+        for (size_t i = 0; i < q.size(); ++i) {
+            q[i] = (uint8_t) ((next_rng(rng) >> 22) & 3u);
+        }
+        hvx_q2_pack_codes_tile128(pk.data(), q.data(), valid_rows, K, K, 2u);
+        hvx_q2_unpack_codes_tile128(q_rt.data(), pk.data(), valid_rows, K, K);
+        if (std::memcmp(q.data(), q_rt.data(), q.size()) != 0) {
+            std::printf("FAIL suite2: Q2_0 lossless roundtrip failed K=%u\n", K);
+            return 1;
+        }
+
+        std::vector<int8_t>  act(K);
+        std::vector<int16_t> lut(n_nib * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+        for (uint32_t k = 0; k < K; ++k) {
+            act[k] = (int8_t) ((int32_t) ((next_rng(rng) >> 24) % 256u) - 128);
+        }
+        hvx_q2_0_sym_build_lut(lut.data(), act.data(), K);
+
+        std::vector<int32_t> out(HVX_Q2_VLUT_TILE_ROWS, 0);
+        hvx_vlut16_nibble_gemv_128x1_scalar(out.data(), pk.data(), lut.data(), n_bytes);
+        for (uint32_t r = 0; r < HVX_Q2_VLUT_TILE_ROWS; ++r) {
+            int32_t ref = 0;
+            if (r < valid_rows) {
+                for (uint32_t k = 0; k < K; ++k) {
+                    const int32_t w = (int32_t) q[r * K + k] - 2;
+                    ref += w * (int32_t) act[k];
+                }
+            }
+            if (out[r] != ref) {
+                std::printf("FAIL suite2: Q2_0 mismatch K=%u r=%u got=%d ref=%d\n", K, r, out[r], ref);
+                return 1;
+            }
+        }
+    }
+    std::printf("PASS suite2: Q2_0 symmetric (2.000 bpw) pack/unpack + tail-pad exact (K=64,259,1536)\n");
+    return 0;
+}
+
+static int test_q2_k_asymmetric_dequant() {
+    uint32_t rng = 0xCAFEBABEu;
+    const uint32_t K = 768u;
+    const uint32_t valid_rows = 113u;
+    const uint32_t n_bytes = hvx_q2_n_bytes_for_k(K);
+    const uint32_t n_nib   = hvx_q2_n_nibbles_for_k(K);
+
+    std::vector<uint8_t> q(valid_rows * K);
+    std::vector<uint8_t> pk(n_bytes * HVX_Q2_VLUT_TILE_ROWS, 0u);
+    std::vector<float>   d_row(valid_rows);
+    std::vector<float>   m_row(valid_rows);
+    for (uint32_t r = 0; r < valid_rows; ++r) {
+        d_row[r] = 0.02f + 0.001f * (float) (r % 17u);
+        m_row[r] = 0.015f + 0.0007f * (float) (r % 11u);
+        for (uint32_t k = 0; k < K; ++k) {
+            q[r * K + k] = (uint8_t) ((next_rng(rng) >> 24) & 3u);
+        }
+    }
+    hvx_q2_pack_codes_tile128(pk.data(), q.data(), valid_rows, K, K, 0u);
+
+    std::vector<int8_t>  act(K);
+    std::vector<int16_t> lut(n_nib * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+    for (uint32_t k = 0; k < K; ++k) {
+        act[k] = (int8_t) ((int32_t) ((next_rng(rng) >> 24) % 256u) - 128);
+    }
+    const int32_t act_sum = hvx_q2_k_u2_build_lut(lut.data(), act.data(), K);
+
+    std::vector<int32_t> dot(HVX_Q2_VLUT_TILE_ROWS, 0);
+    hvx_vlut16_nibble_gemv_128x1_scalar(dot.data(), pk.data(), lut.data(), n_bytes);
+
+    std::vector<float> out_f32(valid_rows, 0.0f);
+    const float a_scale = 0.03125f;
+    hvx_q2_k_apply_scale_min_f32(out_f32.data(), dot.data(), d_row.data(), m_row.data(), a_scale, act_sum, valid_rows);
+
+    double max_err = 0.0;
+    for (uint32_t r = 0; r < valid_rows; ++r) {
+        double ref = 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+            const double w = (double) d_row[r] * (double) q[r * K + k] - (double) m_row[r];
+            ref += w * (double) act[k] * (double) a_scale;
+        }
+        const double err = std::fabs((double) out_f32[r] - ref);
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+    if (max_err > 1e-3) {
+        std::printf("FAIL suite3: Q2_K asymmetric max_err=%.6g\n", max_err);
+        return 1;
+    }
+    std::printf("PASS suite3: Q2_K asymmetric (d*q - m) dequant max_err=%.3e (act_sum=%d)\n", max_err, act_sum);
+    return 0;
+}
+
+static int test_worst_case_int16_overflow_guard() {
+    // Adversarial worst case: K=2304 (inkling-2-mini hidden dim), all codes=3 (max Q2_K), all act=-128.
+    // Verifies 16-byte chunk accumulator stays <= 24576 < 32767 and int32 matches exact product.
+    const uint32_t K = 2304u;
+    const uint32_t n_bytes = hvx_q2_n_bytes_for_k(K);
+    const uint32_t n_nib   = hvx_q2_n_nibbles_for_k(K);
+
+    std::vector<uint8_t> q(HVX_Q2_VLUT_TILE_ROWS * K, 3u);
+    std::vector<uint8_t> pk(n_bytes * HVX_Q2_VLUT_TILE_ROWS, 0u);
+    hvx_q2_pack_codes_tile128(pk.data(), q.data(), HVX_Q2_VLUT_TILE_ROWS, K, K, 0u);
+
+    std::vector<int8_t>  act(K, (int8_t) -128);
+    std::vector<int16_t> lut(n_nib * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+    hvx_q2_k_u2_build_lut(lut.data(), act.data(), K);
+
+    // Simulate exact 16-byte int16 chunk accumulation to prove zero signed 16-bit overflow.
+    int32_t max_chunk_abs = 0;
+    for (uint32_t g0 = 0; g0 < n_bytes; g0 += HVX_Q2_VLUT_ACC_CHUNK_BYTES) {
+        const uint32_t g1 = (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES < n_bytes)
+            ? (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES) : n_bytes;
+        int32_t acc = 0;
+        for (uint32_t g = g0; g < g1; ++g) {
+            const uint8_t b = pk[g * HVX_Q2_VLUT_TILE_ROWS];
+            const int16_t * l0 = lut.data() + (size_t) (2u * g + 0u) * HVX_Q2_VLUT_LUT_I16_STRIDE;
+            const int16_t * l1 = lut.data() + (size_t) (2u * g + 1u) * HVX_Q2_VLUT_LUT_I16_STRIDE;
+            acc += (int32_t) l0[2u * (b & 0x0Fu)] + (int32_t) l1[2u * (b >> 4)];
+            const int32_t a = acc < 0 ? -acc : acc;
+            if (a > max_chunk_abs) {
+                max_chunk_abs = a;
+            }
+        }
+    }
+    if (max_chunk_abs > 32767) {
+        std::printf("FAIL suite4: int16 chunk overflow max_chunk_abs=%d\n", max_chunk_abs);
+        return 1;
+    }
+
+    std::vector<int32_t> out(HVX_Q2_VLUT_TILE_ROWS, 0);
+    hvx_vlut16_nibble_gemv_128x1_scalar(out.data(), pk.data(), lut.data(), n_bytes);
+    const int32_t expected = (int32_t) K * 3 * (-128);
+    for (uint32_t r = 0; r < HVX_Q2_VLUT_TILE_ROWS; ++r) {
+        if (out[r] != expected) {
+            std::printf("FAIL suite4: worst-case dot mismatch r=%u got=%d exp=%d\n", r, out[r], expected);
+            return 1;
+        }
+    }
+    std::printf("PASS suite4: K=2304 adversarial int16 guard max_chunk_abs=%d (<=32767) dot=%d\n",
+                max_chunk_abs, expected);
+    return 0;
+}
+
+int main() {
+    int fails = 0;
+    fails += test_q1_0_pack_and_gemv();
+    fails += test_q2_0_sym_and_tail();
+    fails += test_q2_k_asymmetric_dequant();
+    fails += test_worst_case_int16_overflow_guard();
+    std::printf("HVX_Q2_VLUT_SUITES_PASSED=%d/4 FAILS=%d\n", 4 - fails, fails);
+    return fails ? 1 : 0;
+}
