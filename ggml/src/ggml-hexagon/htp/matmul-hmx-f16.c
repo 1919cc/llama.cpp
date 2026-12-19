@@ -364,29 +364,34 @@ static inline bool hmx_f16_scales_in_dequant(int weight_type, const float * vtcm
     if (lim_u32 == 0u) {
         return false;
     }
-    const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7FFFFFFF);
-    const HVX_Vector v_lim      = Q6_V_vsplat_R((int32_t) lim_u32);
-    const HVX_Vector v_one      = Q6_V_vsplat_R(1);
-    HVX_Vector       v_bad      = Q6_V_vzero();
+    const HVX_Vector   v_abs_mask = Q6_V_vsplat_R(0x7FFFFFFF);
+    const HVX_Vector * vs         = (const HVX_Vector *) vtcm_scale;
+    const size_t       nvec       = n_scales >> 5;
+    const size_t       rem        = n_scales & 31u;
+    const size_t       n2         = nvec >> 1;
 
-    size_t i = 0;
-    for (; i + 32 <= n_scales; i += 32) {
-        const HVX_Vector     v_abs = Q6_V_vand_VV(hvx_vmem(vtcm_scale + i), v_abs_mask);
-        const HVX_VectorPred q_bad = Q6_Q_vcmp_gt_VuwVuw(v_abs, v_lim);
-        v_bad = Q6_V_vor_VV(v_bad, Q6_V_vand_QV(q_bad, v_one));
+    // Magnitude bits have bit 31 cleared, so signed Vw_vmax matches unsigned Vuw_vmax on all HVX arches.
+    HVX_Vector vmax0 = Q6_V_vzero();
+    HVX_Vector vmax1 = Q6_V_vzero();
+    #pragma clang loop unroll(disable)
+    for (size_t k = 0; k < n2; ++k) {
+        vmax0 = Q6_Vw_vmax_VwVw(vmax0, Q6_V_vand_VV(vs[2 * k + 0], v_abs_mask));
+        vmax1 = Q6_Vw_vmax_VwVw(vmax1, Q6_V_vand_VV(vs[2 * k + 1], v_abs_mask));
     }
-    if (i < n_scales) {
-        const HVX_Vector     v_abs = Q6_V_vand_VV(hvx_vmem(vtcm_scale + i), v_abs_mask);
-        const HVX_VectorPred q_bad = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VuwVuw(v_abs, v_lim),
-                                                 Q6_Q_vsetq2_R((n_scales - i) * sizeof(float)));
-        v_bad = Q6_V_vor_VV(v_bad, Q6_V_vand_QV(q_bad, v_one));
+    HVX_Vector vmax = Q6_Vw_vmax_VwVw(vmax0, vmax1);
+    if (nvec & 1u) {
+        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vand_VV(vs[nvec - 1], v_abs_mask));
     }
-    v_bad = Q6_V_vor_VV(v_bad, Q6_V_vror_VR(v_bad, 64));
-    v_bad = Q6_V_vor_VV(v_bad, Q6_V_vror_VR(v_bad, 32));
-    v_bad = Q6_V_vor_VV(v_bad, Q6_V_vror_VR(v_bad, 16));
-    v_bad = Q6_V_vor_VV(v_bad, Q6_V_vror_VR(v_bad, 8));
-    v_bad = Q6_V_vor_VV(v_bad, Q6_V_vror_VR(v_bad, 4));
-    return Q6_R_vextract_VR(v_bad, 0) == 0;
+    if (rem) {
+        const HVX_Vector v_abs = Q6_V_vand_VV(vs[nvec], v_abs_mask);
+        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vand_QV(Q6_Q_vsetq2_R(rem * sizeof(float)), v_abs));
+    }
+    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 64));
+    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 32));
+    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 16));
+    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 8));
+    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 4));
+    return (uint32_t) Q6_R_vextract_VR(vmax, 0) <= lim_u32;
 }
 
 typedef struct {
