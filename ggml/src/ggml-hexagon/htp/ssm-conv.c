@@ -1354,11 +1354,61 @@ static __attribute__((noinline)) void hvx_ssm_conv_l2norm_gen_f16(
     const HVX_Vector v_inv_hd   = hvx_vec_splat_f32(inv_head_dim);
     const HVX_Vector v_rms_eps  = hvx_vec_splat_f32(rms_eps);
     const HVX_Vector v_scale_qf = hvx_vec_f32_to_qf32(hvx_vec_splat_f32(scale));
+    const uint32_t   n4         = n_heads & ~3u;
+    const size_t     hstride    = (size_t) vecs_per_head;
 
     for (uint32_t t = 0; t < cur_t; ++t) {
         HVX_Vector * row = (HVX_Vector *) ((uint8_t *) dst_tile + (size_t) t * d_row_stride);
-        for (uint32_t h = 0; h < n_heads; ++h) {
-            HVX_Vector * hp  = row + (size_t) h * vecs_per_head;
+        for (uint32_t h = 0; h < n4; h += 4) {
+            HVX_Vector * h0 = row + (size_t) (h + 0) * hstride;
+            HVX_Vector * h1 = row + (size_t) (h + 1) * hstride;
+            HVX_Vector * h2 = row + (size_t) (h + 2) * hstride;
+            HVX_Vector * h3 = row + (size_t) (h + 3) * hstride;
+            HVX_Vector   a0 = Q6_V_vzero();
+            HVX_Vector   a1 = Q6_V_vzero();
+            HVX_Vector   a2 = Q6_V_vzero();
+            HVX_Vector   a3 = Q6_V_vzero();
+            _Pragma("clang loop unroll(disable)")
+            for (uint32_t v = 0; v < vecs_per_head; ++v) {
+                const HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(h0[v], h0[v]);
+                const HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(h1[v], h1[v]);
+                const HVX_VectorPair p2 = Q6_Wqf32_vmpy_VhfVhf(h2[v], h2[v]);
+                const HVX_VectorPair p3 = Q6_Wqf32_vmpy_VhfVhf(h3[v], h3[v]);
+                a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p0), Q6_V_hi_W(p0)));
+                a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p1), Q6_V_hi_W(p1)));
+                a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p2), Q6_V_hi_W(p2)));
+                a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p3), Q6_V_hi_W(p3)));
+            }
+            HVX_Vector_x4 sums_x4 = {
+                .v = {
+                    Q6_Vsf_equals_Vqf32(a0),
+                    Q6_Vsf_equals_Vqf32(a1),
+                    Q6_Vsf_equals_Vqf32(a2),
+                    Q6_Vsf_equals_Vqf32(a3),
+                }
+            };
+            const HVX_Vector     sum4   = hvx_vec_reduce_sum_f32x4(sums_x4);
+            const HVX_Vector     mean4  = Q6_Vsf_equals_Vqf32(
+                Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum4, v_inv_hd), v_rms_eps));
+            const HVX_Vector     sc4_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(hvx_ssm_conv_rsqrt_qf32(mean4, 2), v_scale_qf);
+            const HVX_Vector     vh     = hvx_ssm_conv_scale_qf32_to_f16_dup(sc4_qf);
+            const HVX_VectorPair p0123  = Q6_W_vdeal_VVR(vh, vh, -4);
+            const HVX_VectorPair p02    = Q6_W_vdeal_VVR(Q6_V_lo_W(p0123), Q6_V_lo_W(p0123), -4);
+            const HVX_VectorPair p13    = Q6_W_vdeal_VVR(Q6_V_hi_W(p0123), Q6_V_hi_W(p0123), -4);
+            const HVX_Vector     sh0    = Q6_V_lo_W(p02);
+            const HVX_Vector     sh1    = Q6_V_lo_W(p13);
+            const HVX_Vector     sh2    = Q6_V_hi_W(p02);
+            const HVX_Vector     sh3    = Q6_V_hi_W(p13);
+            _Pragma("clang loop unroll(disable)")
+            for (uint32_t v = 0; v < vecs_per_head; ++v) {
+                h0[v] = hvx_vec_mul_f16_f16(h0[v], sh0);
+                h1[v] = hvx_vec_mul_f16_f16(h1[v], sh1);
+                h2[v] = hvx_vec_mul_f16_f16(h2[v], sh2);
+                h3[v] = hvx_vec_mul_f16_f16(h3[v], sh3);
+            }
+        }
+        for (uint32_t h = n4; h < n_heads; ++h) {
+            HVX_Vector * hp  = row + (size_t) h * hstride;
             HVX_Vector   acc = Q6_V_vzero();
             _Pragma("clang loop unroll(disable)")
             for (uint32_t v = 0; v < vecs_per_head; ++v) {
@@ -1390,11 +1440,57 @@ static __attribute__((noinline)) void hvx_ssm_conv_l2norm_gen_f32(
     const HVX_Vector v_inv_hd   = hvx_vec_splat_f32(inv_head_dim);
     const HVX_Vector v_rms_eps  = hvx_vec_splat_f32(rms_eps);
     const HVX_Vector v_scale_qf = hvx_vec_f32_to_qf32(hvx_vec_splat_f32(scale));
+    const uint32_t   n4         = n_heads & ~3u;
+    const size_t     hstride    = (size_t) vecs_per_head;
 
     for (uint32_t t = 0; t < cur_t; ++t) {
         HVX_Vector * row = (HVX_Vector *) ((uint8_t *) dst_tile + (size_t) t * d_row_stride);
-        for (uint32_t h = 0; h < n_heads; ++h) {
-            HVX_Vector * hp  = row + (size_t) h * vecs_per_head;
+        for (uint32_t h = 0; h < n4; h += 4) {
+            HVX_Vector * h0 = row + (size_t) (h + 0) * hstride;
+            HVX_Vector * h1 = row + (size_t) (h + 1) * hstride;
+            HVX_Vector * h2 = row + (size_t) (h + 2) * hstride;
+            HVX_Vector * h3 = row + (size_t) (h + 3) * hstride;
+            HVX_Vector   a0 = Q6_V_vzero();
+            HVX_Vector   a1 = Q6_V_vzero();
+            HVX_Vector   a2 = Q6_V_vzero();
+            HVX_Vector   a3 = Q6_V_vzero();
+            _Pragma("clang loop unroll(disable)")
+            for (uint32_t v = 0; v < vecs_per_head; ++v) {
+                a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(h0[v], h0[v]));
+                a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(h1[v], h1[v]));
+                a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(h2[v], h2[v]));
+                a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(h3[v], h3[v]));
+            }
+            HVX_Vector_x4 sums_x4 = {
+                .v = {
+                    Q6_Vsf_equals_Vqf32(a0),
+                    Q6_Vsf_equals_Vqf32(a1),
+                    Q6_Vsf_equals_Vqf32(a2),
+                    Q6_Vsf_equals_Vqf32(a3),
+                }
+            };
+            const HVX_Vector     sum4  = hvx_vec_reduce_sum_f32x4(sums_x4);
+            const HVX_Vector     mean4 = Q6_Vsf_equals_Vqf32(
+                Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum4, v_inv_hd), v_rms_eps));
+            const HVX_Vector     sc4   = Q6_Vsf_equals_Vqf32(
+                Q6_Vqf32_vmpy_Vqf32Vqf32(hvx_ssm_conv_rsqrt_qf32(mean4, 3), v_scale_qf));
+            const HVX_VectorPair p0123 = Q6_W_vdeal_VVR(sc4, sc4, -4);
+            const HVX_VectorPair p02   = Q6_W_vdeal_VVR(Q6_V_lo_W(p0123), Q6_V_lo_W(p0123), -4);
+            const HVX_VectorPair p13   = Q6_W_vdeal_VVR(Q6_V_hi_W(p0123), Q6_V_hi_W(p0123), -4);
+            const HVX_Vector     s0    = Q6_V_lo_W(p02);
+            const HVX_Vector     s1    = Q6_V_lo_W(p13);
+            const HVX_Vector     s2    = Q6_V_hi_W(p02);
+            const HVX_Vector     s3    = Q6_V_hi_W(p13);
+            _Pragma("clang loop unroll(disable)")
+            for (uint32_t v = 0; v < vecs_per_head; ++v) {
+                h0[v] = hvx_vec_mul_f32_f32(h0[v], s0);
+                h1[v] = hvx_vec_mul_f32_f32(h1[v], s1);
+                h2[v] = hvx_vec_mul_f32_f32(h2[v], s2);
+                h3[v] = hvx_vec_mul_f32_f32(h3[v], s3);
+            }
+        }
+        for (uint32_t h = n4; h < n_heads; ++h) {
+            HVX_Vector * hp  = row + (size_t) h * hstride;
             HVX_Vector   acc = Q6_V_vzero();
             _Pragma("clang loop unroll(disable)")
             for (uint32_t v = 0; v < vecs_per_head; ++v) {
