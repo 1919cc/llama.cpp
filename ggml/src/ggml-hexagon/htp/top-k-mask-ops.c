@@ -42,17 +42,14 @@ static inline void top_k_mask_pop(dma_queue * dma_q, struct htp_thread_trace * t
     htp_trace_event_stop(tr, HTP_TRACE_EVT_DMA, info);
 }
 
-// Lanes 0..31 as words, in registers: inclusive scan of ones, minus one
+static const uint32_t top_k_mask_iota_vec[32] __attribute__((aligned(128))) = {
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+};
+
+// Lanes 0..31 as words
 static inline HVX_Vector top_k_mask_lane_iota(void) {
-    const HVX_Vector zero = Q6_V_vzero();
-    const HVX_Vector one  = Q6_V_vsplat_R(1);
-    HVX_Vector       v    = one;
-    v = Q6_Vw_vadd_VwVw(v, Q6_V_vlalign_VVR(v, zero, 4));
-    v = Q6_Vw_vadd_VwVw(v, Q6_V_vlalign_VVR(v, zero, 8));
-    v = Q6_Vw_vadd_VwVw(v, Q6_V_vlalign_VVR(v, zero, 16));
-    v = Q6_Vw_vadd_VwVw(v, Q6_V_vlalign_VVR(v, zero, 32));
-    v = Q6_Vw_vadd_VwVw(v, Q6_V_vlalign_VVR(v, zero, 64));
-    return Q6_Vw_vsub_VwVw(v, one);
+    return hvx_vmem(top_k_mask_iota_vec);
 }
 
 static __attribute__((noinline)) void top_k_mask_fill(uint8_t * restrict dst, uint32_t nbytes, uint32_t value) {
@@ -68,30 +65,28 @@ static __attribute__((noinline)) void top_k_mask_fill(uint8_t * restrict dst, ui
 
 #define TOP_K_MASK_DEAD 0x7fffffffu // cell value of a dead lane: c - c0 >=u ncols for every tile, signed max
 
-// Byte offsets of the cells in [c0, c0 + ncols) relative to c0, 0 for the others
-static inline HVX_Vector top_k_mask_keep_off(HVX_Vector c, HVX_Vector v_c0, HVX_Vector v_ncols, const bool is_f16) {
-    const HVX_Vector cr = Q6_Vw_vsub_VwVw(c, v_c0);
-    return Q6_Vw_vasl_VwR(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VuwVuw(v_ncols, cr), cr, Q6_V_vzero()), is_f16 ? 1 : 2);
+// Compute in-range predicate and byte offsets of cells in [c0, c0 + ncols) once.
+static inline HVX_Vector top_k_mask_keep_prep(
+        HVX_Vector c, HVX_Vector v_c0, HVX_Vector v_ncols, const bool is_f16, HVX_VectorPred * restrict q_out) {
+    const HVX_Vector     cr = Q6_Vw_vsub_VwVw(c, v_c0);
+    const HVX_VectorPred q  = Q6_Q_vcmp_gt_VuwVuw(v_ncols, cr);
+    *q_out = q;
+    return Q6_Vw_vasl_VwR(Q6_V_vmux_QVV(q, cr, Q6_V_vzero()), is_f16 ? 1 : 2);
 }
 
-// Mask value of each cell lane in [c0, c0 + ncols) into tmp (predicated gather), returns the scatter offsets
-static inline HVX_Vector top_k_mask_keep_gather(HVX_Vector c, const uint8_t * restrict mrow, HVX_Vector v_c0, HVX_Vector v_ncols,
-                                                uint32_t mu, HVX_Vector * restrict tmp, const bool is_f16) {
-    const HVX_VectorPred q   = Q6_Q_vcmp_gt_VuwVuw(v_ncols, Q6_Vw_vsub_VwVw(c, v_c0));
-    const HVX_Vector     off = top_k_mask_keep_off(c, v_c0, v_ncols, is_f16);
-
+static inline void top_k_mask_keep_gather_q(
+        HVX_VectorPred q, HVX_Vector off, const uint8_t * restrict mrow, uint32_t mu,
+        HVX_Vector * restrict tmp, const bool is_f16) {
     // Halfword data with word offsets: both halves of the pair hold the same offsets, the word predicate covers both halfwords of a lane
     if (is_f16) {
         Q6_vgather_AQRMWw(tmp, q, (size_t) mrow, mu, Q6_W_vcombine_VV(off, off));
     } else {
         Q6_vgather_AQRMVw(tmp, q, (size_t) mrow, mu, off);
     }
-    return off;
 }
 
-static inline void top_k_mask_keep_scatter(HVX_Vector c, HVX_Vector off, uint8_t * restrict tile, HVX_Vector v_c0, HVX_Vector v_ncols,
-                                           uint32_t mu, HVX_Vector val, const bool is_f16) {
-    const HVX_VectorPred q = Q6_Q_vcmp_gt_VuwVuw(v_ncols, Q6_Vw_vsub_VwVw(c, v_c0));
+static inline void top_k_mask_keep_scatter_q(
+        HVX_VectorPred q, HVX_Vector off, uint8_t * restrict tile, uint32_t mu, HVX_Vector val, const bool is_f16) {
     if (is_f16) {
         Q6_vscatter_QRMWwV(q, (size_t) tile, mu, Q6_W_vcombine_VV(off, off), val);
     } else {
@@ -106,21 +101,31 @@ static inline void top_k_mask_keep4(HVX_Vector c0v, HVX_Vector c1v, HVX_Vector c
                                     HVX_Vector * restrict tmp, const bool is_f16, const bool flag) {
     if (flag) {
         const HVX_Vector ones = Q6_V_vsplat_R(0xffffffffu);
-        top_k_mask_keep_scatter(c0v, top_k_mask_keep_off(c0v, v_c0, v_ncols, is_f16), tile, v_c0, v_ncols, mu, ones, is_f16);
-        top_k_mask_keep_scatter(c1v, top_k_mask_keep_off(c1v, v_c0, v_ncols, is_f16), tile, v_c0, v_ncols, mu, ones, is_f16);
-        top_k_mask_keep_scatter(c2v, top_k_mask_keep_off(c2v, v_c0, v_ncols, is_f16), tile, v_c0, v_ncols, mu, ones, is_f16);
-        top_k_mask_keep_scatter(c3v, top_k_mask_keep_off(c3v, v_c0, v_ncols, is_f16), tile, v_c0, v_ncols, mu, ones, is_f16);
+        HVX_VectorPred q0, q1, q2, q3;
+        const HVX_Vector o0 = top_k_mask_keep_prep(c0v, v_c0, v_ncols, is_f16, &q0);
+        top_k_mask_keep_scatter_q(q0, o0, tile, mu, ones, is_f16);
+        const HVX_Vector o1 = top_k_mask_keep_prep(c1v, v_c0, v_ncols, is_f16, &q1);
+        top_k_mask_keep_scatter_q(q1, o1, tile, mu, ones, is_f16);
+        const HVX_Vector o2 = top_k_mask_keep_prep(c2v, v_c0, v_ncols, is_f16, &q2);
+        top_k_mask_keep_scatter_q(q2, o2, tile, mu, ones, is_f16);
+        const HVX_Vector o3 = top_k_mask_keep_prep(c3v, v_c0, v_ncols, is_f16, &q3);
+        top_k_mask_keep_scatter_q(q3, o3, tile, mu, ones, is_f16);
         return;
     }
-    const HVX_Vector o0 = top_k_mask_keep_gather(c0v, mrow, v_c0, v_ncols, mu, tmp + 0, is_f16);
-    const HVX_Vector o1 = top_k_mask_keep_gather(c1v, mrow, v_c0, v_ncols, mu, tmp + 1, is_f16);
-    const HVX_Vector o2 = top_k_mask_keep_gather(c2v, mrow, v_c0, v_ncols, mu, tmp + 2, is_f16);
-    const HVX_Vector o3 = top_k_mask_keep_gather(c3v, mrow, v_c0, v_ncols, mu, tmp + 3, is_f16);
+    HVX_VectorPred q0, q1, q2, q3;
+    const HVX_Vector o0 = top_k_mask_keep_prep(c0v, v_c0, v_ncols, is_f16, &q0);
+    const HVX_Vector o1 = top_k_mask_keep_prep(c1v, v_c0, v_ncols, is_f16, &q1);
+    const HVX_Vector o2 = top_k_mask_keep_prep(c2v, v_c0, v_ncols, is_f16, &q2);
+    const HVX_Vector o3 = top_k_mask_keep_prep(c3v, v_c0, v_ncols, is_f16, &q3);
+    top_k_mask_keep_gather_q(q0, o0, mrow, mu, tmp + 0, is_f16);
+    top_k_mask_keep_gather_q(q1, o1, mrow, mu, tmp + 1, is_f16);
+    top_k_mask_keep_gather_q(q2, o2, mrow, mu, tmp + 2, is_f16);
+    top_k_mask_keep_gather_q(q3, o3, mrow, mu, tmp + 3, is_f16);
     hvx_gather_sync(tmp + 3);
-    top_k_mask_keep_scatter(c0v, o0, tile, v_c0, v_ncols, mu, tmp[0], is_f16);
-    top_k_mask_keep_scatter(c1v, o1, tile, v_c0, v_ncols, mu, tmp[1], is_f16);
-    top_k_mask_keep_scatter(c2v, o2, tile, v_c0, v_ncols, mu, tmp[2], is_f16);
-    top_k_mask_keep_scatter(c3v, o3, tile, v_c0, v_ncols, mu, tmp[3], is_f16);
+    top_k_mask_keep_scatter_q(q0, o0, tile, mu, tmp[0], is_f16);
+    top_k_mask_keep_scatter_q(q1, o1, tile, mu, tmp[1], is_f16);
+    top_k_mask_keep_scatter_q(q2, o2, tile, mu, tmp[2], is_f16);
+    top_k_mask_keep_scatter_q(q3, o3, tile, mu, tmp[3], is_f16);
 }
 
 // Pick vector j: picks below j1 and n_pick are valid, returns them with dead lanes marked. v_rem = j1 - lane index.
@@ -250,13 +255,15 @@ static __attribute__((noinline)) void top_k_mask_flag_tile_f16(const struct htp_
 // out = flag ? out : -inf over nbytes (a multiple of 128) of the row tile
 static __attribute__((noinline)) void top_k_mask_select(uint8_t * restrict out, const uint8_t * restrict flags, uint32_t nbytes, uint32_t ninf) {
     const HVX_Vector     v_ninf = Q6_V_vsplat_R(ninf);
+    const HVX_Vector     v_zero = Q6_V_vzero();
     HVX_Vector *         vout   = (HVX_Vector *) out;
     const HVX_Vector *   vflag  = (const HVX_Vector *) flags;
     const uint32_t       nvec   = nbytes / VLEN;
 
     #pragma unroll(4)
     for (uint32_t i = 0; i < nvec; i++) {
-        vout[i] = Q6_V_vxor_VV(v_ninf, Q6_V_vand_VV(Q6_V_vxor_VV(vout[i], v_ninf), vflag[i]));
+        // Byte-wise compare handles both f32 (0xFFFFFFFF/0x00000000) and f16 (0xFFFF/0x0000) flag lanes.
+        vout[i] = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(vflag[i], v_zero), v_ninf, vout[i]);
     }
 }
 
@@ -291,8 +298,15 @@ static inline struct fastdiv_values top_k_mask_fd(const struct htp_top_k_mask_ke
     return fd;
 }
 
-// Mask row of flat row r: (i1, i2, i3) of dst, each taken modulo the mask dims, rows dense above the mask ne1
-static inline uint32_t top_k_mask_mask_row(const struct htp_top_k_mask_kernel_params * kp, uint32_t r) {
+struct top_k_mask_mrow_cursor {
+    uint32_t i1, i2, m1, m2, m3;
+    uint32_t ne1, ne2, me1, me2, me3;
+    uint32_t m_stride2, m_stride3;
+    uint32_t mrow;
+};
+
+static inline void top_k_mask_mrow_init(
+        struct top_k_mask_mrow_cursor * c, const struct htp_top_k_mask_kernel_params * kp, uint32_t r0) {
     const uint16_t *            ne  = kp->u.rows.m.dec.ne;
     const struct fastdiv_values fd1 = top_k_mask_fd(kp, 0);
     const struct fastdiv_values fd2 = top_k_mask_fd(kp, 1);
@@ -300,20 +314,55 @@ static inline uint32_t top_k_mask_mask_row(const struct htp_top_k_mask_kernel_pa
     const struct fastdiv_values fm2 = top_k_mask_fd(kp, 3);
     const struct fastdiv_values fm3 = top_k_mask_fd(kp, 4);
 
-    const uint32_t q1 = fastdiv(r, &fd1);
-    const uint32_t i1 = r - q1 * ne[0];
+    const uint32_t q1 = fastdiv(r0, &fd1);
+    const uint32_t i1 = r0 - q1 * ne[0];
     const uint32_t i3 = fastdiv(q1, &fd2);
     const uint32_t i2 = q1 - i3 * ne[1];
 
-    const uint32_t m1 = fastmodulo(i1, ne[2], &fm1);
-    const uint32_t m2 = fastmodulo(i2, ne[3], &fm2);
-    const uint32_t m3 = fastmodulo(i3, ne[4], &fm3);
-    return (m3 * ne[3] + m2) * ne[2] + m1;
+    c->i1        = i1;
+    c->i2        = i2;
+    c->m1        = fastmodulo(i1, ne[2], &fm1);
+    c->m2        = fastmodulo(i2, ne[3], &fm2);
+    c->m3        = fastmodulo(i3, ne[4], &fm3);
+    c->ne1       = ne[0];
+    c->ne2       = ne[1];
+    c->me1       = ne[2];
+    c->me2       = ne[3];
+    c->me3       = ne[4];
+    c->m_stride2 = c->me1;
+    c->m_stride3 = c->me1 * c->me2;
+    c->mrow      = c->m3 * c->m_stride3 + c->m2 * c->m_stride2 + c->m1;
+}
+
+static inline void top_k_mask_mrow_step(struct top_k_mask_mrow_cursor * c) {
+    if (++c->i1 == c->ne1) {
+        c->i1 = 0;
+        c->m1 = 0;
+        if (++c->i2 == c->ne2) {
+            c->i2 = 0;
+            c->m2 = 0;
+            if (++c->m3 == c->me3) {
+                c->m3 = 0;
+            }
+        } else {
+            if (++c->m2 == c->me2) {
+                c->m2 = 0;
+            }
+        }
+        c->mrow = c->m3 * c->m_stride3 + c->m2 * c->m_stride2;
+    } else {
+        if (++c->m1 == c->me1) {
+            c->m1 = 0;
+            c->mrow -= (c->me1 - 1u);
+        } else {
+            ++c->mrow;
+        }
+    }
 }
 
 // Push the inputs of item (row r, col tile ct): row inputs on the first tile of a row, then the mask tile. Returns the push count.
 static inline uint32_t top_k_mask_push_item(const struct htp_top_k_mask_context * tctx, dma_queue * dma_q, uint32_t r, uint32_t ct,
-                                            uint8_t * slot, uint8_t * mslot) {
+                                            uint32_t mrow, uint8_t * slot, uint8_t * mslot) {
     const struct htp_ops_context *              octx = tctx->octx;
     const struct htp_top_k_mask_kernel_params * kp   = tctx->kparams;
     const struct htp_tensor *                   mask = octx->src[0];
@@ -326,7 +375,7 @@ static inline uint32_t top_k_mask_push_item(const struct htp_top_k_mask_context 
     }
 
     if (mslot) {
-        const uint32_t m_off = top_k_mask_mask_row(kp, r) * kp->u.rows.mask_nb1 + c0 * kp->elem_size;
+        const uint32_t m_off = mrow * kp->u.rows.mask_nb1 + c0 * kp->elem_size;
         const uint32_t nb    = MIN(kp->tile_cols, kp->n_kv - c0) * kp->elem_size;
         dma_queue_push(dma_q, dma_make_data(mslot, mask->data + m_off), nb, nb, nb, 1);
         n++;
@@ -418,12 +467,20 @@ static void top_k_mask_run_items(const struct htp_top_k_mask_context * tctx, con
 
     // prefetch cursor
     uint32_t pr = row_first, pct = 0;
+    struct top_k_mask_mrow_cursor mc;
+    if (mtiles) {
+        top_k_mask_mrow_init(&mc, kp, row_first);
+    }
 
     for (uint32_t it = 0; it < MIN(n_items, 2); it++) {
         // Dummy dst writeback to establish queue ordering
         dma_queue_push(dma_q, dma_make_data(dst_data, tiles + it * tile_bytes), 0, 0, 0, 0);
-        n_in[it] = top_k_mask_push_item(tctx, dma_q, pr, pct, rowin + ((pr - row_first) & 1) * rowin_bytes, mtiles ? mtiles + it * tile_bytes : NULL);
+        n_in[it] = top_k_mask_push_item(tctx, dma_q, pr, pct, mtiles ? mc.mrow : 0, rowin + ((pr - row_first) & 1) * rowin_bytes, mtiles ? mtiles + it * tile_bytes : NULL);
+        const uint32_t prev_pr = pr;
         top_k_mask_next(&pr, &pct, n_col_tiles);
+        if (mtiles && pr != prev_pr) {
+            top_k_mask_mrow_step(&mc);
+        }
     }
 
     uint32_t r = row_first, ct = 0;
@@ -463,8 +520,12 @@ static void top_k_mask_run_items(const struct htp_top_k_mask_context * tctx, con
         dma_queue_push(dma_q, dma_make_data(dst_data + d_off, tile), nb, nb, nb, 1);
 
         if (it + 2 < n_items) {
-            n_in[s] = top_k_mask_push_item(tctx, dma_q, pr, pct, rowin + ((pr - row_first) & 1) * rowin_bytes, mtiles ? mtiles + s * tile_bytes : NULL);
+            n_in[s] = top_k_mask_push_item(tctx, dma_q, pr, pct, mtiles ? mc.mrow : 0, rowin + ((pr - row_first) & 1) * rowin_bytes, mtiles ? mtiles + s * tile_bytes : NULL);
+            const uint32_t prev_pr = pr;
             top_k_mask_next(&pr, &pct, n_col_tiles);
+            if (mtiles && pr != prev_pr) {
+                top_k_mask_mrow_step(&mc);
+            }
         }
         top_k_mask_next(&r, &ct, n_col_tiles);
     }
