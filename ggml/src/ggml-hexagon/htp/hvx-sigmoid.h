@@ -582,6 +582,48 @@ static inline HVX_VectorPair hvx_vec_fast_sigmoid_f16_pair(HVX_Vector x0, HVX_Ve
 }
 #endif
 
+#if __HVX_ARCH__ >= 81
+// Odd-symmetric tanh(|x|) = max(2 / (1 + exp(-2|x|)) - 1, 0), restoring sign bit.
+static inline HVX_Vector hvx_vec_tanh_f16(HVX_Vector x) {
+    const HVX_Vector sign_mask = Q6_Vh_vsplat_R(0x8000);
+    const HVX_Vector em_mask   = Q6_Vh_vsplat_R(0x7FFF);
+    const HVX_Vector v_clamp   = Q6_Vh_vsplat_R(0x4533); // min(|x|, 5.199) so 2|x| <= 10.398 and 0x3C00 - t lands in [0, 1]
+    const HVX_Vector v_scale   = Q6_Vh_vsplat_R(0x69C5); // 2 * log2(e) * 1024
+    const HVX_Vector v_frac    = Q6_Vh_vsplat_R(0x03FF);
+    const HVX_Vector v_base    = Q6_Vh_vsplat_R(0x3C00);
+    const HVX_Vector v_k0      = Q6_Vh_vsplat_R(-11220);
+
+    const HVX_Vector s   = Q6_V_vand_VV(x, sign_mask);
+    const HVX_Vector z   = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x, em_mask), v_clamp);
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector y   = Q6_Vhf_vmpy_VhfVhf(z, v_scale);
+#else
+    const HVX_Vector y   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z, v_scale));
+#endif
+    const HVX_Vector t   = Q6_Vh_equals_Vhf_rnd(y);
+    const HVX_Vector rho = Q6_V_vand_VV(t, v_frac);
+    const HVX_Vector rp  = Q6_Vh_vmpyiacc_VhVhRb(v_k0, rho, 0x0b0b0b0b);
+    const HVX_Vector e   = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(v_base, t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, rho));
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector d   = Q6_Vhf_vadd_VhfVhf(v_base, e);
+#else
+    const HVX_Vector d   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(v_base, e));
+#endif
+
+    const HVX_Vector dr15 = Q6_Vh_vasl_VhR(Q6_V_vand_VV(d, v_frac), 5);
+    const HVX_Vector q    = Q6_Vh_vmpy_VhVh_s1_rnd_sat(dr15, Q6_Vh_vsub_VhVh(em_mask, dr15));
+    HVX_Vector       g    = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(dr15, HVX_SIGMOID_RECIP_F2_PAIR), Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F1));
+    g                     = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(g, dr15), Q6_Vh_vsplat_R(HVX_SIGMOID_RECIP_F0));
+    const HVX_Vector r    = Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(0x7800), d), Q6_Vh_vmpy_VhVh_s1_rnd_sat(q, g));
+    const HVX_Vector zero = Q6_V_vzero();
+#if __HVX_ARCH__ >= 85
+    const HVX_Vector mag  = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vsub_VhfVhf(Q6_Vh_vadd_VhVh(r, Q6_Vh_vsplat_R(0x0400)), v_base), zero);
+#else
+    const HVX_Vector mag  = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(Q6_Vh_vadd_VhVh(r, Q6_Vh_vsplat_R(0x0400)), v_base)), zero);
+#endif
+    return Q6_V_vor_VV(mag, s);
+}
+#else
 static inline HVX_Vector hvx_vec_tanh_f16(HVX_Vector x) {
     // tanh(x) = 2 * sigmoid(2x) - 1
     const HVX_Vector v_two = hvx_vec_splat_f16(2.0f);
@@ -592,6 +634,7 @@ static inline HVX_Vector hvx_vec_tanh_f16(HVX_Vector x) {
     const HVX_Vector v_neg_one = hvx_vec_splat_f16(-1.0f);
     return hvx_vec_add_f16_f16(hvx_vec_mul_f16_f16(sig2x, v_two), v_neg_one);
 }
+#endif
 
 #if __HVX_ARCH__ >= 81
 // Odd-symmetric tanh(|x|) = max(2 / (1 + exp(-2|x|)) - 1, 0), restoring sign bit.
