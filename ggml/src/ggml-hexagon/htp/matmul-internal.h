@@ -143,18 +143,17 @@ static inline HVX_Vector unpack_lut3_group(const HVX_Vector * restrict vptr, int
 
 // Q2_K: fp16 d (*v_d) and -dmin (*v_m) of the 32 rows of a super-block (8 tiles, VTCM stride 384), each in both vector halves
 static inline void q2_k_load_dmin(const uint8_t * restrict sb, HVX_Vector * restrict v_d, HVX_Vector * restrict v_m) {
-    HVX_Vector v_dd = Q6_V_vzero();  // lanes 0..31: d, lanes 32..63: -dmin
+    // Each tile stores its 16-byte fp16 slice at bytes 64..79; a 3-level vshuff tree packs d and -dmin directly.
+    HVX_Vector a0 = Q6_V_hi_W(Q6_W_vshuff_VVR(hvx_vmem(sb + 1 * 384 + 256), hvx_vmem(sb + 0 * 384 + 256), -16));
+    HVX_Vector a1 = Q6_V_hi_W(Q6_W_vshuff_VVR(hvx_vmem(sb + 3 * 384 + 256), hvx_vmem(sb + 2 * 384 + 256), -16));
+    HVX_Vector b0 = Q6_V_lo_W(Q6_W_vshuff_VVR(a1, a0, -32));
 
-    #pragma unroll
-    for (int j = 0; j < 8; j++) {
-        HVX_Vector v = hvx_vmem(sb + j * 384 + 256);  // the slice is at bytes 64..79
-        v_dd = Q6_V_vmux_QVV(Q6_Q_vsetq_R(16 * j), v_dd, Q6_V_vror_VR(v, (64 - 16 * j) & 127));
-    }
+    HVX_Vector a2 = Q6_V_hi_W(Q6_W_vshuff_VVR(hvx_vmem(sb + 5 * 384 + 256), hvx_vmem(sb + 4 * 384 + 256), -16));
+    HVX_Vector a3 = Q6_V_hi_W(Q6_W_vshuff_VVR(hvx_vmem(sb + 7 * 384 + 256), hvx_vmem(sb + 6 * 384 + 256), -16));
+    HVX_Vector b1 = Q6_V_lo_W(Q6_W_vshuff_VVR(a3, a2, -32));
 
-    HVX_VectorPred q_lo = Q6_Q_vsetq_R(64);
-    HVX_Vector     v_r  = Q6_V_vror_VR(v_dd, 64);
-    *v_d = Q6_V_vmux_QVV(q_lo, v_dd, v_r);
-    *v_m = Q6_V_vmux_QVV(q_lo, v_r, v_dd);
+    *v_d = Q6_V_lo_W(Q6_W_vshuff_VVR(b0, b0, -64));
+    *v_m = Q6_V_lo_W(Q6_W_vshuff_VVR(b1, b1, -64));
 }
 
 // Q2_K: fp16 D = d * scale and M = -dmin * min of a tile from its scale bytes, in the lanes of the Q6_K scales
@@ -321,7 +320,7 @@ static inline HVX_Vector nvfp4_ue4m3_to_f16(HVX_Vector v_code) {
 #define F8_E4M3_SIGN_MASK     0x80    // sign bit in FP8 E4M3
 #define F8_E4M3_F16_MAN_SHIFT 7       // 10 - 3 mantissa bits
 #define F8_E4M3_F16_REBIAS    0x2000  // (15 - 7) << 10
-#define F8_E4M3_F16_SUB_SCALE 0x1800  // 2^-9 as fp16 bits
+#define F8_E4M3_F16_SUB_EXP   0x2400  // 9 << 10: subtracts 9 from fp16 exponent (0 -> 0 via sat)
 
 // Signed F8_E4M3 codes in the low byte of each halfword -> fp16 (0x7F/0xFF NaN -> 0)
 static inline HVX_Vector f8_e4m3_to_f16(HVX_Vector v_code) {
@@ -330,7 +329,7 @@ static inline HVX_Vector f8_e4m3_to_f16(HVX_Vector v_code) {
     HVX_Vector v_sign = Q6_Vh_vasl_VhR(Q6_V_vand_VV(v_code, Q6_Vh_vsplat_R(F8_E4M3_SIGN_MASK)), 8);
 
     HVX_Vector v_norm = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(v_abs, F8_E4M3_F16_MAN_SHIFT), Q6_Vh_vsplat_R(F8_E4M3_F16_REBIAS));
-    HVX_Vector v_sub  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_abs), Q6_Vh_vsplat_R(F8_E4M3_F16_SUB_SCALE)));
+    HVX_Vector v_sub  = Q6_Vuh_vsub_VuhVuh_sat(Q6_Vhf_equals_Vh(v_abs), Q6_Vh_vsplat_R(F8_E4M3_F16_SUB_EXP));
 
     HVX_VectorPred q_sub = Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R(NVFP4_UE4M3_MIN_NORMAL), v_abs);
     HVX_VectorPred q_nan = Q6_Q_vcmp_eq_VhVh(v_abs, v_mask);
