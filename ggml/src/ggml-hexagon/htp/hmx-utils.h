@@ -87,11 +87,17 @@ static inline void hmx_transpose_k_pair_tiles_vshuff(HVX_Vector * restrict dst_t
         }
     } else {
         const HVX_Vector vzero = Q6_V_vzero();
-        #pragma unroll
         for (uint32_t g = 0; g < 4; ++g) {
             const uint32_t base_r = 8 * g;
-            const uint8_t * p     = src_base + (size_t) base_r * row_byte_stride;
-            HVX_Vector r0 = (base_r + 0 < valid_rows) ? hvx_vmem(p + 0 * row_byte_stride) : vzero;
+            if (base_r >= valid_rows) {
+                t0[ 0 + g]        = vzero; t0[ 4 + g]        = vzero;
+                dst_tile1[ 0 + g] = vzero; dst_tile1[ 4 + g] = vzero;
+                t0[ 8 + g]        = vzero; t0[12 + g]        = vzero;
+                dst_tile1[ 8 + g] = vzero; dst_tile1[12 + g] = vzero;
+                continue;
+            }
+            const uint8_t * p = src_base + (size_t) base_r * row_byte_stride;
+            HVX_Vector r0 = hvx_vmem(p + 0 * row_byte_stride);
             HVX_Vector r1 = (base_r + 1 < valid_rows) ? hvx_vmem(p + 1 * row_byte_stride) : vzero;
             HVX_Vector r2 = (base_r + 2 < valid_rows) ? hvx_vmem(p + 2 * row_byte_stride) : vzero;
             HVX_Vector r3 = (base_r + 3 < valid_rows) ? hvx_vmem(p + 3 * row_byte_stride) : vzero;
