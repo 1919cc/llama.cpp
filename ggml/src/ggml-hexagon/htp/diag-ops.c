@@ -12,6 +12,7 @@
 #include "hvx-types.h"
 #include "hex-utils.h"
 #include "hvx-copy.h"
+#include "hvx-repl.h"
 #include "dma-queue.h"
 #include "dma-pipeline.h"
 #include "diag-ops.h"
@@ -35,6 +36,12 @@ struct htp_diag_context {
 struct diag_pipe_state {
     dma_addr_t                    src_data;
     dma_addr_t                    dst_data;
+    dma_addr_t                    src_batch_base;
+    dma_addr_t                    dst_batch_base;
+    dma_addr_t                    src_addrs[4];
+    dma_addr_t                    dst_addrs[4];
+    void *                        out_buf[2];
+    int32_t                       dirty_vec[2];
     size_t                        elem_size;
     size_t                        dst_chunk_bytes_aligned;
     uint32_t                      ne0;
@@ -49,47 +56,58 @@ struct diag_pipe_state {
     uint32_t                      ib;
     uint32_t                      ib_end;
     uint32_t                      i1;
+    uint32_t                      i2;
+    uint32_t                      i3;
     uint32_t                      off;
-    const struct fastdiv_values * div_ne02;
+    uint32_t                      slot_seq;
 };
 
+// out_buf[0..1] are zeroed once in diag_thread; clear only the single dirty vector from the previous task.
 static void __attribute__((noinline)) diag_compute_f32(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
-    (void) ctx;
-
-    uint8_t * restrict       dst = (uint8_t *) out_spad;
-    const uint8_t * restrict src = (const uint8_t *) in_spad;
-
-    hvx_splat_f32_a(dst, 0.0f, task->len);
+    struct diag_pipe_state * s    = (struct diag_pipe_state *) ctx;
+    const uint32_t           b    = (out_spad == s->out_buf[1]) ? 1u : 0u;
+    HVX_Vector * restrict    vdst = (HVX_Vector *) out_spad;
+    const HVX_Vector         zero = Q6_V_vzero();
+    const int32_t            prev = s->dirty_vec[b];
 
     if (task->row >= task->off && task->row < task->off + task->len) {
         const uint32_t       local_idx = task->row - task->off;
         const uint32_t       vec_idx   = local_idx >> 5;
         const uint32_t       b_off     = (local_idx & 31u) * sizeof(float);
-        const HVX_Vector     src_v     = *((const HVX_Vector *) src);
-        const HVX_Vector     val_v     = Q6_V_vsplat_R(Q6_R_vextract_VR(src_v, 0));
-        const HVX_VectorPred b_mask    = Q6_Q_vsetq_R(b_off);
-        const HVX_VectorPred e_mask    = Q6_Q_vsetq2_R(b_off + sizeof(float));
-        Q6_vmem_QnRIV(Q6_Q_or_QQn(b_mask, e_mask), &((HVX_Vector *) dst)[vec_idx], val_v);
+        const HVX_Vector     val_v     = hvx_vec_repl_f32(*((const HVX_Vector *) in_spad));
+        const HVX_VectorPred mask      = Q6_Q_and_QQn(Q6_Q_vsetq2_R(b_off + sizeof(float)), Q6_Q_vsetq_R(b_off));
+        if (prev >= 0 && prev != (int32_t) vec_idx) {
+            vdst[prev] = zero;
+        }
+        vdst[vec_idx]   = Q6_V_vmux_QVV(mask, val_v, zero);
+        s->dirty_vec[b] = (int32_t) vec_idx;
+    } else if (prev >= 0) {
+        vdst[prev]      = zero;
+        s->dirty_vec[b] = -1;
     }
 }
 
 static void __attribute__((noinline)) diag_compute_f16(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
-    (void) ctx;
-
-    uint8_t * restrict       dst = (uint8_t *) out_spad;
-    const uint8_t * restrict src = (const uint8_t *) in_spad;
-
-    hvx_splat_u16_a(dst, 0, task->len);
+    struct diag_pipe_state * s    = (struct diag_pipe_state *) ctx;
+    const uint32_t           b    = (out_spad == s->out_buf[1]) ? 1u : 0u;
+    HVX_Vector * restrict    vdst = (HVX_Vector *) out_spad;
+    const HVX_Vector         zero = Q6_V_vzero();
+    const int32_t            prev = s->dirty_vec[b];
 
     if (task->row >= task->off && task->row < task->off + task->len) {
         const uint32_t       local_idx = task->row - task->off;
         const uint32_t       vec_idx   = local_idx >> 6;
         const uint32_t       b_off     = (local_idx & 63u) * sizeof(__fp16);
-        const HVX_Vector     src_v     = *((const HVX_Vector *) src);
-        const HVX_Vector     val_v     = Q6_Vh_vsplat_R(Q6_R_vextract_VR(src_v, 0));
-        const HVX_VectorPred b_mask    = Q6_Q_vsetq_R(b_off);
-        const HVX_VectorPred e_mask    = Q6_Q_vsetq2_R(b_off + sizeof(__fp16));
-        Q6_vmem_QnRIV(Q6_Q_or_QQn(b_mask, e_mask), &((HVX_Vector *) dst)[vec_idx], val_v);
+        const HVX_Vector     val_v     = hvx_vec_repl_f16(*((const HVX_Vector *) in_spad));
+        const HVX_VectorPred mask      = Q6_Q_and_QQn(Q6_Q_vsetq2_R(b_off + sizeof(__fp16)), Q6_Q_vsetq_R(b_off));
+        if (prev >= 0 && prev != (int32_t) vec_idx) {
+            vdst[prev] = zero;
+        }
+        vdst[vec_idx]   = Q6_V_vmux_QVV(mask, val_v, zero);
+        s->dirty_vec[b] = (int32_t) vec_idx;
+    } else if (prev >= 0) {
+        vdst[prev]      = zero;
+        s->dirty_vec[b] = -1;
     }
 }
 
@@ -103,13 +121,17 @@ static bool diag_next_task(void * ctx, struct dma_pipe_task * task) {
         return false;
     }
 
-    const uint32_t rem = s->ne0 - s->off;
-    const uint32_t len = MIN(s->chunk_elems, rem);
+    const uint32_t rem  = s->ne0 - s->off;
+    const uint32_t len  = MIN(s->chunk_elems, rem);
+    const uint32_t slot = s->slot_seq++ & 3u;
+
+    s->src_addrs[slot] = s->src_batch_base + (size_t) s->i1 * s->elem_size;
+    s->dst_addrs[slot] = s->dst_batch_base + (size_t) s->i1 * s->nb1 + (size_t) s->off * s->elem_size;
 
     task->row = s->i1;
     task->off = s->off;
     task->len = len;
-    task->aux = s->ib;
+    task->aux = slot;
 
     s->off += len;
     if (s->off >= s->ne0) {
@@ -118,6 +140,15 @@ static bool diag_next_task(void * ctx, struct dma_pipe_task * task) {
         if (s->i1 >= s->ne1) {
             s->i1 = 0;
             s->ib++;
+            if (s->ib < s->ib_end) {
+                s->i2++;
+                if (s->i2 >= s->ne02) {
+                    s->i2 = 0;
+                    s->i3++;
+                }
+                s->src_batch_base = s->src_data + (size_t) s->i3 * s->nb03 + (size_t) s->i2 * s->nb02;
+                s->dst_batch_base = s->dst_data + (size_t) s->i3 * s->nb3  + (size_t) s->i2 * s->nb2;
+            }
         }
     }
     return true;
@@ -131,22 +162,14 @@ static void diag_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_ta
         return;
     }
 
-    const uint32_t   i3       = fastdiv(task->aux, s->div_ne02);
-    const uint32_t   i2       = task->aux - i3 * s->ne02;
-    const dma_addr_t src_elem = s->src_data + (size_t) i3 * s->nb03 + (size_t) i2 * s->nb02 + (size_t) task->row * s->elem_size;
-
-    dma_queue_push(dma_q, dma_make_data(in_spad, src_elem), s->elem_size, s->elem_size, s->elem_size, 1);
+    dma_queue_push(dma_q, dma_make_data(in_spad, s->src_addrs[task->aux]), s->elem_size, s->elem_size, s->elem_size, 1);
 }
 
 static void diag_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
     struct diag_pipe_state * s = (struct diag_pipe_state *) ctx;
 
-    const uint32_t   i3    = fastdiv(task->aux, s->div_ne02);
-    const uint32_t   i2    = task->aux - i3 * s->ne02;
-    const size_t     bytes = (size_t) task->len * s->elem_size;
-    const dma_addr_t dst   = s->dst_data + (size_t) i3 * s->nb3 + (size_t) i2 * s->nb2 + (size_t) task->row * s->nb1 + (size_t) task->off * s->elem_size;
-
-    dma_queue_push(dma_q, dma_make_data(dst, out_spad), bytes, s->dst_chunk_bytes_aligned, bytes, 1);
+    const size_t bytes = (size_t) task->len * s->elem_size;
+    dma_queue_push(dma_q, dma_make_data(s->dst_addrs[task->aux], out_spad), bytes, s->dst_chunk_bytes_aligned, bytes, 1);
 }
 
 static void diag_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -167,9 +190,18 @@ static void diag_thread(const htp_thread_t * th, unsigned int nth, unsigned int 
     void *    in_buf[2]  = { src_spad, src_spad + 128 };
     void *    out_buf[2] = { dst_spad, dst_spad + dctx->dst_chunk_bytes_aligned };
 
+    hvx_splat_u8_a(dst_spad, 0, (uint32_t) (2 * dctx->dst_chunk_bytes_aligned));
+
+    const uint32_t i3_0 = fastdiv(ib0, &dctx->kparams->div_ne02);
+    const uint32_t i2_0 = ib0 - i3_0 * src0->ne[2];
+
     struct diag_pipe_state s = {
         .src_data                = src0->data,
         .dst_data                = dst->data,
+        .src_batch_base          = src0->data + (size_t) i3_0 * src0->nb[3] + (size_t) i2_0 * src0->nb[2],
+        .dst_batch_base          = dst->data  + (size_t) i3_0 * dst->nb[3]  + (size_t) i2_0 * dst->nb[2],
+        .out_buf                 = { out_buf[0], out_buf[1] },
+        .dirty_vec               = { -1, -1 },
         .elem_size               = dctx->elem_size,
         .dst_chunk_bytes_aligned = dctx->dst_chunk_bytes_aligned,
         .ne0                     = dst->ne[0],
@@ -184,8 +216,10 @@ static void diag_thread(const htp_thread_t * th, unsigned int nth, unsigned int 
         .ib                      = ib0,
         .ib_end                  = ib1,
         .i1                      = 0,
+        .i2                      = i2_0,
+        .i3                      = i3_0,
         .off                     = 0,
-        .div_ne02                = &dctx->kparams->div_ne02,
+        .slot_seq                = 0,
     };
 
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf, diag_next_task, diag_push_in, dctx->compute, diag_push_out);
