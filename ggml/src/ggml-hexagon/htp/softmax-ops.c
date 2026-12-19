@@ -766,9 +766,11 @@ static const softmax_fn_t softmax_kernels[2][2] = {
 
 struct softmax_pipe_state {
     const struct htp_softmax_context * smctx;
-    dma_addr_t                         data_src0;
     dma_addr_t                         data_src1;
-    dma_addr_t                         data_dst;
+    dma_addr_t                         cur_src0_addr;
+    dma_addr_t                         cur_src1_addr;
+    dma_addr_t                         cur_dst_addr;
+    dma_addr_t                         src1_addr_ring[4];
     uint8_t *                          work_vtcm;
     size_t                             src0_row_size;
     size_t                             dst_row_size;
@@ -779,6 +781,7 @@ struct softmax_pipe_state {
     uint32_t                           ne00, ne01, ne02, ne03;
     uint32_t                           ne12, ne13;
     uint32_t                           nb11, nb12, nb13;
+    uint32_t                           i1, i2, i3, i12, i13;
     softmax_prep_fn_t                  prep;
     softmax_fn_t                       softmax_fn;
     float                              scale;
@@ -800,31 +803,65 @@ static bool softmax_next_task(void * ctx, struct dma_pipe_task * task) {
     task->row = s->r++;
     task->off = 0;
     task->len = 0;
-    task->aux = 0;
+    task->aux = s->i2;
+    if (s->has_sinks) {
+        if (++s->i1 == s->ne01) {
+            s->i1 = 0;
+            if (++s->i2 == s->ne02) {
+                s->i2 = 0;
+            }
+        }
+    }
+    return true;
+}
+
+static bool softmax_next_task_mask(void * ctx, struct dma_pipe_task * task) {
+    struct softmax_pipe_state * s = (struct softmax_pipe_state *) ctx;
+    if (s->r >= s->r_end) {
+        return false;
+    }
+    const uint32_t r = s->r++;
+    task->row = r;
+    task->off = 0;
+    task->len = 0;
+    task->aux = s->i2;
+    s->src1_addr_ring[r & 3] = s->cur_src1_addr;
+
+    if (++s->i1 < s->ne01) {
+        s->cur_src1_addr += s->nb11;
+    } else {
+        s->i1 = 0;
+        if (++s->i2 == s->ne02) {
+            s->i2  = 0;
+            s->i12 = 0;
+            ++s->i3;
+            if (++s->i13 == s->ne13) {
+                s->i13 = 0;
+            }
+        } else {
+            if (++s->i12 == s->ne12) {
+                s->i12 = 0;
+            }
+        }
+        s->cur_src1_addr = s->data_src1 + (size_t) s->i12 * s->nb12 + (size_t) s->i13 * s->nb13;
+    }
     return true;
 }
 
 static void softmax_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+    (void) task;
     struct softmax_pipe_state * s = (struct softmax_pipe_state *) ctx;
-    const dma_addr_t src0_addr = s->data_src0 + (size_t) task->row * s->src0_row_size;
+    const dma_addr_t src0_addr = s->cur_src0_addr;
+    s->cur_src0_addr += s->src0_row_size;
     dma_queue_push(dma_q, dma_make_data(in_spad, src0_addr),
                    s->src0_row_size_aligned, s->src0_row_size, s->src0_row_size, 1);
 }
 
 static void softmax_push_in_mask(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in0_spad, void * in1_spad) {
     struct softmax_pipe_state * s = (struct softmax_pipe_state *) ctx;
-    const struct htp_softmax_context * smctx = s->smctx;
-    const uint32_t r = task->row;
-
-    const dma_addr_t src0_addr = s->data_src0 + (size_t) r * s->src0_row_size;
-
-    const uint32_t i1         = fastmodulo(r, s->ne01, &smctx->div_ne01);
-    const uint32_t r_div_ne01 = fastdiv(r, &smctx->div_ne01);
-    const uint32_t i2         = fastmodulo(r_div_ne01, s->ne02, &smctx->div_ne02);
-    const uint32_t i3         = fastdiv(r_div_ne01, &smctx->div_ne02);
-    const uint32_t i12        = (s->ne12 == s->ne02) ? i2 : fastmodulo(i2, s->ne12, &smctx->div_ne12);
-    const uint32_t i13        = (s->ne13 == s->ne03) ? i3 : fastmodulo(i3, s->ne13, &smctx->div_ne13);
-    const dma_addr_t src1_addr = s->data_src1 + (size_t) i1 * s->nb11 + (size_t) i12 * s->nb12 + (size_t) i13 * s->nb13;
+    const dma_addr_t src0_addr = s->cur_src0_addr;
+    s->cur_src0_addr += s->src0_row_size;
+    const dma_addr_t src1_addr = s->src1_addr_ring[task->row & 3];
 
     dma_queue_push(dma_q, dma_make_data(in0_spad, src0_addr),
                    s->src0_row_size_aligned, s->src0_row_size, s->src0_row_size, 1);
@@ -837,8 +874,7 @@ static void softmax_compute(void * ctx, const struct dma_pipe_task * task, void 
     void * w_spad = s->dst_f16 ? (void *) s->work_vtcm : out_spad;
 
     if (s->has_sinks) {
-        const uint32_t r_div_ne01 = fastdiv(task->row, &s->smctx->div_ne01);
-        const uint32_t i2         = fastmodulo(r_div_ne01, s->ne02, &s->smctx->div_ne02);
+        const uint32_t i2 = task->aux;
         if (i2 != s->prev_i2) {
             s->sink_ptr = s->smctx->vtcm_src2 + i2;
             s->prev_i2  = i2;
@@ -854,8 +890,7 @@ static void softmax_compute_mask(void * ctx, const struct dma_pipe_task * task, 
     void * w_spad = s->dst_f16 ? (void *) s->work_vtcm : out_spad;
 
     if (s->has_bias || s->has_sinks) {
-        const uint32_t r_div_ne01 = fastdiv(task->row, &s->smctx->div_ne01);
-        const uint32_t i2         = fastmodulo(r_div_ne01, s->ne02, &s->smctx->div_ne02);
+        const uint32_t i2 = task->aux;
         if (i2 != s->prev_i2) {
             if (s->has_bias) {
                 s->slope = s->smctx->slopes[i2];
@@ -872,8 +907,10 @@ static void softmax_compute_mask(void * ctx, const struct dma_pipe_task * task, 
 }
 
 static void softmax_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
+    (void) task;
     struct softmax_pipe_state * s = (struct softmax_pipe_state *) ctx;
-    const dma_addr_t dst_addr = s->data_dst + (size_t) task->row * s->dst_row_size;
+    const dma_addr_t dst_addr = s->cur_dst_addr;
+    s->cur_dst_addr += s->dst_row_size;
     dma_queue_push(dma_q, dma_make_data(dst_addr, out_spad),
                    s->dst_row_size, s->dst_row_size_aligned, s->dst_row_size, 1);
 }
@@ -897,17 +934,31 @@ static void softmax_thread(const htp_thread_t * th, unsigned int nth, unsigned i
     void *    in_buf[2]      = { src0_vtcm_base, src0_vtcm_base + smctx->src0_spad_half_size };
     void *    out_buf[2]     = { dst_vtcm_base,  dst_vtcm_base  + smctx->dst_spad_half_size };
 
+    const size_t src0_row_size = src0->ne[0] * (smctx->src0_f16 ? sizeof(__fp16) : sizeof(float));
+    const size_t dst_row_size  = dst->ne[0]  * (smctx->dst_f16  ? sizeof(__fp16) : sizeof(float));
+
+    uint32_t init_i1 = 0;
+    uint32_t init_i2 = 0;
+    if (smctx->use_src2) {
+        const uint32_t r_div_ne01 = fastdiv(src0_start_row, &smctx->div_ne01);
+        init_i1 = src0_start_row - r_div_ne01 * src0->ne[1];
+        init_i2 = fastmodulo(r_div_ne01, src0->ne[2], &smctx->div_ne02);
+    }
+
     struct softmax_pipe_state s = {
         .smctx                 = smctx,
-        .data_src0             = smctx->data_src0,
-        .data_dst              = smctx->data_dst,
+        .cur_src0_addr         = smctx->data_src0 + (size_t) src0_start_row * src0_row_size,
+        .cur_dst_addr          = smctx->data_dst  + (size_t) src0_start_row * dst_row_size,
         .work_vtcm             = smctx->dst_f16 ? (smctx->vtcm_work + ith * smctx->vtcm_work_size_per_hvx) : NULL,
-        .src0_row_size         = src0->ne[0] * (smctx->src0_f16 ? sizeof(__fp16) : sizeof(float)),
-        .dst_row_size          = dst->ne[0]  * (smctx->dst_f16  ? sizeof(__fp16) : sizeof(float)),
+        .src0_row_size         = src0_row_size,
+        .dst_row_size          = dst_row_size,
         .src0_row_size_aligned = smctx->src0_row_size_aligned,
         .dst_row_size_aligned  = smctx->dst_row_size_aligned,
         .ne00                  = src0->ne[0],
+        .ne01                  = src0->ne[1],
         .ne02                  = src0->ne[2],
+        .i1                    = init_i1,
+        .i2                    = init_i2,
         .prep                  = (softmax_prep_fn_t) smctx->prep,
         .softmax_fn            = (softmax_fn_t) smctx->softmax,
         .scale                 = smctx->scale,
@@ -947,14 +998,25 @@ static void softmax_thread_mask(const htp_thread_t * th, unsigned int nth, unsig
     void *    in1_buf[2]     = { src1_vtcm_base, src1_vtcm_base + smctx->src1_spad_half_size };
     void *    out_buf[2]     = { dst_vtcm_base,  dst_vtcm_base  + smctx->dst_spad_half_size };
 
+    const size_t src0_row_size = src0->ne[0] * (smctx->src0_f16 ? sizeof(__fp16) : sizeof(float));
+    const size_t dst_row_size  = dst->ne[0]  * (smctx->dst_f16  ? sizeof(__fp16) : sizeof(float));
+
+    const uint32_t r_div_ne01 = fastdiv(src0_start_row, &smctx->div_ne01);
+    const uint32_t init_i1    = src0_start_row - r_div_ne01 * src0->ne[1];
+    const uint32_t init_i3    = fastdiv(r_div_ne01, &smctx->div_ne02);
+    const uint32_t init_i2    = r_div_ne01 - init_i3 * src0->ne[2];
+    const uint32_t init_i12   = (src1->ne[2] == src0->ne[2]) ? init_i2 : fastmodulo(init_i2, src1->ne[2], &smctx->div_ne12);
+    const uint32_t init_i13   = (src1->ne[3] == src0->ne[3]) ? init_i3 : fastmodulo(init_i3, src1->ne[3], &smctx->div_ne13);
+
     struct softmax_pipe_state s = {
         .smctx                 = smctx,
-        .data_src0             = smctx->data_src0,
         .data_src1             = smctx->data_src1,
-        .data_dst              = smctx->data_dst,
+        .cur_src0_addr         = smctx->data_src0 + (size_t) src0_start_row * src0_row_size,
+        .cur_src1_addr         = smctx->data_src1 + (size_t) init_i1 * src1->nb[1] + (size_t) init_i12 * src1->nb[2] + (size_t) init_i13 * src1->nb[3],
+        .cur_dst_addr          = smctx->data_dst  + (size_t) src0_start_row * dst_row_size,
         .work_vtcm             = smctx->dst_f16 ? (smctx->vtcm_work + ith * smctx->vtcm_work_size_per_hvx) : NULL,
-        .src0_row_size         = src0->ne[0] * (smctx->src0_f16 ? sizeof(__fp16) : sizeof(float)),
-        .dst_row_size          = dst->ne[0]  * (smctx->dst_f16  ? sizeof(__fp16) : sizeof(float)),
+        .src0_row_size         = src0_row_size,
+        .dst_row_size          = dst_row_size,
         .mask_row_size         = smctx->use_f16 ? (src1->ne[0] * sizeof(__fp16)) : (src1->ne[0] * sizeof(float)),
         .src0_row_size_aligned = smctx->src0_row_size_aligned,
         .src1_row_size_aligned = smctx->src1_row_size_aligned,
@@ -962,6 +1024,7 @@ static void softmax_thread_mask(const htp_thread_t * th, unsigned int nth, unsig
         .ne00 = src0->ne[0], .ne01 = src0->ne[1], .ne02 = src0->ne[2], .ne03 = src0->ne[3],
         .ne12 = src1->ne[2], .ne13 = src1->ne[3],
         .nb11 = src1->nb[1], .nb12 = src1->nb[2], .nb13 = src1->nb[3],
+        .i1 = init_i1, .i2 = init_i2, .i3 = init_i3, .i12 = init_i12, .i13 = init_i13,
         .prep                  = (softmax_prep_fn_t) smctx->prep,
         .softmax_fn            = (softmax_fn_t) smctx->softmax,
         .scale                 = smctx->scale,
@@ -976,7 +1039,7 @@ static void softmax_thread_mask(const htp_thread_t * th, unsigned int nth, unsig
     };
 
     dma_pipe_io2_run(th->dma_q, th->trace, &s, in0_buf, in1_buf, out_buf,
-                     softmax_next_task, softmax_push_in_mask, softmax_compute_mask, softmax_push_out);
+                     softmax_next_task_mask, softmax_push_in_mask, softmax_compute_mask, softmax_push_out);
 }
 
 static int execute_op_softmax_f32(struct htp_ops_context * octx) {
