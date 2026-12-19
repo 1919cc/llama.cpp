@@ -551,6 +551,43 @@ static __attribute__((noinline)) void conv2d_hmx_expand_f16_to_f32_inplace(float
             hvx_vec_store_u(buf + full + VLEN_FP32, (rem - VLEN_FP32) * sizeof(float), Q6_V_hi_W(p));
         }
     }
+    if ((((uintptr_t) buf) & 127u) == 0u) {
+        HVX_Vector * vbuf = (HVX_Vector *) buf;
+        int32_t      v    = (int32_t) (full >> 6);
+        while (v >= 2) {
+            v -= 2;
+            const HVX_Vector h1 = vbuf[v + 1];
+            const HVX_Vector h0 = vbuf[v + 0];
+#if __HVX_ARCH__ >= 79
+            const HVX_VectorPair p1 = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(h1), one);
+            const HVX_VectorPair p0 = Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(h0), one);
+            vbuf[2 * (v + 1) + 1] = Q6_V_hi_W(p1);
+            vbuf[2 * (v + 1) + 0] = Q6_V_lo_W(p1);
+            vbuf[2 * (v + 0) + 1] = Q6_V_hi_W(p0);
+            vbuf[2 * (v + 0) + 0] = Q6_V_lo_W(p0);
+#else
+            const HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(h1), one);
+            const HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(h0), one);
+            vbuf[2 * (v + 1) + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p1));
+            vbuf[2 * (v + 1) + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p1));
+            vbuf[2 * (v + 0) + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p0));
+            vbuf[2 * (v + 0) + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p0));
+#endif
+        }
+        if (v > 0) {
+            const HVX_Vector h0 = Q6_Vh_vshuff_Vh(vbuf[0]);
+#if __HVX_ARCH__ >= 79
+            const HVX_VectorPair p0 = Q6_Wsf_vmpy_VhfVhf(h0, one);
+            vbuf[1] = Q6_V_hi_W(p0);
+            vbuf[0] = Q6_V_lo_W(p0);
+#else
+            const HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(h0, one);
+            vbuf[1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p0));
+            vbuf[0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p0));
+#endif
+        }
+        return;
+    }
     for (int32_t i = (int32_t) full - 64; i >= 0; i -= 64) {
         const HVX_Vector v = Q6_Vh_vshuff_Vh(hvx_vmemu((const __fp16 *) buf + i));
 #if __HVX_ARCH__ >= 79
@@ -573,20 +610,33 @@ static __attribute__((noinline)) void conv2d_hmx_expand_rows_f16_to_f32(float * 
 
 // Pack n_rows of row_elems f32 values at f32 row stride row_stride into f16 in-place (preserving 128B row alignment).
 static __attribute__((noinline)) void conv2d_hmx_pack_rows_f32_to_f16(float * ob, uint32_t row_stride, uint32_t row_elems, uint32_t n_rows) {
+    const HVX_Vector zero = Q6_V_vzero();
+    const uint32_t   nvec = row_elems >> 6;
+    const uint32_t   rem  = row_elems & 63u;
     for (uint32_t r = 0; r < n_rows; r++) {
-        const float * src = ob + (size_t) r * row_stride;
-        __fp16 *      dst = (__fp16 *) (ob + (size_t) r * row_stride);
-        uint32_t      i   = 0;
-        for (; i + 64 <= row_elems; i += 64) {
-            const HVX_Vector v0 = hvx_vmem(src + i);
-            const HVX_Vector v1 = hvx_vmem(src + i + VLEN_FP32);
-            hvx_vmem(dst + i)   = conv2d_f32_to_f16(v0, v1);
+        HVX_Vector * vbuf = (HVX_Vector *) (ob + (size_t) r * row_stride);
+        uint32_t     v    = 0;
+        for (; v + 4u <= nvec; v += 4u) {
+            const HVX_Vector a0 = vbuf[2 * (v + 0) + 0];
+            const HVX_Vector a1 = vbuf[2 * (v + 0) + 1];
+            const HVX_Vector b0 = vbuf[2 * (v + 1) + 0];
+            const HVX_Vector b1 = vbuf[2 * (v + 1) + 1];
+            const HVX_Vector c0 = vbuf[2 * (v + 2) + 0];
+            const HVX_Vector c1 = vbuf[2 * (v + 2) + 1];
+            const HVX_Vector d0 = vbuf[2 * (v + 3) + 0];
+            const HVX_Vector d1 = vbuf[2 * (v + 3) + 1];
+            vbuf[v + 0] = Q6_Vh_vdeal_Vh(conv2d_f32_to_f16_shuff_z(a0, a1, zero));
+            vbuf[v + 1] = Q6_Vh_vdeal_Vh(conv2d_f32_to_f16_shuff_z(b0, b1, zero));
+            vbuf[v + 2] = Q6_Vh_vdeal_Vh(conv2d_f32_to_f16_shuff_z(c0, c1, zero));
+            vbuf[v + 3] = Q6_Vh_vdeal_Vh(conv2d_f32_to_f16_shuff_z(d0, d1, zero));
         }
-        const uint32_t rem = row_elems - i;
+        for (; v < nvec; ++v) {
+            vbuf[v] = Q6_Vh_vdeal_Vh(conv2d_f32_to_f16_shuff_z(vbuf[2 * v + 0], vbuf[2 * v + 1], zero));
+        }
         if (rem > 0) {
-            const HVX_Vector v0 = hvx_vmem(src + i);
-            const HVX_Vector v1 = (rem > VLEN_FP32) ? hvx_vmem(src + i + VLEN_FP32) : Q6_V_vzero();
-            hvx_vec_store_a(dst + i, rem * sizeof(__fp16), conv2d_f32_to_f16(v0, v1));
+            const HVX_Vector v0 = vbuf[2 * v + 0];
+            const HVX_Vector v1 = (rem > VLEN_FP32) ? vbuf[2 * v + 1] : zero;
+            hvx_vec_store_a(&vbuf[v], rem * sizeof(__fp16), Q6_Vh_vdeal_Vh(conv2d_f32_to_f16_shuff_z(v0, v1, zero)));
         }
     }
 }
