@@ -137,16 +137,43 @@ static void fill_thread_strided(const htp_thread_t * th, unsigned int nth, unsig
     const uint32_t max_in_flight = MIN(8u, dma_queue_capacity(dma_q) - 1);
     uint32_t       in_flight     = 0;
 
-    for (uint32_t ir = ir0; ir < ir1; ++ir) {
-        const uint32_t   i3       = fastdiv(ir, &kparams->div_ne1_ne2);
-        const uint32_t   rem      = ir - i3 * (ne1 * ne2);
-        const uint32_t   i2       = fastdiv(rem, &kparams->div_ne1);
-        const uint32_t   i1       = rem - i2 * ne1;
-        const dma_addr_t dst_row  = fctx->data_dst + (size_t) i1 * nb1 + (size_t) i2 * nb2 + (size_t) i3 * nb3;
+    const uint32_t ne1_ne2 = ne1 * ne2;
+    uint32_t       i3      = fastdiv(ir0, &kparams->div_ne1_ne2);
+    uint32_t       rem     = ir0 - i3 * ne1_ne2;
+    uint32_t       i2      = fastdiv(rem, &kparams->div_ne1);
+    uint32_t       i1      = rem - i2 * ne1;
+    dma_addr_t     dst_row = fctx->data_dst + (size_t) i1 * nb1 + (size_t) i2 * nb2 + (size_t) i3 * nb3;
 
-        for (size_t off = 0; off < row_bytes; off += tile_bytes) {
-            const size_t chunk = MIN(tile_bytes, row_bytes - off);
-            fill_dma_write_capped(dma_q, &in_flight, max_in_flight, dst_row + off, vtcm_tile, chunk);
+    if (row_bytes <= tile_bytes) {
+        for (uint32_t ir = ir0; ir < ir1; ++ir) {
+            fill_dma_write_capped(dma_q, &in_flight, max_in_flight, dst_row, vtcm_tile, row_bytes);
+            if (++i1 == ne1) {
+                i1 = 0;
+                if (++i2 == ne2) {
+                    i2 = 0;
+                    ++i3;
+                }
+                dst_row = fctx->data_dst + (size_t) i2 * nb2 + (size_t) i3 * nb3;
+            } else {
+                dst_row += nb1;
+            }
+        }
+    } else {
+        for (uint32_t ir = ir0; ir < ir1; ++ir) {
+            for (size_t off = 0; off < row_bytes; off += tile_bytes) {
+                const size_t chunk = MIN(tile_bytes, row_bytes - off);
+                fill_dma_write_capped(dma_q, &in_flight, max_in_flight, dst_row + off, vtcm_tile, chunk);
+            }
+            if (++i1 == ne1) {
+                i1 = 0;
+                if (++i2 == ne2) {
+                    i2 = 0;
+                    ++i3;
+                }
+                dst_row = fctx->data_dst + (size_t) i2 * nb2 + (size_t) i3 * nb3;
+            } else {
+                dst_row += nb1;
+            }
         }
     }
 
