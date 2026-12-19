@@ -133,15 +133,16 @@ static inline HVX_Vector hvx_vec_inverse_even_f16(HVX_Vector vals, bool is_nonne
 
 // Reciprocal of positive normal fp16 in [1.0f, 16384.0f] (e.g. 1 + exp(-|x|) in sigmoid).
 static inline HVX_Vector hvx_vec_inverse_pos_f16(HVX_Vector avals) {
-    HVX_Vector mant_u16 = Q6_Vh_vasl_VhR(avals, 6);
-    HVX_Vector exp_u16  = Q6_Vuh_vlsr_VuhR(avals, 10);
+    const HVX_Vector mant_u16 = Q6_Vh_vasl_VhR(avals, 6);
+    const HVX_Vector exp_mask = Q6_Vh_vsplat_R(0x7C00);
+    // (31 - exp) << 10 == (0x7C00 ^ (avals & 0x7C00)), computed in parallel with poly.
+    const HVX_Vector exp_top  = Q6_V_vxor_VV(Q6_V_vand_VV(avals, exp_mask), exp_mask);
 
-    HVX_Vector rm   = hvx_vec_recip_xp1_O3_unsigned(mant_u16);
-    HVX_Vector vcl0 = Q6_Vuh_vcl0_Vuh(rm);
+    const HVX_Vector rm   = hvx_vec_recip_xp1_O3_unsigned(mant_u16);
+    const HVX_Vector vcl0 = Q6_Vuh_vcl0_Vuh(rm);
 
-    HVX_Vector mant_recip = Q6_V_vand_VV(Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhVh(rm, vcl0), 5), Q6_Vh_vsplat_R(0x03FF));
-    HVX_Vector exp_recip  = Q6_Vh_vsub_VhVh(Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(31), exp_u16), vcl0);
-    exp_recip             = Q6_Vh_vasl_VhR(exp_recip, 10);
+    const HVX_Vector mant_recip = Q6_V_vand_VV(Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhVh(rm, vcl0), 5), Q6_Vh_vsplat_R(0x03FF));
+    const HVX_Vector exp_recip  = Q6_Vh_vsub_VhVh(exp_top, Q6_Vh_vasl_VhR(vcl0, 10));
 
     return Q6_V_vor_VV(exp_recip, mant_recip);
 }
