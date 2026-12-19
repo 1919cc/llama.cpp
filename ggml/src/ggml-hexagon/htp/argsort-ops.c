@@ -875,32 +875,40 @@ static void top_k_scan(const float * restrict vals, uint32_t n, uint32_t k, floa
     uint32_t cnt = 0;
     float    thr = -INFINITY;
 
-    const HVX_Vector v_one     = Q6_V_vsplat_R(1);
     const HVX_Vector v_bit_lut = *(const HVX_Vector *) top_k_bit_lut;
     const HVX_Vector v_ninf    = hvx_vec_splat_f32(-INFINITY);
 
     const uint32_t blk = 256u;
     for (uint32_t off = 0; off < n; off += blk) {
         const uint32_t bn = MIN(blk, n - off);
-        const HVX_Vector v_thr_blk = hvx_vec_splat_f32(thr);
-        HVX_Vector v_any = Q6_V_vzero();
-
-        for (uint32_t vi = 0; vi < bn; vi += 32u) {
-            const uint32_t vn = MIN(32u, bn - vi);
-            HVX_Vector vv = *(const HVX_Vector *)(vals + off + vi);
-            if (vn < 32u) {
-                const HVX_VectorPred q_tail = Q6_Q_vsetq2_R(vn * sizeof(float));
-                vv = Q6_V_vmux_QVV(q_tail, vv, v_ninf);
+        const HVX_Vector * restrict vp = (const HVX_Vector *) (vals + off);
+        HVX_Vector vmax;
+        if (bn == blk) {
+            const HVX_Vector m0 = Q6_Vsf_vmax_VsfVsf(vp[0], vp[1]);
+            const HVX_Vector m1 = Q6_Vsf_vmax_VsfVsf(vp[2], vp[3]);
+            const HVX_Vector m2 = Q6_Vsf_vmax_VsfVsf(vp[4], vp[5]);
+            const HVX_Vector m3 = Q6_Vsf_vmax_VsfVsf(vp[6], vp[7]);
+            vmax = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmax_VsfVsf(m0, m1), Q6_Vsf_vmax_VsfVsf(m2, m3));
+        } else {
+            const uint32_t nv = bn >> 5;
+            const uint32_t rm = bn & 31u;
+            vmax = v_ninf;
+            for (uint32_t k = 0; k < nv; ++k) {
+                vmax = Q6_Vsf_vmax_VsfVsf(vmax, vp[k]);
             }
-            const HVX_VectorPred q_gt = Q6_Q_vcmp_gt_VsfVsf(vv, v_thr_blk);
-            v_any = Q6_V_vor_VV(v_any, Q6_V_vand_QV(q_gt, v_one));
+            if (rm > 0u) {
+                const HVX_Vector vv = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(rm * sizeof(float)), vp[nv], v_ninf);
+                vmax = Q6_Vsf_vmax_VsfVsf(vmax, vv);
+            }
         }
-        v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 64));
-        v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 32));
-        v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 16));
-        v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 8));
-        v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 4));
-        if (Q6_R_vextract_VR(v_any, 0) == 0) {
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 64));
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 32));
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 16));
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 8));
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vror_VR(vmax, 4));
+        union { int32_t i; float f; } umax = { .i = Q6_R_vextract_VR(vmax, 0) };
+        // NaN propagates through Vsf_vmax and fails <=, falling through to exact per-lane scan.
+        if (umax.f <= thr) {
             continue;
         }
 
