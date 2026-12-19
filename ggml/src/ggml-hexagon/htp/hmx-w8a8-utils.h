@@ -310,11 +310,13 @@ static inline HVX_Vector hmx_w8a8_reduce_max_quad_f32(
     HVX_Vector     m23 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d23), Q6_V_hi_W(d23));
     HVX_VectorPair d03 = Q6_W_vdeal_VVR(m23, m01, -4);
     HVX_Vector     m03 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d03), Q6_V_hi_W(d03));
-    m03 = Q6_Vsf_vmax_VsfVsf(m03, Q6_V_vror_VR(m03, 16));
-    m03 = Q6_Vsf_vmax_VsfVsf(m03, Q6_V_vror_VR(m03, 8));
-    m03 = Q6_Vsf_vmax_VsfVsf(m03, Q6_V_vror_VR(m03, 4));
-    HVX_VectorPair p01  = Q6_W_vshuff_VVR(Q6_V_vror_VR(m03, 32), m03, -4);
-    HVX_Vector     v_m4 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(p01), Q6_V_lo_W(p01), -8));
+    // Three self-deals fold all 8 chunks per row and land [r0, r1, r2, r3] in lanes 0..3.
+    HVX_VectorPair r1   = Q6_W_vdeal_VVR(m03, m03, -4);
+    HVX_Vector     m1   = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(r1), Q6_V_hi_W(r1));
+    HVX_VectorPair r2   = Q6_W_vdeal_VVR(m1, m1, -4);
+    HVX_Vector     m2   = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(r2), Q6_V_hi_W(r2));
+    HVX_VectorPair r3   = Q6_W_vdeal_VVR(m2, m2, -4);
+    HVX_Vector     v_m4 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(r3), Q6_V_hi_W(r3));
     return Q6_V_vmux_QVV(Q6_Q_vsetq2_R(valid_rows * sizeof(float)), v_m4, Q6_V_vzero());
 }
 
@@ -331,17 +333,21 @@ static inline HVX_Vector hmx_w8a8_reduce_max_quad_f16(
     HVX_Vector     m23 = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(d23), Q6_V_hi_W(d23));
     HVX_VectorPair d03 = Q6_W_vdeal_VVR(m23, m01, -2);
     HVX_Vector     m03 = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(d03), Q6_V_hi_W(d03));
-    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 16));
-    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 8));
-    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 4));
-    m03 = Q6_Vhf_vmax_VhfVhf(m03, Q6_V_vror_VR(m03, 2));
+    // Four self-deals fold all 16 halfword chunks per row; vshuff orders lanes 0..3 for lo widen.
+    HVX_VectorPair r1  = Q6_W_vdeal_VVR(m03, m03, -2);
+    HVX_Vector     m1  = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(r1), Q6_V_hi_W(r1));
+    HVX_VectorPair r2  = Q6_W_vdeal_VVR(m1, m1, -2);
+    HVX_Vector     m2  = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(r2), Q6_V_hi_W(r2));
+    HVX_VectorPair r3  = Q6_W_vdeal_VVR(m2, m2, -2);
+    HVX_Vector     m3  = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(r3), Q6_V_hi_W(r3));
+    HVX_VectorPair r4  = Q6_W_vdeal_VVR(m3, m3, -2);
+    HVX_Vector     m4  = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(r4), Q6_V_hi_W(r4));
+    HVX_Vector     m4s = Q6_Vh_vshuff_Vh(m4);
 #if __HVX_ARCH__ >= 81
-    HVX_Vector m_sf = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(m03, v_one_f16));
+    HVX_Vector     v_m4 = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(m4s, v_one_f16));
 #else
-    HVX_Vector m_sf = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(m03, v_one_f16)));
+    HVX_Vector     v_m4 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(m4s, v_one_f16)));
 #endif
-    HVX_VectorPair p01  = Q6_W_vshuff_VVR(Q6_V_vror_VR(m_sf, 32), m_sf, -4);
-    HVX_Vector     v_m4 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(p01), Q6_V_lo_W(p01), -8));
     return Q6_V_vmux_QVV(Q6_Q_vsetq2_R(valid_rows * sizeof(float)), v_m4, Q6_V_vzero());
 }
 
