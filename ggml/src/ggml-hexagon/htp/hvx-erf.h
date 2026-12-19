@@ -31,23 +31,32 @@ static inline HVX_Vector hvx_vec_erf_f32(HVX_Vector x) {
     return Q6_V_vxor_VV(result, Q6_V_vand_VV(x, sign_mask));
 }
 
-// GELU_ERF uses the erf definition.
+// GELU_ERF(x) = max(x, 0) - |x| * (0.5 * erfc(|x| / sqrt(2))), zeroing erfc for |x| >= 10.
+// Halving the A&S 7.1.26 coefficients removes the final 0.5 multiply and one splat constant.
 static inline HVX_Vector hvx_vec_gelu_erf_f32(HVX_Vector x) {
-    const HVX_Vector scale = hvx_vec_splat_f32(0.7071067811865475f);
-    const HVX_Vector half  = hvx_vec_splat_f32(0.5f);
-    const HVX_Vector one   = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector max_x = hvx_vec_splat_f32(10.0f);
-    const HVX_Vector min_x = hvx_vec_splat_f32(-10.0f);
-    const HVX_VectorPred neg_large = Q6_Q_vcmp_gt_VsfVsf(min_x, x);
-    const HVX_VectorPred pos_large = Q6_Q_vcmp_gt_VsfVsf(x, max_x);
-    const HVX_Vector x_calc = Q6_Vsf_vmin_VsfVsf(max_x, Q6_Vsf_vmax_VsfVsf(min_x, x));
-    const HVX_Vector erf    = hvx_vec_erf_f32(hvx_vec_mul_f32_f32(x_calc, scale));
+    const HVX_Vector     zero   = Q6_V_vzero();
+    const HVX_Vector     max_ax = hvx_vec_splat_f32(10.0f);
+    const HVX_Vector     ax_raw = hvx_vec_abs_f32(x);
+    const HVX_VectorPred in_rng = Q6_Q_vcmp_gt_VsfVsf(max_ax, ax_raw);
+    const HVX_Vector     ax     = Q6_Vsf_vmin_VsfVsf(max_ax, ax_raw);
 
-    HVX_Vector result = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(half, x_calc), hvx_vec_add_f32_f32(one, erf));
+    const HVX_Vector exp_term = hvx_vec_exp_f32(hvx_vec_mul_f32_f32(hvx_vec_splat_f32(-0.5f), hvx_vec_mul_f32_f32(ax, ax)));
+    const HVX_Vector t        = hvx_vec_inverse_f32(hvx_vec_add_f32_f32(
+        hvx_vec_splat_f32(1.0f), hvx_vec_mul_f32_f32(hvx_vec_splat_f32(0.231641888f), ax)));
 
-    result = Q6_V_vmux_QVV(neg_large, Q6_V_vzero(), result);
-    result = Q6_V_vmux_QVV(pos_large, x, result);
-    return result;
+    const HVX_Vector t2   = hvx_vec_mul_f32_f32(t, t);
+    const HVX_Vector t4   = hvx_vec_mul_f32_f32(t2, t2);
+    const HVX_Vector q01  = hvx_vec_add_f32_f32(hvx_vec_splat_f32(0.1274147960f),
+        hvx_vec_mul_f32_f32(hvx_vec_splat_f32(-0.1422483680f), t));
+    const HVX_Vector q23  = hvx_vec_add_f32_f32(hvx_vec_splat_f32(0.7107068705f),
+        hvx_vec_mul_f32_f32(hvx_vec_splat_f32(-0.7265760135f), t));
+    const HVX_Vector poly = hvx_vec_add_f32_f32(
+        hvx_vec_add_f32_f32(q01, hvx_vec_mul_f32_f32(t2, q23)),
+        hvx_vec_mul_f32_f32(hvx_vec_splat_f32(0.5307027145f), t4));
+
+    const HVX_Vector half_erfc = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(poly, t), exp_term);
+    const HVX_Vector h         = Q6_V_vmux_QVV(in_rng, hvx_vec_mul_f32_f32(hvx_vec_abs_f32(x), half_erfc), zero);
+    return hvx_vec_sub_f32_f32(Q6_Vsf_vmax_VsfVsf(x, zero), h);
 }
 
 static inline void hvx_gelu_erf_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
