@@ -237,19 +237,30 @@ static inline void cpy_tile_cursor_advance(struct cpy_tile_cursor * c, const str
 static inline HVX_Vector cpy_transpose_offsets(const struct htp_copy_transpose_params * tp) {
     const uint32_t r_mask = (1u << tp->log2_r) - 1;
     if (tp->elem_size != 2) {
-        const uint32_t m_mask = (1u << tp->log2_m) - 1;
-        int32_t offsets[32] __attribute__((aligned(128)));
-        for (uint32_t l = 0; l < 32; l++) {
-            const uint32_t e = l >> tp->log2_m;
-            offsets[l] = (e & r_mask) * tp->in_stride + (e >> tp->log2_r) * tp->elem_size + (l & m_mask) * 4;
-        }
-        return *(HVX_Vector *) offsets;
+        static const int32_t __attribute__((aligned(128))) lane_w[32] = {
+            0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        };
+        const uint32_t   m_mask = (1u << tp->log2_m) - 1;
+        const HVX_Vector vl     = *(const HVX_Vector *) lane_w;
+        const HVX_Vector ve     = Q6_Vuw_vlsr_VuwR(vl, (int32_t) tp->log2_m);
+        const HVX_Vector vr     = Q6_V_vand_VV(ve, Q6_V_vsplat_R((int32_t) r_mask));
+        const HVX_Vector vk     = Q6_Vuw_vlsr_VuwR(ve, (int32_t) tp->log2_r);
+        const HVX_Vector vm     = Q6_Vw_vasl_VwR(Q6_V_vand_VV(vl, Q6_V_vsplat_R((int32_t) m_mask)), 2);
+        const HVX_Vector t0     = Q6_Vw_vmpyie_VwVuh(Q6_V_vsplat_R((int32_t) tp->in_stride), vr);
+        const HVX_Vector t1     = Q6_Vw_vmpyie_VwVuh(Q6_V_vsplat_R((int32_t) tp->elem_size), vk);
+        return Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(t0, t1), vm);
     }
-    int16_t offsets[64] __attribute__((aligned(128)));
-    for (uint32_t l = 0; l < 64; l++) {
-        offsets[l] = (l & r_mask) * tp->in_stride + (l >> tp->log2_r) * 2;
-    }
-    return *(HVX_Vector *) offsets;
+    static const int16_t __attribute__((aligned(128))) lane_h[64] = {
+        0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    };
+    const HVX_Vector vl = *(const HVX_Vector *) lane_h;
+    const HVX_Vector vr = Q6_V_vand_VV(vl, Q6_Vh_vsplat_R((int16_t) r_mask));
+    const HVX_Vector vk = Q6_Vh_vasl_VhR(Q6_Vuh_vlsr_VuhR(vl, (int32_t) tp->log2_r), 1);
+    return Q6_Vh_vadd_VhVh(Q6_Vh_vmpyi_VhVh(vr, Q6_Vh_vsplat_R((int16_t) tp->in_stride)), vk);
 }
 
 // Gather offsets for non-power-of-2 packed transpose (P = tp->packed vectors per period).
