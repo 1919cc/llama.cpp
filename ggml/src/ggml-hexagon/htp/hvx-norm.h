@@ -448,6 +448,25 @@ static inline void hvx_fast_rms_norm_f16(const uint8_t * restrict src,
 
     HVX_Vector scale_v = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(mean_epsilon_v));
 
+#if __HVX_ARCH__ >= 81
+    {
+        const uint32_t sc_u = (uint32_t) Q6_R_vextract_VR(scale_v, 0);
+        if ((uint32_t) (sc_u - 0x39000000u) <= 0x0e000000u) {
+            const HVX_Vector sc_qf = hvx_vec_f32_to_qf32(scale_v);
+            const HVX_Vector sc_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(sc_qf, sc_qf));
+            #pragma unroll(4)
+            for (int i = 0; i < nvec; i++) {
+                v_dst[i] = Q6_Vhf_vmpy_VhfVhf(v_src[i], sc_hf);
+            }
+            if (nloe > 0) {
+                HVX_Vector result = Q6_Vhf_vmpy_VhfVhf(v_src[nvec], sc_hf);
+                hvx_vec_store_a(&v_dst[nvec], nloe * SIZEOF_FP16, result);
+            }
+            return;
+        }
+    }
+#endif
+
     #pragma unroll(4)
     for (int i = 0; i < nvec; i++) {
         HVX_VectorPair p = hvx_vec_f16_to_f32_shuff(v_src[i]);
@@ -633,6 +652,25 @@ static inline void hvx_fast_l2_norm_f16(const uint8_t * restrict src,
     sum_sf               = hvx_vec_reduce_sum_f32(sum_sf);
     HVX_Vector eps2_v    = hvx_vec_splat_f32(epsilon * epsilon);
     HVX_Vector scale_v   = hvx_vec_rsqrt_f32(Q6_Vsf_vmax_VsfVsf(sum_sf, eps2_v));
+
+#if __HVX_ARCH__ >= 81
+    {
+        const uint32_t sc_u = (uint32_t) Q6_R_vextract_VR(scale_v, 0);
+        if ((uint32_t) (sc_u - 0x39000000u) <= 0x0e000000u) {
+            const HVX_Vector sc_qf = hvx_vec_f32_to_qf32(scale_v);
+            const HVX_Vector sc_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(sc_qf, sc_qf));
+            #pragma unroll(4)
+            for (int i = 0; i < nvec; i++) {
+                v_dst[i] = Q6_Vhf_vmpy_VhfVhf(v_src[i], sc_hf);
+            }
+            if (nloe > 0) {
+                HVX_Vector result = Q6_Vhf_vmpy_VhfVhf(v_src[nvec], sc_hf);
+                hvx_vec_store_a(&v_dst[nvec], nloe * SIZEOF_FP16, result);
+            }
+            return;
+        }
+    }
+#endif
 
     #pragma unroll(4)
     for (int i = 0; i < nvec; i++) {
