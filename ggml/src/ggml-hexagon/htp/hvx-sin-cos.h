@@ -13,11 +13,11 @@ static inline void hvx_vec_sincos_f32(HVX_Vector x, HVX_Vector * vcos, HVX_Vecto
     const HVX_Vector magic  = hvx_vec_splat_f32(12582912.0f);
     const HVX_Vector pi     = hvx_vec_splat_f32(3.141592653589793f);
 
-    // Force IEEE-754 sf rounding before subtracting magic so xqf-gen cannot keep n_mag in qf32.
+    // Integer subtract forces IEEE sf materialization under xqf-gen without an inline-asm barrier.
     HVX_Vector n_mag    = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, inv_pi), magic);
-    __asm__("" : "+v"(n_mag));
-    HVX_Vector n_fl     = Q6_Vsf_vsub_VsfVsf(n_mag, magic);
-    HVX_Vector sign_bit = Q6_Vw_vasl_VwR(n_mag, 31);
+    HVX_Vector n_int    = Q6_Vw_vsub_VwVw(n_mag, magic);
+    HVX_Vector n_fl     = Q6_Vsf_equals_Vw(n_int);
+    HVX_Vector sign_bit = Q6_Vw_vasl_VwR(n_int, 31);
 
     HVX_Vector y  = Q6_Vsf_vsub_VsfVsf(x, Q6_Vsf_vmpy_VsfVsf(n_fl, pi));
     HVX_Vector z  = Q6_Vsf_vmpy_VsfVsf(y, y);
