@@ -73,20 +73,18 @@ static void __attribute__((noinline)) solve_tri_widen_bx_f16(HVX_Vector * restri
 }
 
 static void __attribute__((noinline)) solve_tri_pack_bx_f16(HVX_Vector * restrict bx, uint32_t n) {
-    const HVX_Vector zero    = Q6_V_vzero();
-    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
-    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
-    const uint32_t   n2      = n >> 1;
+    const HVX_Vector zero = Q6_V_vzero();
+    const uint32_t   n2   = n >> 1;
     for (uint32_t i = 0; i < n2; ++i) {
-        const uint32_t   r  = i << 1;
-        const HVX_Vector c0 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, bx[r + 0]));
-        const HVX_Vector c1 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, bx[r + 1]));
-        bx[r + 0] = hvx_vec_f32_to_f16(c0, zero);
-        bx[r + 1] = hvx_vec_f32_to_f16(c1, zero);
+        const uint32_t   r = i << 1;
+        // Pack two 32-element rows into one 64-halfword vector; DMA only reads low 64 B per row.
+        const HVX_Vector p = hvx_vec_qf32_to_f16_clamped(hvx_vec_f32_to_qf32(bx[r + 0]),
+                                                         hvx_vec_f32_to_qf32(bx[r + 1]));
+        bx[r + 0] = p;
+        bx[r + 1] = Q6_V_vror_VR(p, 64);
     }
     if (n & 1u) {
-        const HVX_Vector c = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, bx[n - 1]));
-        bx[n - 1] = hvx_vec_f32_to_f16(c, zero);
+        bx[n - 1] = hvx_vec_qf32_to_f16_clamped(hvx_vec_f32_to_qf32(bx[n - 1]), zero);
     }
 }
 
@@ -555,10 +553,10 @@ static void solve_tri_batch_thread(const htp_thread_t * th, unsigned int nth, un
     dma_queue *               dma_q = th->dma_q;
     struct htp_thread_trace * tr    = th->trace;
 
-    for (uint32_t batch = start_batch; batch < end_batch; ++batch) {
-        const uint32_t i03 = fastdiv(batch, &kparams->div_ne02);
-        const uint32_t i02 = batch - i03 * ne02;
+    uint32_t i03 = fastdiv(start_batch, &kparams->div_ne02);
+    uint32_t i02 = start_batch - i03 * ne02;
 
+    for (uint32_t batch = start_batch; batch < end_batch; ++batch) {
         const dma_addr_t A_batch = src0->data + (size_t) i02 * src0->nb[2] + (size_t) i03 * src0->nb[3];
         const dma_addr_t B_batch = src1->data + (size_t) i02 * src1->nb[2] + (size_t) i03 * src1->nb[3];
         const dma_addr_t X_batch = dst->data  + (size_t) i02 * dst->nb[2]  + (size_t) i03 * dst->nb[3];
@@ -631,6 +629,10 @@ static void solve_tri_batch_thread(const htp_thread_t * th, unsigned int nth, un
                                              src0->nb[1], src1->nb[1], dst->nb[1], n, col0, coln, a_f16, b_f16, x_f16, (uint16_t) batch);
             }
         }
+        if (++i02 == ne02) {
+            i02 = 0;
+            ++i03;
+        }
     }
 
     FARF(HIGH, "solve-tri-batch %d/%d: A=(%ux%u) B=(%ux%u) batch %u:%u\n",
@@ -669,13 +671,12 @@ static void solve_tri_chunk_thread(const htp_thread_t * th, unsigned int nth, un
     struct htp_thread_trace * tr         = th->trace;
     uint32_t                  last_batch = UINT32_MAX;
 
+    uint32_t batch = fastdiv(start_job, &kparams->div_k_chunks);
+    uint32_t chunk = start_job - batch * sctx->k_chunks;
+    uint32_t i03   = fastdiv(batch, &kparams->div_ne02);
+    uint32_t i02   = batch - i03 * ne02;
+
     for (uint32_t job = start_job; job < end_job; ++job) {
-        const uint32_t batch = fastdiv(job, &kparams->div_k_chunks);
-        const uint32_t chunk = job - batch * sctx->k_chunks;
-
-        const uint32_t i03 = fastdiv(batch, &kparams->div_ne02);
-        const uint32_t i02 = batch - i03 * ne02;
-
         const dma_addr_t A_batch = src0->data + (size_t) i02 * src0->nb[2] + (size_t) i03 * src0->nb[3];
         const dma_addr_t B_batch = src1->data + (size_t) i02 * src1->nb[2] + (size_t) i03 * src1->nb[3];
         const dma_addr_t X_batch = dst->data  + (size_t) i02 * dst->nb[2]  + (size_t) i03 * dst->nb[3];
@@ -699,6 +700,15 @@ static void solve_tri_chunk_thread(const htp_thread_t * th, unsigned int nth, un
         } else {
             solve_tri_col_chunk_a_stream(dma_q, tr, vtcm_a, a_row_aligned, sctx->a_double_buf, vtcm_bx, A_batch, B_batch, X_batch,
                                          src0->nb[1], src1->nb[1], dst->nb[1], n, col0, coln, a_f16, b_f16, x_f16, (uint16_t) job);
+        }
+
+        if (++chunk == sctx->k_chunks) {
+            chunk = 0;
+            ++batch;
+            if (++i02 == ne02) {
+                i02 = 0;
+                ++i03;
+            }
         }
     }
 
