@@ -466,6 +466,7 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
     const size_t c_q_fixed    = 800;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store
     const size_t c_iter_base  = 200;   // per-KV-iter base (HMX dot/update + DMA)
     const size_t c_softmax    = 600;   // per 64-row vector chunk on HVX
+    const size_t q_split_safe = q_split ? q_split : 1;
 
     size_t best_cost = SIZE_MAX, best_mn = 0;
     size_t best_Br = 0, best_Bc = 0;
@@ -473,41 +474,44 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
     struct hmx_fa_layout_params cand = *p;
     cand.pipeline = can_pipeline;
 
-    for (size_t Br = Br_max; Br >= br_unit; Br -= br_unit) {
+    // VTCM usage is non-decreasing in Br and Bc, so walk Br up while shrinking feasible Bc.
+    size_t Bc = Bc_limit;
+    for (size_t Br = br_unit; Br <= Br_max; Br += br_unit) {
         cand.Br = Br;
-        // Try all Bc candidates from Bc_limit down to bc_unit
-        for (size_t Bc = Bc_limit; Bc >= bc_unit; Bc -= bc_unit) {
+        for (;;) {
             cand.Bc = Bc;
-            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(&cand);
-            if (vtcm_needed <= vtcm_budget) {
-                // This Bc fits for this Br!
-                const size_t q_blocks       = (qo_len + Br - 1) / Br;
-                const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_hvx     = (kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
-                const size_t n_rows_g       = Br * gqa_factor;
-                const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
-                const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;
-                const size_t vecs_per_t     = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
-
-                const size_t c_iter_actual  = c_iter_base + c_softmax * vecs_per_t;
-                const size_t q_blocks_nsp   = (q_blocks + q_split - 1) / (q_split ? q_split : 1);
-                const size_t cost           = q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual);
-                const size_t mn             = Br * Bc;
-
-                if (cost < best_cost || (cost == best_cost && mn > best_mn)) {
-                    best_cost = cost;
-                    best_mn   = mn;
-                    best_Br   = Br;
-                    best_Bc   = Bc;
-                }
-                // Since we iterate Bc from largest to smallest, this is the largest Bc that fits
-                // for this Br. We can break to the next Br.
+            if (hmx_fa_compute_vtcm_usage(&cand) <= vtcm_budget) {
                 break;
             }
+            if (Bc == bc_unit) {
+                Bc = 0;
+                break;
+            }
+            Bc -= bc_unit;
+        }
+        if (Bc == 0) {
+            break;
         }
 
-        if (Br == br_unit) {
-            break;
+        const size_t q_blocks      = (qo_len + Br - 1) / Br;
+        const size_t kv_blocks     = (kv_len + Bc - 1) / Bc;
+        const size_t actual_hvx    = (kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+        const size_t n_rows_g      = Br * gqa_factor;
+        const size_t n_row_vec_cnt = (n_rows_g + 63) / 64;
+        const size_t n_use         = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;
+        const size_t vecs_per_t    = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
+
+        const size_t c_iter_actual = c_iter_base + c_softmax * vecs_per_t;
+        const size_t q_blocks_nsp  = (q_blocks + q_split_safe - 1) / q_split_safe;
+        const size_t cost          = q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual);
+        const size_t mn            = Br * Bc;
+
+        // Break (cost, mn) ties toward larger Br to match descending-Br search order.
+        if (cost < best_cost || (cost == best_cost && mn >= best_mn)) {
+            best_cost = cost;
+            best_mn   = mn;
+            best_Br   = Br;
+            best_Bc   = Bc;
         }
     }
 
