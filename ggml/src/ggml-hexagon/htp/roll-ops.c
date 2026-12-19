@@ -207,16 +207,19 @@ static int roll_dma_strided(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
-static inline void roll_row_addrs(
-    const struct htp_tensor *             src0,
+struct roll_row_cursor {
+    uint32_t i1, i2, i3;
+    uint32_t i01, i02, i03;
+};
+
+static inline void roll_cursor_init(
+    struct roll_row_cursor *              c,
     const struct htp_tensor *             dst,
     const struct htp_roll_kernel_params * kparams,
     uint32_t                              row,
     int32_t                               s1,
     int32_t                               s2,
-    int32_t                               s3,
-    dma_addr_t *                          src_addr,
-    dma_addr_t *                          dst_addr
+    int32_t                               s3
 ) {
     const uint32_t ne1 = dst->ne[1];
     const uint32_t ne2 = dst->ne[2];
@@ -227,12 +230,40 @@ static inline void roll_row_addrs(
     const uint32_t i2  = fastdiv(rem, &kparams->div_ne1);
     const uint32_t i1  = rem - i2 * ne1;
 
-    const uint32_t i01 = htp_roll_wrap((int32_t) i1 - s1, ne1);
-    const uint32_t i02 = htp_roll_wrap((int32_t) i2 - s2, ne2);
-    const uint32_t i03 = htp_roll_wrap((int32_t) i3 - s3, ne3);
+    c->i1  = i1;
+    c->i2  = i2;
+    c->i3  = i3;
+    c->i01 = htp_roll_wrap((int32_t) i1 - s1, ne1);
+    c->i02 = htp_roll_wrap((int32_t) i2 - s2, ne2);
+    c->i03 = htp_roll_wrap((int32_t) i3 - s3, ne3);
+}
 
-    *src_addr = src0->data + (size_t) i01 * src0->nb[1] + (size_t) i02 * src0->nb[2] + (size_t) i03 * src0->nb[3];
-    *dst_addr = dst->data  + (size_t) i1  * dst->nb[1]  + (size_t) i2  * dst->nb[2]  + (size_t) i3  * dst->nb[3];
+static inline void roll_cursor_addrs_advance(
+    struct roll_row_cursor *  c,
+    const struct htp_tensor * src0,
+    const struct htp_tensor * dst,
+    dma_addr_t *              src_addr,
+    dma_addr_t *              dst_addr
+) {
+    *src_addr = src0->data + (size_t) c->i01 * src0->nb[1] + (size_t) c->i02 * src0->nb[2] + (size_t) c->i03 * src0->nb[3];
+    *dst_addr = dst->data  + (size_t) c->i1  * dst->nb[1]  + (size_t) c->i2  * dst->nb[2]  + (size_t) c->i3  * dst->nb[3];
+
+    if (++c->i01 == dst->ne[1]) {
+        c->i01 = 0;
+    }
+    if (++c->i1 == dst->ne[1]) {
+        c->i1 = 0;
+        if (++c->i02 == dst->ne[2]) {
+            c->i02 = 0;
+        }
+        if (++c->i2 == dst->ne[2]) {
+            c->i2 = 0;
+            if (++c->i03 == dst->ne[3]) {
+                c->i03 = 0;
+            }
+            c->i3++;
+        }
+    }
 }
 
 static void __attribute__((noinline)) roll_copy_row_vtcm(
@@ -248,24 +279,31 @@ static void __attribute__((noinline)) roll_copy_row_vtcm(
     } else {
         const uint32_t n0_bytes      = n0 * elem_size;
         const uint32_t i0_src0_bytes = i0_src0 * elem_size;
-        hvx_copy_au(dst_vtcm, src_vtcm + i0_src0_bytes, n0_bytes, 1);
-        hvx_copy_ua(dst_vtcm + n0_bytes, src_vtcm, i0_src0_bytes, 1);
+        if (((n0_bytes | i0_src0_bytes) & 127u) == 0) {
+            hvx_copy_aa(dst_vtcm, src_vtcm + i0_src0_bytes, n0_bytes, 1);
+            hvx_copy_aa(dst_vtcm + n0_bytes, src_vtcm, i0_src0_bytes, 1);
+        } else {
+            hvx_copy_au(dst_vtcm, src_vtcm + i0_src0_bytes, n0_bytes, 1);
+            hvx_copy_ua(dst_vtcm + n0_bytes, src_vtcm, i0_src0_bytes, 1);
+        }
     }
 }
 
 struct roll_pipe_state {
-    const struct htp_tensor *             src0;
-    const struct htp_tensor *             dst;
-    const struct htp_roll_kernel_params * kparams;
-    size_t                                row_size;
-    size_t                                row_size_aligned;
-    uint32_t                              ne0;
-    uint32_t                              i0_src0;
-    uint32_t                              n0;
-    uint32_t                              elem_size;
-    int32_t                               s1, s2, s3;
-    uint32_t                              row;
-    uint32_t                              row_end;
+    const struct htp_tensor * src0;
+    const struct htp_tensor * dst;
+    size_t                    row_size;
+    size_t                    row_size_aligned;
+    uint32_t                  ne0;
+    uint32_t                  i0_src0;
+    uint32_t                  n0;
+    uint32_t                  elem_size;
+    uint32_t                  row;
+    uint32_t                  row_end;
+    struct roll_row_cursor    cur;
+    // 4-slot ring holds precomputed DMA addresses across double-buffered in/out stages.
+    dma_addr_t                src_addrs[4];
+    dma_addr_t                dst_addrs[4];
 };
 
 static bool roll_next_task(void * ctx, struct dma_pipe_task * task) {
@@ -273,8 +311,11 @@ static bool roll_next_task(void * ctx, struct dma_pipe_task * task) {
     if (s->row >= s->row_end) {
         return false;
     }
-    task->row = s->row++;
-    task->off = 0;
+    const uint32_t r    = s->row++;
+    const uint32_t slot = r & 3u;
+    roll_cursor_addrs_advance(&s->cur, s->src0, s->dst, &s->src_addrs[slot], &s->dst_addrs[slot]);
+    task->row = r;
+    task->off = slot;
     task->len = 0;
     task->aux = 0;
     return true;
@@ -282,9 +323,7 @@ static bool roll_next_task(void * ctx, struct dma_pipe_task * task) {
 
 static void roll_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
     struct roll_pipe_state * s = (struct roll_pipe_state *) ctx;
-    dma_addr_t src_addr, dst_addr;
-    roll_row_addrs(s->src0, s->dst, s->kparams, task->row, s->s1, s->s2, s->s3, &src_addr, &dst_addr);
-    dma_queue_push(dma_q, dma_make_data(in_spad, src_addr),
+    dma_queue_push(dma_q, dma_make_data(in_spad, s->src_addrs[task->off]),
                    s->row_size_aligned, s->row_size, s->row_size, 1);
 }
 
@@ -296,9 +335,7 @@ static void roll_compute(void * ctx, const struct dma_pipe_task * task, void * o
 
 static void roll_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
     struct roll_pipe_state * s = (struct roll_pipe_state *) ctx;
-    dma_addr_t src_addr, dst_addr;
-    roll_row_addrs(s->src0, s->dst, s->kparams, task->row, s->s1, s->s2, s->s3, &src_addr, &dst_addr);
-    dma_queue_push(dma_q, dma_make_data(dst_addr, out_spad),
+    dma_queue_push(dma_q, dma_make_data(s->dst_addrs[task->off], out_spad),
                    s->row_size, s->row_size_aligned, s->row_size, 1);
 }
 
@@ -318,10 +355,13 @@ static void roll_thread(const htp_thread_t * th, unsigned int nth, unsigned int 
     const uint32_t elem_size = kparams->elem_size;
     const size_t   row_size  = (size_t) ne0 * elem_size;
 
+    struct roll_row_cursor cur;
+    roll_cursor_init(&cur, dst, kparams, row_start, s1, s2, s3);
+
     if (!rctx->use_vtcm) {
         for (uint32_t row = row_start; row < row_end; row++) {
             dma_addr_t src_addr, dst_addr;
-            roll_row_addrs(src0, dst, kparams, row, s1, s2, s3, &src_addr, &dst_addr);
+            roll_cursor_addrs_advance(&cur, src0, dst, &src_addr, &dst_addr);
             roll_dma_push_range(dma_q, dst_addr, src_addr, nb1, nb01, 1, i0_src0, n0, elem_size);
         }
         dma_queue_flush(dma_q);
@@ -337,16 +377,15 @@ static void roll_thread(const htp_thread_t * th, unsigned int nth, unsigned int 
     struct roll_pipe_state s = {
         .src0             = src0,
         .dst              = dst,
-        .kparams          = kparams,
         .row_size         = row_size,
         .row_size_aligned = row_size_aligned,
         .ne0              = ne0,
         .i0_src0          = i0_src0,
         .n0               = n0,
         .elem_size        = elem_size,
-        .s1 = s1, .s2 = s2, .s3 = s3,
         .row              = row_start,
         .row_end          = row_end,
+        .cur              = cur,
     };
 
     dma_pipe_io_run(dma_q, th->trace, &s, in_buf, out_buf, roll_next_task, roll_push_in, roll_compute, roll_push_out);
