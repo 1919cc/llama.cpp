@@ -1,0 +1,506 @@
+#ifndef HVX_GDN_LEAPQUANT_H
+#define HVX_GDN_LEAPQUANT_H
+
+// LeapQuant (arXiv:2609.38166, arXiv:2610.39931) per-window two-sided smoothed
+// INT8 recurrent-state codec and HVX retrieval kernel for Gated DeltaNet (128x128).
+// Uses diagonal equilibration S ~= diag(row_scale) * S_q * diag(col_scale) + sparse
+// top-32 outlier compensators.
+// Layout per head (17,664 B vs 65,536 B FP32 = 3.71x smaller):
+//   - q_state[128][128] : 16,384 B (1 HVX 128B vector per key row)
+//   - row_scale_eff[128]:    512 B (folded into k[r]/q[r] scalars)
+//   - col_scale[128]    :    512 B (applied once to 4 output HVX vectors at end)
+//   - top-32 outliers   :    256 B (row, col, residual_f32 compensators)
+
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#if defined(__hexagon__) && defined(__HVX__)
+#include <hexagon_protos.h>
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HTP_GDN_LQ_SK             128u
+#define HTP_GDN_LQ_SV             128u
+#define HTP_GDN_LQ_MAX_COMP       32u
+#define HTP_GDN_LQ_DEFAULT_WIN    32u
+#define HTP_GDN_LQ_FTZ_BITS       0x29000000u  // 2^-45: prevents HVX QF32 mod-256 exp wrap
+
+typedef struct {
+    uint16_t row;
+    uint16_t col;
+    float    val;
+} htp_gdn_lq_comp_t;
+
+typedef struct {
+    int8_t            q_state[HTP_GDN_LQ_SK * HTP_GDN_LQ_SV] __attribute__((aligned(128)));
+    float             row_scale_eff[HTP_GDN_LQ_SK]           __attribute__((aligned(128)));
+    float             col_scale[HTP_GDN_LQ_SV]               __attribute__((aligned(128)));
+    htp_gdn_lq_comp_t comp[HTP_GDN_LQ_MAX_COMP];
+    uint32_t          n_comp;
+    uint32_t          window_len;
+    uint32_t          step_in_window;
+} htp_gdn_lq_state_t;
+
+typedef struct {
+    float    state_f32[HTP_GDN_LQ_SK * HTP_GDN_LQ_SV] __attribute__((aligned(128)));
+    uint32_t window_len;
+    uint32_t step_in_window;
+    uint32_t n_leaps;
+    bool     dirty_window;
+} htp_gdn_lq_window_t;
+
+static inline float htp_gdn_lq_ftz_f32(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    return ((u & 0x7fffffffu) <= HTP_GDN_LQ_FTZ_BITS) ? 0.0f : x;
+}
+
+static inline int8_t htp_gdn_lq_round_clamp_s8(float x) {
+    float r = (x >= 0.0f) ? (x + 0.5f) : (x - 0.5f);
+    int32_t v = (int32_t) r;
+    if (v > 127) {
+        v = 127;
+    } else if (v < -127) {
+        v = -127;
+    }
+    return (int8_t) v;
+}
+
+static inline size_t htp_gdn_lq_payload_bytes(void) {
+    return HTP_GDN_LQ_SK * HTP_GDN_LQ_SV * sizeof(int8_t)
+         + HTP_GDN_LQ_SK * sizeof(float)
+         + HTP_GDN_LQ_SV * sizeof(float)
+         + HTP_GDN_LQ_MAX_COMP * sizeof(htp_gdn_lq_comp_t);
+}
+
+// Compute per-value-column scale (RMS-based so single isolated entry spikes do not
+// distort an entire column, while persistent value-channel outliers are absorbed cleanly).
+static inline void htp_gdn_lq_compute_col_scale(
+        const float * state_f32,
+        float *       col_scale) {
+    double col_rms[HTP_GDN_LQ_SV];
+    double sum_rms = 0.0;
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        double sq = 0.0;
+        for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+            const double v = (double) htp_gdn_lq_ftz_f32(state_f32[(size_t) r * HTP_GDN_LQ_SV + c]);
+            sq += v * v;
+        }
+        col_rms[c] = sqrt(sq / (double) HTP_GDN_LQ_SK);
+        sum_rms += col_rms[c];
+    }
+    const double mean_rms = sum_rms / (double) HTP_GDN_LQ_SV;
+    const double denom    = (mean_rms > 1e-12) ? mean_rms : 1.0;
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        double s = (col_rms[c] > 1e-12) ? (col_rms[c] / denom) : 1.0;
+        if (s < 0.0625) {
+            s = 0.0625;
+        } else if (s > 64.0) {
+            s = 64.0;
+        }
+        col_scale[c] = (float) s;
+    }
+}
+
+// Portable LeapQuant state quantizer: two-sided diagonal equilibration + budget-safe top-r compensators.
+static inline void htp_gdn_lq_quant_state_scalar(
+        const float *        state_f32,
+        htp_gdn_lq_state_t * dst,
+        uint32_t             max_comp) {
+    if (max_comp > HTP_GDN_LQ_MAX_COMP) {
+        max_comp = HTP_GDN_LQ_MAX_COMP;
+    }
+
+    float inv_col[HTP_GDN_LQ_SV];
+    htp_gdn_lq_compute_col_scale(state_f32, dst->col_scale);
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        inv_col[c] = (dst->col_scale[c] > 1e-30f) ? (1.0f / dst->col_scale[c]) : 0.0f;
+    }
+
+    // Pass 1: find row max1/max2 in equilibrated space; only clip single isolated spikes
+    // when the total clipped count fits strictly inside the compensator budget.
+    float    row_max1[HTP_GDN_LQ_SK];
+    float    row_max2[HTP_GDN_LQ_SK];
+    uint8_t  row_clip[HTP_GDN_LQ_SK];
+    uint32_t n_clip_candidates = 0u;
+
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const float * row = state_f32 + (size_t) r * HTP_GDN_LQ_SV;
+        float m1 = 0.0f;
+        float m2 = 0.0f;
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            const float a = fabsf(htp_gdn_lq_ftz_f32(row[c]) * inv_col[c]);
+            if (a >= m1) {
+                m2 = m1;
+                m1 = a;
+            } else if (a > m2) {
+                m2 = a;
+            }
+        }
+        row_max1[r] = m1;
+        row_max2[r] = m2;
+        if (max_comp > 0u && m2 > 1e-12f && m1 > 2.5f * m2) {
+            row_clip[r] = 1u;
+            n_clip_candidates++;
+        } else {
+            row_clip[r] = 0u;
+        }
+    }
+
+    const bool allow_clip = (n_clip_candidates <= max_comp);
+    uint32_t n_comp = 0u;
+    float    min_comp_abs = 0.0f;
+    uint32_t min_comp_idx = 0u;
+
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const float * row  = state_f32 + (size_t) r * HTP_GDN_LQ_SV;
+        int8_t *      qrow = dst->q_state + (size_t) r * HTP_GDN_LQ_SV;
+        const float   rmax = (allow_clip && row_clip[r]) ? row_max2[r] : row_max1[r];
+        const float   d_r  = rmax / 127.0f;
+        const float   inv_r = (d_r > 1e-30f) ? (1.0f / d_r) : 0.0f;
+        dst->row_scale_eff[r] = d_r;
+
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            const float  v  = htp_gdn_lq_ftz_f32(row[c]);
+            const float  eq = v * inv_col[c];
+            const int8_t q  = htp_gdn_lq_round_clamp_s8(eq * inv_r);
+            qrow[c]         = q;
+
+            if (max_comp > 0u) {
+                const float err = v - ((float) q * d_r) * dst->col_scale[c];
+                const float ae  = fabsf(err);
+                if (ae > 1e-9f) {
+                    if (n_comp < max_comp) {
+                        dst->comp[n_comp].row = (uint16_t) r;
+                        dst->comp[n_comp].col = (uint16_t) c;
+                        dst->comp[n_comp].val = err;
+                        n_comp++;
+                        if (n_comp == max_comp) {
+                            min_comp_abs = fabsf(dst->comp[0].val);
+                            min_comp_idx = 0u;
+                            for (uint32_t k = 1u; k < max_comp; ++k) {
+                                float ak = fabsf(dst->comp[k].val);
+                                if (ak < min_comp_abs) {
+                                    min_comp_abs = ak;
+                                    min_comp_idx = k;
+                                }
+                            }
+                        }
+                    } else if (ae > min_comp_abs) {
+                        dst->comp[min_comp_idx].row = (uint16_t) r;
+                        dst->comp[min_comp_idx].col = (uint16_t) c;
+                        dst->comp[min_comp_idx].val = err;
+                        min_comp_abs = fabsf(dst->comp[0].val);
+                        min_comp_idx = 0u;
+                        for (uint32_t k = 1u; k < max_comp; ++k) {
+                            float ak = fabsf(dst->comp[k].val);
+                            if (ak < min_comp_abs) {
+                                min_comp_abs = ak;
+                                min_comp_idx = k;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dst->n_comp = n_comp;
+}
+
+static inline void htp_gdn_lq_dequant_state_scalar(
+        const htp_gdn_lq_state_t * src,
+        float *                    state_f32) {
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const int8_t * qrow  = src->q_state + (size_t) r * HTP_GDN_LQ_SV;
+        float *        row   = state_f32 + (size_t) r * HTP_GDN_LQ_SV;
+        const float    eff_d = src->row_scale_eff[r];
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            row[c] = ((float) qrow[c] * eff_d) * src->col_scale[c];
+        }
+    }
+    for (uint32_t k = 0; k < src->n_comp; ++k) {
+        const uint32_t r = src->comp[k].row;
+        const uint32_t c = src->comp[k].col;
+        if (r < HTP_GDN_LQ_SK && c < HTP_GDN_LQ_SV) {
+            state_f32[(size_t) r * HTP_GDN_LQ_SV + c] += src->comp[k].val;
+        }
+    }
+}
+
+// Scalar retrieval from compressed LeapQuant state:
+//   mem_out[v] = col_scale[v] * sum_r (S_q[r, v] * (row_scale[r] * k[r])) + comp
+//   out_vec[v] = col_scale[v] * sum_r (S_q[r, v] * (row_scale[r] * q[r])) + comp
+static inline void htp_gdn_lq_matvec_pair_scalar(
+        const htp_gdn_lq_state_t * st,
+        const float *              k,
+        const float *              q,
+        float *                    mem_out,
+        float *                    out_vec) {
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        mem_out[c] = 0.0f;
+        out_vec[c] = 0.0f;
+    }
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const int8_t * qrow  = st->q_state + (size_t) r * HTP_GDN_LQ_SV;
+        const float    eff_d = st->row_scale_eff[r];
+        const float    wk    = k[r] * eff_d;
+        const float    wq    = q[r] * eff_d;
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            const float w = (float) qrow[c];
+            mem_out[c] += w * wk;
+            out_vec[c] += w * wq;
+        }
+    }
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        mem_out[c] *= st->col_scale[c];
+        out_vec[c] *= st->col_scale[c];
+    }
+    for (uint32_t i = 0; i < st->n_comp; ++i) {
+        const uint32_t r = st->comp[i].row;
+        const uint32_t c = st->comp[i].col;
+        if (r < HTP_GDN_LQ_SK && c < HTP_GDN_LQ_SV) {
+            const float val = st->comp[i].val;
+            mem_out[c] += k[r] * val;
+            out_vec[c] += q[r] * val;
+        }
+    }
+}
+
+// Exact FP32 GDN recurrent step: S = g * S + k * (beta * (v - g * S^T k))^T; out = S^T q
+static inline void htp_gdn_lq_step_f32_scalar(
+        float *       state_f32,
+        const float * q,
+        const float * k,
+        const float * v,
+        float         gate_g,
+        float         beta,
+        float *       out_vec) {
+    float mem[HTP_GDN_LQ_SV];
+    float delta[HTP_GDN_LQ_SV];
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        mem[c]     = 0.0f;
+        out_vec[c] = 0.0f;
+    }
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const float * row = state_f32 + (size_t) r * HTP_GDN_LQ_SV;
+        const float   kr  = htp_gdn_lq_ftz_f32(k[r]);
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            mem[c] += row[c] * kr;
+        }
+    }
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        delta[c] = htp_gdn_lq_ftz_f32(beta * (v[c] - gate_g * mem[c]));
+    }
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        float *     row = state_f32 + (size_t) r * HTP_GDN_LQ_SV;
+        const float kr  = htp_gdn_lq_ftz_f32(k[r]);
+        const float qr  = htp_gdn_lq_ftz_f32(q[r]);
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            const float s_new = htp_gdn_lq_ftz_f32(gate_g * row[c] + kr * delta[c]);
+            row[c]      = s_new;
+            out_vec[c] += s_new * qr;
+        }
+    }
+}
+
+// Per-window LeapQuant runner: leaps W tokens in FP32, then requantizes via LeapQuant.
+static inline void htp_gdn_lq_window_init(
+        htp_gdn_lq_window_t *      win,
+        const htp_gdn_lq_state_t * compressed_init,
+        uint32_t                   window_len) {
+    win->window_len     = (window_len > 0u) ? window_len : HTP_GDN_LQ_DEFAULT_WIN;
+    win->step_in_window = 0u;
+    win->n_leaps        = 0u;
+    win->dirty_window   = false;
+    if (compressed_init) {
+        htp_gdn_lq_dequant_state_scalar(compressed_init, win->state_f32);
+    } else {
+        memset(win->state_f32, 0, sizeof(win->state_f32));
+    }
+}
+
+static inline void htp_gdn_lq_window_step(
+        htp_gdn_lq_window_t * win,
+        htp_gdn_lq_state_t *  checkpoint_out,
+        const float *         q,
+        const float *         k,
+        const float *         v,
+        float                 gate_g,
+        float                 beta,
+        uint32_t              max_comp,
+        float *               out_vec) {
+    htp_gdn_lq_step_f32_scalar(win->state_f32, q, k, v, gate_g, beta, out_vec);
+    win->step_in_window++;
+    win->dirty_window = true;
+    if (win->step_in_window >= win->window_len) {
+        htp_gdn_lq_quant_state_scalar(win->state_f32, checkpoint_out, max_comp);
+        htp_gdn_lq_dequant_state_scalar(checkpoint_out, win->state_f32);
+        win->step_in_window = 0u;
+        win->dirty_window   = false;
+        win->n_leaps++;
+        checkpoint_out->window_len     = win->window_len;
+        checkpoint_out->step_in_window = 0u;
+    }
+}
+
+#if defined(__hexagon__) && defined(__HVX__)
+
+static inline HVX_Vector hvx_gdn_lq_ftz_vec(HVX_Vector v, HVX_Vector v_abs_mask, HVX_Vector v_ftz_lim) {
+    const HVX_VectorPred q_ok = Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(v, v_abs_mask), v_ftz_lim);
+    return Q6_V_vmux_QVV(q_ok, v, Q6_V_vzero());
+}
+
+static inline HVX_Vector hvx_gdn_lq_splat_f32(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    return Q6_V_vsplat_R((int32_t) u);
+}
+
+// Native HVX fused INT8 GDN state retrieval for 128x128 state:
+// Reads 1 HVX vector (128 int8s) per row instead of 4 FP32 vectors (4x less BW);
+// col_scale is applied once after the 128-row loop (zero inner-loop overhead).
+static inline void hvx_gdn_lq_matvec_pair_hvx(
+        const htp_gdn_lq_state_t * restrict st,
+        const float * restrict              k,
+        const float * restrict              q,
+        float * restrict                    mem_out,
+        float * restrict                    out_vec) {
+    const HVX_Vector * restrict qrows = (const HVX_Vector *) st->q_state;
+    const HVX_Vector * restrict vcol  = (const HVX_Vector *) st->col_scale;
+    const HVX_Vector v_abs_mask       = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_ftz_lim        = Q6_V_vsplat_R((int32_t) HTP_GDN_LQ_FTZ_BITS);
+
+    HVX_Vector m0 = Q6_V_vzero();
+    HVX_Vector m1 = Q6_V_vzero();
+    HVX_Vector m2 = Q6_V_vzero();
+    HVX_Vector m3 = Q6_V_vzero();
+
+    HVX_Vector o0 = Q6_V_vzero();
+    HVX_Vector o1 = Q6_V_vzero();
+    HVX_Vector o2 = Q6_V_vzero();
+    HVX_Vector o3 = Q6_V_vzero();
+
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const float      eff_d = st->row_scale_eff[r];
+        const HVX_Vector v_wk  = hvx_gdn_lq_splat_f32(k[r] * eff_d);
+        const HVX_Vector v_wq  = hvx_gdn_lq_splat_f32(q[r] * eff_d);
+
+        // Linear unpack: Q6_Wh_vunpack_Vb -> lo[0..63], hi[64..127] (no vshuff needed).
+        const HVX_VectorPair p16 = Q6_Wh_vunpack_Vb(qrows[r]);
+        const HVX_VectorPair p01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p16));
+        const HVX_VectorPair p23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p16));
+
+        const HVX_Vector w0 = Q6_Vsf_equals_Vw(Q6_V_lo_W(p01));
+        const HVX_Vector w1 = Q6_Vsf_equals_Vw(Q6_V_hi_W(p01));
+        const HVX_Vector w2 = Q6_Vsf_equals_Vw(Q6_V_lo_W(p23));
+        const HVX_Vector w3 = Q6_Vsf_equals_Vw(Q6_V_hi_W(p23));
+
+        m0 = Q6_Vqf32_vadd_Vqf32Vqf32(m0, Q6_Vqf32_vmpy_VsfVsf(w0, v_wk));
+        m1 = Q6_Vqf32_vadd_Vqf32Vqf32(m1, Q6_Vqf32_vmpy_VsfVsf(w1, v_wk));
+        m2 = Q6_Vqf32_vadd_Vqf32Vqf32(m2, Q6_Vqf32_vmpy_VsfVsf(w2, v_wk));
+        m3 = Q6_Vqf32_vadd_Vqf32Vqf32(m3, Q6_Vqf32_vmpy_VsfVsf(w3, v_wk));
+
+        o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0, Q6_Vqf32_vmpy_VsfVsf(w0, v_wq));
+        o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o1, Q6_Vqf32_vmpy_VsfVsf(w1, v_wq));
+        o2 = Q6_Vqf32_vadd_Vqf32Vqf32(o2, Q6_Vqf32_vmpy_VsfVsf(w2, v_wq));
+        o3 = Q6_Vqf32_vadd_Vqf32Vqf32(o3, Q6_Vqf32_vmpy_VsfVsf(w3, v_wq));
+    }
+
+    HVX_Vector * restrict vm = (HVX_Vector *) mem_out;
+    HVX_Vector * restrict vo = (HVX_Vector *) out_vec;
+    vm[0] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(m0), vcol[0])), v_abs_mask, v_ftz_lim);
+    vm[1] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(m1), vcol[1])), v_abs_mask, v_ftz_lim);
+    vm[2] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(m2), vcol[2])), v_abs_mask, v_ftz_lim);
+    vm[3] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(m3), vcol[3])), v_abs_mask, v_ftz_lim);
+
+    vo[0] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(o0), vcol[0])), v_abs_mask, v_ftz_lim);
+    vo[1] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(o1), vcol[1])), v_abs_mask, v_ftz_lim);
+    vo[2] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(o2), vcol[2])), v_abs_mask, v_ftz_lim);
+    vo[3] = hvx_gdn_lq_ftz_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(o3), vcol[3])), v_abs_mask, v_ftz_lim);
+
+    for (uint32_t i = 0; i < st->n_comp; ++i) {
+        const uint32_t r = st->comp[i].row;
+        const uint32_t c = st->comp[i].col;
+        if (r < HTP_GDN_LQ_SK && c < HTP_GDN_LQ_SV) {
+            const float val = st->comp[i].val;
+            mem_out[c] += k[r] * val;
+            out_vec[c] += q[r] * val;
+        }
+    }
+}
+
+// Native HVX row pack: quantize 128 equilibrated FP32 elements into 1 HVX int8 vector.
+static inline void hvx_gdn_lq_pack_row_hvx(
+        const float * restrict src_row,
+        const float * restrict inv_col_scale,
+        int8_t * restrict      dst_qrow,
+        float                  inv_row_d) {
+    const HVX_Vector * restrict vs  = (const HVX_Vector *) src_row;
+    const HVX_Vector * restrict vic = (const HVX_Vector *) inv_col_scale;
+    const HVX_Vector v_inv          = hvx_gdn_lq_splat_f32(inv_row_d);
+    const HVX_Vector v_half_pos     = hvx_gdn_lq_splat_f32(0.5f);
+    const HVX_Vector v_sign_mask    = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector v_max_127      = Q6_V_vsplat_R(127);
+    const HVX_Vector v_min_127      = Q6_V_vsplat_R(-127);
+
+    HVX_Vector qi[4];
+    for (int k = 0; k < 4; ++k) {
+        HVX_Vector eq  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vs[k], vic[k]));
+        HVX_Vector x   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(eq, v_inv));
+        HVX_Vector rnd = Q6_V_vor_VV(v_half_pos, Q6_V_vand_VV(x, v_sign_mask));
+        HVX_Vector xr  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(x, rnd));
+        HVX_Vector iv  = Q6_Vw_equals_Vsf(xr);
+        iv             = Q6_Vw_vmin_VwVw(v_max_127, Q6_Vw_vmax_VwVw(v_min_127, iv));
+        qi[k]          = iv;
+    }
+    const HVX_Vector h01 = Q6_Vh_vpack_VwVw_sat(qi[1], qi[0]);
+    const HVX_Vector h23 = Q6_Vh_vpack_VwVw_sat(qi[3], qi[2]);
+    *(HVX_Vector *) dst_qrow = Q6_Vb_vpack_VhVh_sat(h23, h01);
+}
+
+// Native HVX full-state dequantize: 128 int8 rows -> 128x128 FP32 state + compensators.
+static inline void hvx_gdn_lq_dequant_state_hvx(
+        const htp_gdn_lq_state_t * restrict src,
+        float * restrict                    state_f32) {
+    const HVX_Vector * restrict qrows = (const HVX_Vector *) src->q_state;
+    const HVX_Vector * restrict vcol  = (const HVX_Vector *) src->col_scale;
+    HVX_Vector * restrict       vdst  = (HVX_Vector *) state_f32;
+    const HVX_Vector cs0 = vcol[0], cs1 = vcol[1], cs2 = vcol[2], cs3 = vcol[3];
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const HVX_Vector     v_d = hvx_gdn_lq_splat_f32(src->row_scale_eff[r]);
+        const HVX_VectorPair p16 = Q6_Wh_vunpack_Vb(qrows[r]);
+        const HVX_VectorPair p01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p16));
+        const HVX_VectorPair p23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p16));
+        const HVX_Vector d0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_d, cs0));
+        const HVX_Vector d1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_d, cs1));
+        const HVX_Vector d2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_d, cs2));
+        const HVX_Vector d3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_d, cs3));
+        vdst[4u * r + 0u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p01)), d0));
+        vdst[4u * r + 1u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p01)), d1));
+        vdst[4u * r + 2u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p23)), d2));
+        vdst[4u * r + 3u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p23)), d3));
+    }
+    for (uint32_t i = 0; i < src->n_comp; ++i) {
+        const uint32_t r = src->comp[i].row;
+        const uint32_t c = src->comp[i].col;
+        if (r < HTP_GDN_LQ_SK && c < HTP_GDN_LQ_SV) {
+            state_f32[(size_t) r * HTP_GDN_LQ_SV + c] += src->comp[i].val;
+        }
+    }
+}
+
+#endif // __hexagon__ && __HVX__
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // HVX_GDN_LEAPQUANT_H

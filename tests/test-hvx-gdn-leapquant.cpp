@@ -1,0 +1,280 @@
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "ggml/src/ggml-hexagon/htp/hvx-gdn-leapquant.h"
+
+static uint32_t g_rng = 0x9e3779b9u;
+static float rand_sym(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return ((float) (int32_t) (g_rng & 0xffffu) / 32768.0f) - 1.0f;
+}
+
+static double cosine_sim(const float * a, const float * b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += (double) a[i] * (double) b[i];
+        na  += (double) a[i] * (double) a[i];
+        nb  += (double) b[i] * (double) b[i];
+    }
+    if (na < 1e-30 || nb < 1e-30) {
+        return 1.0;
+    }
+    return dot / (sqrt(na) * sqrt(nb));
+}
+
+static double rel_rmse(const float * ref, const float * test, size_t n) {
+    double err = 0.0, norm = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double d = (double) ref[i] - (double) test[i];
+        err  += d * d;
+        norm += (double) ref[i] * (double) ref[i];
+    }
+    return (norm > 1e-30) ? sqrt(err / norm) : sqrt(err);
+}
+
+// Naive per-tensor symmetric INT8 baseline (no smoothing, no compensators, every step).
+static void naive_int8_roundtrip(float * state_f32) {
+    float amax = 0.0f;
+    for (size_t i = 0; i < HTP_GDN_LQ_SK * HTP_GDN_LQ_SV; ++i) {
+        float a = fabsf(state_f32[i]);
+        if (a > amax) amax = a;
+    }
+    const float d = amax / 127.0f;
+    const float inv = (d > 1e-30f) ? (1.0f / d) : 0.0f;
+    for (size_t i = 0; i < HTP_GDN_LQ_SK * HTP_GDN_LQ_SV; ++i) {
+        int8_t q = htp_gdn_lq_round_clamp_s8(state_f32[i] * inv);
+        state_f32[i] = (float) q * d;
+    }
+}
+
+static bool test_suite_1_footprint_and_outliers(void) {
+    const size_t fp32_bytes = HTP_GDN_LQ_SK * HTP_GDN_LQ_SV * sizeof(float);
+    const size_t lq_bytes   = htp_gdn_lq_payload_bytes();
+    const double ratio      = (double) fp32_bytes / (double) lq_bytes;
+    if (ratio < 3.70) {
+        std::printf("  [FAIL] Suite 1 compression ratio=%.2fx < 3.70x\n", ratio);
+        return false;
+    }
+
+    std::vector<float> state(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const float ch_scale = (r % 17u == 0u) ? 8.0f : 0.35f;
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            state[(size_t) r * HTP_GDN_LQ_SV + c] = rand_sym() * ch_scale;
+        }
+    }
+    // Inject 16 extreme single-entry state spikes (typical GDN key-channel outliers)
+    for (uint32_t i = 0; i < 16u; ++i) {
+        state[(size_t) (i * 7u) * HTP_GDN_LQ_SV + (i * 11u) % HTP_GDN_LQ_SV] = (i & 1u ? -42.0f : 48.0f);
+    }
+
+    std::vector<float> naive = state;
+    naive_int8_roundtrip(naive.data());
+    const double rmse_naive = rel_rmse(state.data(), naive.data(), state.size());
+
+    htp_gdn_lq_state_t lq_st;
+    std::memset(&lq_st, 0, sizeof(lq_st));
+    htp_gdn_lq_quant_state_scalar(state.data(), &lq_st, HTP_GDN_LQ_MAX_COMP);
+    std::vector<float> recon(state.size(), 0.0f);
+    htp_gdn_lq_dequant_state_scalar(&lq_st, recon.data());
+    const double rmse_lq = rel_rmse(state.data(), recon.data(), state.size());
+    const double cos_lq  = cosine_sim(state.data(), recon.data(), state.size());
+    const double rmse_cut = rmse_naive / (rmse_lq > 1e-12 ? rmse_lq : 1e-12);
+
+    std::printf("  [Suite 1] footprint=%zu vs %zu B (%.2fx) | naive_rmse=%.5f lq_rmse=%.5f (%.1fx cut) cos=%.6f n_comp=%u\n",
+                lq_bytes, fp32_bytes, ratio, rmse_naive, rmse_lq, rmse_cut, cos_lq, (unsigned) lq_st.n_comp);
+    return (rmse_cut >= 15.0 && cos_lq >= 0.9999 && lq_st.n_comp <= HTP_GDN_LQ_MAX_COMP);
+}
+
+static bool test_suite_2_matvec_and_ftz_safety(void) {
+    std::vector<float> state(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+    for (size_t i = 0; i < state.size(); ++i) {
+        state[i] = rand_sym() * 0.5f;
+    }
+    // Inject extreme tiny subnormal/underflow entries (must be FTZ-zeroed) and spikes
+    state[0] = 1e-39f;
+    state[1] = -1e-20f;
+    state[3 * HTP_GDN_LQ_SV + 7] = 35.0f;
+    state[99 * HTP_GDN_LQ_SV + 120] = -29.0f;
+
+    htp_gdn_lq_state_t lq_st;
+    std::memset(&lq_st, 0, sizeof(lq_st));
+    htp_gdn_lq_quant_state_scalar(state.data(), &lq_st, HTP_GDN_LQ_MAX_COMP);
+
+    if (htp_gdn_lq_ftz_f32(1e-39f) != 0.0f || htp_gdn_lq_ftz_f32(-1e-20f) != 0.0f || htp_gdn_lq_ftz_f32(1e-10f) == 0.0f) {
+        std::printf("  [FAIL] Suite 2 FTZ guard failed\n");
+        return false;
+    }
+
+    float k[HTP_GDN_LQ_SK], q[HTP_GDN_LQ_SK];
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        k[r] = rand_sym() * 0.2f;
+        q[r] = rand_sym() * 0.2f;
+    }
+
+    float mem_lq[HTP_GDN_LQ_SV], out_lq[HTP_GDN_LQ_SV];
+    float mem_ref[HTP_GDN_LQ_SV], out_ref[HTP_GDN_LQ_SV];
+    htp_gdn_lq_matvec_pair_scalar(&lq_st, k, q, mem_lq, out_lq);
+
+    std::vector<float> deq(state.size(), 0.0f);
+    htp_gdn_lq_dequant_state_scalar(&lq_st, deq.data());
+    std::memset(mem_ref, 0, sizeof(mem_ref));
+    std::memset(out_ref, 0, sizeof(out_ref));
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            mem_ref[c] += deq[(size_t) r * HTP_GDN_LQ_SV + c] * k[r];
+            out_ref[c] += deq[(size_t) r * HTP_GDN_LQ_SV + c] * q[r];
+        }
+    }
+
+    double max_diff = 0.0;
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        double d1 = fabs((double) mem_lq[c] - (double) mem_ref[c]);
+        double d2 = fabs((double) out_lq[c] - (double) out_ref[c]);
+        if (d1 > max_diff) max_diff = d1;
+        if (d2 > max_diff) max_diff = d2;
+    }
+    std::printf("  [Suite 2] fused matvec vs dequant max_diff=%.3e (FTZ guard PASS)\n", max_diff);
+    return (max_diff < 1e-4);
+}
+
+static bool test_suite_3_per_window_leaping_vs_naive(void) {
+    // Run 128 autoregressive GDN steps comparing FP32 ref vs Naive per-step INT8 vs LeapQuant W=32.
+    std::vector<float> ref_state(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+    std::vector<float> naive_state(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+
+    htp_gdn_lq_window_t win;
+    htp_gdn_lq_state_t  ckpt;
+    std::memset(&ckpt, 0, sizeof(ckpt));
+    htp_gdn_lq_window_init(&win, nullptr, 32u);
+
+    double sum_cos_lq = 0.0, sum_cos_naive = 0.0;
+    double sum_rmse_lq = 0.0, sum_rmse_naive = 0.0;
+    const uint32_t n_steps = 128u;
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        float q[HTP_GDN_LQ_SK], k[HTP_GDN_LQ_SK], v[HTP_GDN_LQ_SV];
+        double k_sq = 0.0, q_sq = 0.0;
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            float kv = rand_sym() * ((i == 5u || i == 71u) ? 6.0f : 1.0f);
+            float qv = rand_sym();
+            k[i] = kv;
+            q[i] = qv;
+            k_sq += (double) kv * (double) kv;
+            q_sq += (double) qv * (double) qv;
+        }
+        const float inv_kn = 1.0f / (float) sqrt(k_sq + 1e-6);
+        const float inv_qn = 1.0f / (float) sqrt(q_sq + 1e-6);
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            k[i] *= inv_kn;
+            q[i] *= inv_qn;
+            v[i]  = rand_sym() * ((i == 13u) ? 14.0f : 1.0f);
+        }
+        const float gate_g = 0.96f;
+        const float beta   = 0.35f;
+
+        float out_ref[HTP_GDN_LQ_SV], out_naive[HTP_GDN_LQ_SV], out_lq[HTP_GDN_LQ_SV];
+        htp_gdn_lq_step_f32_scalar(ref_state.data(), q, k, v, gate_g, beta, out_ref);
+
+        htp_gdn_lq_step_f32_scalar(naive_state.data(), q, k, v, gate_g, beta, out_naive);
+        naive_int8_roundtrip(naive_state.data());
+
+        htp_gdn_lq_window_step(&win, &ckpt, q, k, v, gate_g, beta, HTP_GDN_LQ_MAX_COMP, out_lq);
+
+        sum_cos_lq    += cosine_sim(out_ref, out_lq, HTP_GDN_LQ_SV);
+        sum_cos_naive += cosine_sim(out_ref, out_naive, HTP_GDN_LQ_SV);
+        sum_rmse_lq    += rel_rmse(out_ref, out_lq, HTP_GDN_LQ_SV);
+        sum_rmse_naive += rel_rmse(out_ref, out_naive, HTP_GDN_LQ_SV);
+    }
+
+    const double avg_cos_lq    = sum_cos_lq / (double) n_steps;
+    const double avg_cos_naive = sum_cos_naive / (double) n_steps;
+    const double avg_rmse_lq   = sum_rmse_lq / (double) n_steps;
+    const double avg_rmse_nv   = sum_rmse_naive / (double) n_steps;
+    const double state_cos     = cosine_sim(ref_state.data(), win.state_f32, ref_state.size());
+    const double err_cut       = avg_rmse_nv / (avg_rmse_lq > 1e-12 ? avg_rmse_lq : 1e-12);
+
+    std::printf("  [Suite 3] 128-step recurrence (leaps=%u): naive cos=%.5f rmse=%.5f | LeapQuant cos=%.6f rmse=%.5f (%.1fx cut) state_cos=%.6f\n",
+                (unsigned) win.n_leaps, avg_cos_naive, avg_rmse_nv, avg_cos_lq, avg_rmse_lq, err_cut, state_cos);
+    return (win.n_leaps == 4u && avg_cos_lq >= 0.9995 && state_cos >= 0.999 && err_cut >= 10.0);
+}
+
+static bool test_suite_4_prefix_checkpoint_resume(void) {
+    // Verify prefix checkpoint save/restore across 64 prefix tokens + 32 continuation tokens.
+    std::vector<float> ref_state(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+    htp_gdn_lq_window_t win_a;
+    htp_gdn_lq_state_t  ckpt;
+    std::memset(&ckpt, 0, sizeof(ckpt));
+    htp_gdn_lq_window_init(&win_a, nullptr, 32u);
+
+    auto run_tok = [&](uint32_t idx, float * q, float * k, float * v) {
+        uint32_t s = 0x12345678u + idx * 7919u;
+        double kn = 0.0, qn = 0.0;
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            s = s * 1664525u + 1013904223u;
+            k[i] = ((float) ((int32_t) (s >> 16) - 32768)) / 32768.0f;
+            s = s * 1664525u + 1013904223u;
+            q[i] = ((float) ((int32_t) (s >> 16) - 32768)) / 32768.0f;
+            s = s * 1664525u + 1013904223u;
+            v[i] = ((float) ((int32_t) (s >> 16) - 32768)) / 32768.0f;
+            kn += (double) k[i] * k[i];
+            qn += (double) q[i] * q[i];
+        }
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            k[i] /= (float) sqrt(kn + 1e-6);
+            q[i] /= (float) sqrt(qn + 1e-6);
+        }
+    };
+
+    float q[HTP_GDN_LQ_SK], k[HTP_GDN_LQ_SK], v[HTP_GDN_LQ_SV];
+    float out_ref[HTP_GDN_LQ_SV], out_a[HTP_GDN_LQ_SV], out_b[HTP_GDN_LQ_SV];
+
+    for (uint32_t t = 0; t < 64u; ++t) {
+        run_tok(t, q, k, v);
+        htp_gdn_lq_step_f32_scalar(ref_state.data(), q, k, v, 0.95f, 0.4f, out_ref);
+        htp_gdn_lq_window_step(&win_a, &ckpt, q, k, v, 0.95f, 0.4f, HTP_GDN_LQ_MAX_COMP, out_a);
+    }
+
+    // Resume a fresh worker directly from the 17.15 KiB compressed checkpoint
+    htp_gdn_lq_window_t win_b;
+    htp_gdn_lq_window_init(&win_b, &ckpt, 32u);
+    double min_cos_vs_ref = 1.0;
+    double max_resume_diff = 0.0;
+    for (uint32_t t = 64u; t < 96u; ++t) {
+        run_tok(t, q, k, v);
+        htp_gdn_lq_step_f32_scalar(ref_state.data(), q, k, v, 0.95f, 0.4f, out_ref);
+        htp_gdn_lq_window_step(&win_a, &ckpt, q, k, v, 0.95f, 0.4f, HTP_GDN_LQ_MAX_COMP, out_a);
+        htp_gdn_lq_state_t ckpt_b;
+        htp_gdn_lq_window_step(&win_b, &ckpt_b, q, k, v, 0.95f, 0.4f, HTP_GDN_LQ_MAX_COMP, out_b);
+
+        double c = cosine_sim(out_ref, out_b, HTP_GDN_LQ_SV);
+        if (c < min_cos_vs_ref) min_cos_vs_ref = c;
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SV; ++i) {
+            double d = fabs((double) out_a[i] - (double) out_b[i]);
+            if (d > max_resume_diff) max_resume_diff = d;
+        }
+    }
+
+    std::printf("  [Suite 4] prefix checkpoint resume: exact_resume_diff=%.3e min_cos_vs_f32=%.6f\n",
+                max_resume_diff, min_cos_vs_ref);
+    return (max_resume_diff == 0.0 && min_cos_vs_ref >= 0.9995);
+}
+
+int main(void) {
+    std::printf("=== HVX-GDN-LeapQuant Unit & Recurrence Verification ===\n");
+    const bool s1 = test_suite_1_footprint_and_outliers();
+    const bool s2 = test_suite_2_matvec_and_ftz_safety();
+    const bool s3 = test_suite_3_per_window_leaping_vs_naive();
+    const bool s4 = test_suite_4_prefix_checkpoint_resume();
+    if (s1 && s2 && s3 && s4) {
+        std::printf("ALL 4 HVX-GDN-LEAPQUANT SUITES PASSED\n");
+        return 0;
+    }
+    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d\n", (int) s1, (int) s2, (int) s3, (int) s4);
+    return 1;
+}
