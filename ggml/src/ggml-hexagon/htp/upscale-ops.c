@@ -356,31 +356,46 @@ static void compute_nearest_2x_chunk(
 ) {
     (void) R_buf;
     (void) gather_tmp;
-    const uint32_t src_x = ctx->octx->src[0]->ne[0];
-    const uint32_t dst_x = ctx->octx->dst->ne[0];
+    const uint32_t src_x   = ctx->octx->src[0]->ne[0];
+    const uint32_t dst_x   = ctx->octx->dst->ne[0];
+    const uint32_t full_ix = (dst_x >= 2 * VLEN_FP32) ? MIN(src_x & ~(VLEN_FP32 - 1u), (dst_x / (2 * VLEN_FP32)) * VLEN_FP32) : 0;
 
     for (uint32_t oy = dst_y_start; oy < dst_y_start + dst_y_count; ++oy) {
         const uint32_t sy = oy >> 1;
         const float * r0  = srcb + (sy - src_y_start) * src_x;
         float * dst_row   = dstb + (oy - dst_y_start) * dst_x;
 
-        for (uint32_t ix = 0; ix < src_x; ix += VLEN_FP32) {
-            const HVX_Vector vin = hvx_vmemu(r0 + ix);
-
-            const HVX_VectorPair p = Q6_W_vshuff_VVR(vin, vin, -4);
-            const HVX_Vector v_lo = Q6_V_lo_W(p);
-            const HVX_Vector v_hi = Q6_V_hi_W(p);
-
-            const uint32_t ox0 = 2 * ix;
-            const uint32_t rem_out0 = (dst_x > ox0) ? (dst_x - ox0) : 0;
-            const uint32_t nbytes_out0 = (rem_out0 < VLEN_FP32) ? (rem_out0 * sizeof(float)) : VLEN;
-            hvx_vec_store_u(dst_row + ox0, nbytes_out0, v_lo);
-
+        uint32_t ix = 0;
+        for (; ix + 2 * VLEN_FP32 <= full_ix; ix += 2 * VLEN_FP32) {
+            const HVX_Vector     v0 = hvx_vmemu(r0 + ix);
+            const HVX_Vector     v1 = hvx_vmemu(r0 + ix + VLEN_FP32);
+            const HVX_VectorPair p0 = Q6_W_vshuff_VVR(v0, v0, -4);
+            const HVX_VectorPair p1 = Q6_W_vshuff_VVR(v1, v1, -4);
+            const uint32_t       ox = 2 * ix;
+            hvx_vmemu(dst_row + ox + 0 * VLEN_FP32) = Q6_V_lo_W(p0);
+            hvx_vmemu(dst_row + ox + 1 * VLEN_FP32) = Q6_V_hi_W(p0);
+            hvx_vmemu(dst_row + ox + 2 * VLEN_FP32) = Q6_V_lo_W(p1);
+            hvx_vmemu(dst_row + ox + 3 * VLEN_FP32) = Q6_V_hi_W(p1);
+        }
+        for (; ix < full_ix; ix += VLEN_FP32) {
+            const HVX_Vector     vin = hvx_vmemu(r0 + ix);
+            const HVX_VectorPair p   = Q6_W_vshuff_VVR(vin, vin, -4);
+            const uint32_t       ox  = 2 * ix;
+            hvx_vmemu(dst_row + ox + 0 * VLEN_FP32) = Q6_V_lo_W(p);
+            hvx_vmemu(dst_row + ox + 1 * VLEN_FP32) = Q6_V_hi_W(p);
+        }
+        for (; ix < src_x; ix += VLEN_FP32) {
+            const HVX_Vector     vin = hvx_vmemu(r0 + ix);
+            const HVX_VectorPair p   = Q6_W_vshuff_VVR(vin, vin, -4);
+            const uint32_t       ox0 = 2 * ix;
+            if (dst_x > ox0) {
+                const uint32_t rem0 = dst_x - ox0;
+                hvx_vec_store_u(dst_row + ox0, (rem0 < VLEN_FP32) ? (rem0 * sizeof(float)) : VLEN, Q6_V_lo_W(p));
+            }
             const uint32_t ox1 = ox0 + VLEN_FP32;
             if (dst_x > ox1) {
-                const uint32_t rem_out1 = dst_x - ox1;
-                const uint32_t nbytes_out1 = (rem_out1 < VLEN_FP32) ? (rem_out1 * sizeof(float)) : VLEN;
-                hvx_vec_store_u(dst_row + ox1, nbytes_out1, v_hi);
+                const uint32_t rem1 = dst_x - ox1;
+                hvx_vec_store_u(dst_row + ox1, (rem1 < VLEN_FP32) ? (rem1 * sizeof(float)) : VLEN, Q6_V_hi_W(p));
             }
         }
     }
@@ -398,45 +413,48 @@ static void compute_nearest_4x_chunk(
 ) {
     (void) R_buf;
     (void) gather_tmp;
-    const uint32_t src_x = ctx->octx->src[0]->ne[0];
-    const uint32_t dst_x = ctx->octx->dst->ne[0];
+    const uint32_t src_x   = ctx->octx->src[0]->ne[0];
+    const uint32_t dst_x   = ctx->octx->dst->ne[0];
+    const uint32_t full_ix = (dst_x >= 4 * VLEN_FP32) ? MIN(src_x & ~(VLEN_FP32 - 1u), (dst_x / (4 * VLEN_FP32)) * VLEN_FP32) : 0;
 
     for (uint32_t oy = dst_y_start; oy < dst_y_start + dst_y_count; ++oy) {
         const uint32_t sy = oy >> 2;
         const float * r0  = srcb + (sy - src_y_start) * src_x;
         float * dst_row   = dstb + (oy - dst_y_start) * dst_x;
 
-        for (uint32_t ix = 0; ix < src_x; ix += VLEN_FP32) {
-            const HVX_Vector vin = hvx_vmemu(r0 + ix);
-
-            const HVX_VectorPair p = Q6_W_vshuff_VVR(vin, vin, -4);
-            const HVX_Vector v_lo = Q6_V_lo_W(p);
-            const HVX_Vector v_hi = Q6_V_hi_W(p);
-
-            const HVX_VectorPair p0 = Q6_W_vshuff_VVR(v_lo, v_lo, -4);
-            const HVX_VectorPair p1 = Q6_W_vshuff_VVR(v_hi, v_hi, -4);
-
-            const HVX_Vector out0 = Q6_V_lo_W(p0);
-            const HVX_Vector out1 = Q6_V_hi_W(p0);
-            const HVX_Vector out2 = Q6_V_lo_W(p1);
-            const HVX_Vector out3 = Q6_V_hi_W(p1);
-
-            const uint32_t ox = 4 * ix;
+        uint32_t ix = 0;
+        for (; ix < full_ix; ix += VLEN_FP32) {
+            const HVX_Vector     vin = hvx_vmemu(r0 + ix);
+            const HVX_VectorPair p   = Q6_W_vshuff_VVR(vin, vin, -4);
+            const HVX_VectorPair p0  = Q6_W_vshuff_VVR(Q6_V_lo_W(p), Q6_V_lo_W(p), -4);
+            const HVX_VectorPair p1  = Q6_W_vshuff_VVR(Q6_V_hi_W(p), Q6_V_hi_W(p), -4);
+            const uint32_t       ox  = 4 * ix;
+            hvx_vmemu(dst_row + ox + 0 * VLEN_FP32) = Q6_V_lo_W(p0);
+            hvx_vmemu(dst_row + ox + 1 * VLEN_FP32) = Q6_V_hi_W(p0);
+            hvx_vmemu(dst_row + ox + 2 * VLEN_FP32) = Q6_V_lo_W(p1);
+            hvx_vmemu(dst_row + ox + 3 * VLEN_FP32) = Q6_V_hi_W(p1);
+        }
+        for (; ix < src_x; ix += VLEN_FP32) {
+            const HVX_Vector     vin = hvx_vmemu(r0 + ix);
+            const HVX_VectorPair p   = Q6_W_vshuff_VVR(vin, vin, -4);
+            const HVX_VectorPair p0  = Q6_W_vshuff_VVR(Q6_V_lo_W(p), Q6_V_lo_W(p), -4);
+            const HVX_VectorPair p1  = Q6_W_vshuff_VVR(Q6_V_hi_W(p), Q6_V_hi_W(p), -4);
+            const uint32_t       ox  = 4 * ix;
             if (dst_x > ox) {
                 const uint32_t rem = dst_x - ox;
-                hvx_vec_store_u(dst_row + ox, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, out0);
+                hvx_vec_store_u(dst_row + ox, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, Q6_V_lo_W(p0));
             }
             if (dst_x > ox + VLEN_FP32) {
                 const uint32_t rem = dst_x - (ox + VLEN_FP32);
-                hvx_vec_store_u(dst_row + ox + VLEN_FP32, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, out1);
+                hvx_vec_store_u(dst_row + ox + VLEN_FP32, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, Q6_V_hi_W(p0));
             }
             if (dst_x > ox + 2 * VLEN_FP32) {
                 const uint32_t rem = dst_x - (ox + 2 * VLEN_FP32);
-                hvx_vec_store_u(dst_row + ox + 2 * VLEN_FP32, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, out2);
+                hvx_vec_store_u(dst_row + ox + 2 * VLEN_FP32, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, Q6_V_lo_W(p1));
             }
             if (dst_x > ox + 3 * VLEN_FP32) {
                 const uint32_t rem = dst_x - (ox + 3 * VLEN_FP32);
-                hvx_vec_store_u(dst_row + ox + 3 * VLEN_FP32, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, out3);
+                hvx_vec_store_u(dst_row + ox + 3 * VLEN_FP32, (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN, Q6_V_hi_W(p1));
             }
         }
     }
