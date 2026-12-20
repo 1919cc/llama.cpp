@@ -1970,103 +1970,94 @@ struct iq_code_tables {
     }
 };
 
-// one row of an IQ2 / IQ1 tensor: ne0 codes and ne0 / 16 scales
-static void iq_lut3_decode_row(enum ggml_type type, const void * row, int64_t ne0, uint8_t * codes, float * scales) {
-    const int64_t nb = ne0 / QK_K;
-
-    const iq_code_tables & tab = iq_code_tables::get();
-
-    for (int64_t i = 0; i < nb; i++) {
-        uint8_t * c  = codes  + i * QK_K;
-        float   * sc = scales + i * (QK_K / 16);
-
-        switch (type) {
-            case GGML_TYPE_IQ2_XXS: {
-                const block_iq2_xxs * x = (const block_iq2_xxs *) row + i;
-                const float d = GGML_FP16_TO_FP32(x->d);
-                for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
-                    uint32_t aux32[2];
-                    memcpy(aux32, x->qs + 4 * ib32, sizeof(aux32));
-                    const uint8_t * aux8 = (const uint8_t *) aux32;
-                    sc[2 * ib32 + 0] = sc[2 * ib32 + 1] = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
-                    for (int l = 0; l < 4; l++) {
-                        const uint64_t v = tab.iq2xxs[aux8[l]] | (tab.sign[ksigns_iq2xs[(aux32[1] >> 7 * l) & 127]] << 2);
-                        memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
-                    }
+// one super-block of an IQ2 / IQ1 tensor: QK_K codes and QK_K / 16 scales
+static inline void iq_lut3_decode_block(enum ggml_type type, const iq_code_tables & tab, const void * block, uint8_t * c, float * sc) {
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS: {
+            const block_iq2_xxs * x = (const block_iq2_xxs *) block;
+            const float d = GGML_FP16_TO_FP32(x->d);
+            for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+                uint32_t aux32[2];
+                memcpy(aux32, x->qs + 4 * ib32, sizeof(aux32));
+                const uint8_t * aux8 = (const uint8_t *) aux32;
+                sc[2 * ib32 + 0] = sc[2 * ib32 + 1] = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint64_t v = tab.iq2xxs[aux8[l]] | (tab.sign[ksigns_iq2xs[(aux32[1] >> 7 * l) & 127]] << 2);
+                    memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
                 }
-            } break;
+            }
+        } break;
 
-            case GGML_TYPE_IQ2_XS: {
-                const block_iq2_xs * x = (const block_iq2_xs *) row + i;
-                const float d = GGML_FP16_TO_FP32(x->d);
-                for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
-                    sc[2 * ib32 + 0] = d * (0.5f + (x->scales[ib32] & 0xf)) * 0.25f;
-                    sc[2 * ib32 + 1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
-                    for (int l = 0; l < 4; l++) {
-                        const uint64_t v = tab.iq2xs[x->qs[4 * ib32 + l] & 511] | (tab.sign[ksigns_iq2xs[x->qs[4 * ib32 + l] >> 9]] << 2);
-                        memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
-                    }
+        case GGML_TYPE_IQ2_XS: {
+            const block_iq2_xs * x = (const block_iq2_xs *) block;
+            const float d = GGML_FP16_TO_FP32(x->d);
+            for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+                sc[2 * ib32 + 0] = d * (0.5f + (x->scales[ib32] & 0xf)) * 0.25f;
+                sc[2 * ib32 + 1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint64_t v = tab.iq2xs[x->qs[4 * ib32 + l] & 511] | (tab.sign[ksigns_iq2xs[x->qs[4 * ib32 + l] >> 9]] << 2);
+                    memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
                 }
-            } break;
+            }
+        } break;
 
-            case GGML_TYPE_IQ2_S: {
-                const block_iq2_s * x = (const block_iq2_s *) row + i;
-                const float d = GGML_FP16_TO_FP32(x->d);
-                const uint8_t * qs    = x->qs;
-                const uint8_t * signs = x->qs + QK_K / 8;
-                for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
-                    sc[2 * ib32 + 0] = d * (0.5f + (x->scales[ib32] & 0xf)) * 0.25f;
-                    sc[2 * ib32 + 1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
-                    for (int l = 0; l < 4; l++) {
-                        const uint64_t v = tab.iq2s[qs[l] | (x->qh[ib32] << (8 - 2 * l) & 0x300)] | (tab.sign[signs[l]] << 2);
-                        memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
-                    }
-                    qs    += 4;
-                    signs += 4;
+        case GGML_TYPE_IQ2_S: {
+            const block_iq2_s * x = (const block_iq2_s *) block;
+            const float d = GGML_FP16_TO_FP32(x->d);
+            const uint8_t * qs    = x->qs;
+            const uint8_t * signs = x->qs + QK_K / 8;
+            for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+                sc[2 * ib32 + 0] = d * (0.5f + (x->scales[ib32] & 0xf)) * 0.25f;
+                sc[2 * ib32 + 1] = d * (0.5f + (x->scales[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint64_t v = tab.iq2s[qs[l] | (x->qh[ib32] << (8 - 2 * l) & 0x300)] | (tab.sign[signs[l]] << 2);
+                    memcpy(c + 32 * ib32 + 8 * l, &v, sizeof(v));
                 }
-            } break;
+                qs    += 4;
+                signs += 4;
+            }
+        } break;
 
-            case GGML_TYPE_IQ1_S: {
-                const block_iq1_s * x = (const block_iq1_s *) row + i;
-                const float d = GGML_FP16_TO_FP32(x->d);
-                for (int ib = 0; ib < QK_K / 32; ib++) {
-                    const uint16_t qh = x->qh[ib];
-                    sc[2 * ib + 0] = sc[2 * ib + 1] = d * (2 * ((qh >> 12) & 7) + 1) / 8;
-                    for (int l = 0; l < 4; l++) {
-                        const uint64_t v = tab.iq1s[x->qs[4 * ib + l] | (((qh >> 3 * l) & 7) << 8)] | (qh & 0x8000 ? 0 : tab.sign[0xff]);
-                        memcpy(c + 32 * ib + 8 * l, &v, sizeof(v));
-                    }
+        case GGML_TYPE_IQ1_S: {
+            const block_iq1_s * x = (const block_iq1_s *) block;
+            const float d = GGML_FP16_TO_FP32(x->d);
+            for (int ib = 0; ib < QK_K / 32; ib++) {
+                const uint16_t qh = x->qh[ib];
+                sc[2 * ib + 0] = sc[2 * ib + 1] = d * (2 * ((qh >> 12) & 7) + 1) / 8;
+                for (int l = 0; l < 4; l++) {
+                    const uint64_t v = tab.iq1s[x->qs[4 * ib + l] | (((qh >> 3 * l) & 7) << 8)] | (qh & 0x8000 ? 0 : tab.sign[0xff]);
+                    memcpy(c + 32 * ib + 8 * l, &v, sizeof(v));
                 }
-            } break;
+            }
+        } break;
 
-            case GGML_TYPE_IQ1_M: {
-                const block_iq1_m * x = (const block_iq1_m *) row + i;
-                const uint16_t * sc16 = (const uint16_t *) x->scales;
-                iq1m_scale_t scale;
-                scale.u16 = (sc16[0] >> 12) | ((sc16[1] >> 8) & 0x00f0) | ((sc16[2] >> 4) & 0x0f00) | (sc16[3] & 0xf000);
-                const float d = GGML_FP16_TO_FP32(scale.f16);
-                const uint8_t * qs = x->qs;
-                const uint8_t * qh = x->qh;
-                for (int ib = 0; ib < QK_K / 32; ib++) {
-                    sc[2 * ib + 0] = d * (2 * ((sc16[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1) / 8;
-                    sc[2 * ib + 1] = d * (2 * ((sc16[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1) / 8;
-                    const uint16_t idx[4] = {
-                        (uint16_t) (qs[0] | ((qh[0] << 8) & 0x700)), (uint16_t) (qs[1] | ((qh[0] << 4) & 0x700)),
-                        (uint16_t) (qs[2] | ((qh[1] << 8) & 0x700)), (uint16_t) (qs[3] | ((qh[1] << 4) & 0x700)),
-                    };
-                    const bool delta_neg[4] = { (qh[0] & 0x08) != 0, (qh[0] & 0x80) != 0, (qh[1] & 0x08) != 0, (qh[1] & 0x80) != 0 };
-                    for (int l = 0; l < 4; l++) {
-                        const uint64_t v = tab.iq1s[idx[l]] | (delta_neg[l] ? 0 : tab.sign[0xff]);
-                        memcpy(c + 32 * ib + 8 * l, &v, sizeof(v));
-                    }
-                    qs += 4;
-                    qh += 2;
+        case GGML_TYPE_IQ1_M: {
+            const block_iq1_m * x = (const block_iq1_m *) block;
+            const uint16_t * sc16 = (const uint16_t *) x->scales;
+            iq1m_scale_t scale;
+            scale.u16 = (sc16[0] >> 12) | ((sc16[1] >> 8) & 0x00f0) | ((sc16[2] >> 4) & 0x0f00) | (sc16[3] & 0xf000);
+            const float d = GGML_FP16_TO_FP32(scale.f16);
+            const uint8_t * qs = x->qs;
+            const uint8_t * qh = x->qh;
+            for (int ib = 0; ib < QK_K / 32; ib++) {
+                sc[2 * ib + 0] = d * (2 * ((sc16[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1) / 8;
+                sc[2 * ib + 1] = d * (2 * ((sc16[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1) / 8;
+                const uint16_t idx[4] = {
+                    (uint16_t) (qs[0] | ((qh[0] << 8) & 0x700)), (uint16_t) (qs[1] | ((qh[0] << 4) & 0x700)),
+                    (uint16_t) (qs[2] | ((qh[1] << 8) & 0x700)), (uint16_t) (qs[3] | ((qh[1] << 4) & 0x700)),
+                };
+                const bool delta_neg[4] = { (qh[0] & 0x08) != 0, (qh[0] & 0x80) != 0, (qh[1] & 0x08) != 0, (qh[1] & 0x80) != 0 };
+                for (int l = 0; l < 4; l++) {
+                    const uint64_t v = tab.iq1s[idx[l]] | (delta_neg[l] ? 0 : tab.sign[0xff]);
+                    memcpy(c + 32 * ib + 8 * l, &v, sizeof(v));
                 }
-            } break;
+                qs += 4;
+                qh += 2;
+            }
+        } break;
 
-            default:
-                GGML_ABORT("ggml-hex: %s is not a 3-bit codebook type", ggml_type_name(type));
-        }
+        default:
+            GGML_ABORT("ggml-hex: %s is not a 3-bit codebook type", ggml_type_name(type));
     }
 }
 
@@ -2082,48 +2073,56 @@ static void repack_iq_lut3_tiled(ggml_tensor * t, const void * data, size_t size
 
     const int    n_col_tiles = hex_round_up(ne1, 32) / 32;
     const int    n_k_tiles   = ne0 / 32;
+    const int    n_sb        = (int) (ne0 / QK_K);
     const size_t tile_size   = HTP_TENSOR_TILE_SIZE_IQ2_XS;
     const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
     const size_t ct_bytes    = (size_t) n_k_tiles * tile_size;
     const size_t row_size    = ggml_row_size(t->type, ne0);
+    const size_t block_size  = ggml_type_size(t->type);
+    const iq_code_tables & tab = iq_code_tables::get();
 
     for (int64_t i23 = 0; i23 < ne2 * ne3; i23++) {
         uint8_t * matrix_dst = (uint8_t *) t->data + i23 * matrix_size;
 
         repack_parallel_for_ct(matrix_size, n_col_tiles, [&](int ct0, int ct1) {
-            std::vector<uint8_t> codes(ne0);
-            std::vector<float>   scales(ne0 / 16);
+            uint8_t codes[QK_K];
+            float   scales[QK_K / 16];
 
             for (int ct = ct0; ct < ct1; ct++) {
                 const int64_t r0 = (int64_t) ct * 32;
                 const int rows_in_ct = (int) (std::min)((int64_t) 32, ne1 - r0);
                 uint8_t * ct_dst = matrix_dst + (size_t) ct * ct_bytes;
-                // the padding rows are zero
-                memset(ct_dst, 0, ct_bytes);
+                if (rows_in_ct < 32) {
+                    // the padding rows are zero
+                    memset(ct_dst, 0, ct_bytes);
+                }
 
-                for (int row = 0; row < rows_in_ct; row++) {
-                    iq_lut3_decode_row(t->type, (const uint8_t *) data + (i23 * ne1 + r0 + row) * row_size, ne0, codes.data(), scales.data());
+                for (int sb = 0; sb < n_sb; sb++) {
+                    uint8_t * sb_dst = ct_dst + (size_t) sb * 8 * tile_size;
+                    for (int row = 0; row < rows_in_ct; row++) {
+                        const uint8_t * blk = (const uint8_t *) data + (i23 * ne1 + r0 + row) * row_size + (size_t) sb * block_size;
+                        iq_lut3_decode_block(t->type, tab, blk, codes, scales);
 
-                    for (int kt = 0; kt < n_k_tiles; kt++) {
-                        uint8_t   * tile  = ct_dst + (size_t) kt * tile_size;
-                        uint8_t   * lo_pl = tile;
-                        uint8_t   * hi_pl = tile + 256;
-                        ggml_half * sc_pl = (ggml_half *) (tile + 384);
+                        for (int lk = 0; lk < 8; lk++) {
+                            uint8_t   * tile  = sb_dst + (size_t) lk * tile_size;
+                            uint8_t   * lo_pl = tile;
+                            uint8_t   * hi_pl = tile + 256;
+                            ggml_half * sc_pl = (ggml_half *) (tile + 384);
 
-                        // 4 codes at a time, one per byte
-                        uint32_t w[8];
-                        memcpy(w, &codes[kt * 32], sizeof(w));
-                        uint32_t lo[2] = { 0, 0 };
-                        uint32_t hi    = 0;
-                        for (int g = 0; g < 8; g++) {
-                            lo[g >> 2] |= (w[g] & 0x03030303u) << ((g & 3) * 2);
-                            hi         |= ((w[g] >> 2) & 0x01010101u) << g;
-                        }
-                        memcpy(lo_pl + row * 4,       &lo[0], sizeof(uint32_t));
-                        memcpy(lo_pl + row * 4 + 128, &lo[1], sizeof(uint32_t));
-                        memcpy(hi_pl + row * 4,       &hi,    sizeof(uint32_t));
-                        for (int sub = 0; sub < 2; sub++) {
-                            sc_pl[sub * 32 + row] = GGML_FP32_TO_FP16(scales[kt * 2 + sub]);
+                            // 4 codes at a time, one per byte
+                            uint32_t w[8];
+                            memcpy(w, &codes[lk * 32], sizeof(w));
+                            uint32_t lo[2] = { 0, 0 };
+                            uint32_t hi    = 0;
+                            for (int g = 0; g < 8; g++) {
+                                lo[g >> 2] |= (w[g] & 0x03030303u) << ((g & 3) * 2);
+                                hi         |= ((w[g] >> 2) & 0x01010101u) << g;
+                            }
+                            memcpy(lo_pl + row * 4,       &lo[0], sizeof(uint32_t));
+                            memcpy(lo_pl + row * 4 + 128, &lo[1], sizeof(uint32_t));
+                            memcpy(hi_pl + row * 4,       &hi,    sizeof(uint32_t));
+                            sc_pl[row]      = GGML_FP32_TO_FP16(scales[lk * 2 + 0]);
+                            sc_pl[32 + row] = GGML_FP32_TO_FP16(scales[lk * 2 + 1]);
                         }
                     }
                 }
