@@ -913,50 +913,43 @@ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size
 template <typename BlockT, typename UnpackSbFn>
 static void unpack_kquant_from_tiled_grid(void * data, const ggml_tensor * t, size_t offset, size_t size,
                                           size_t tile_size, UnpackSbFn && unpack_sb) {
-    uint8_t * dst_bytes = (uint8_t *) data;
-    const int64_t ne0 = t->ne[0];
-    const int64_t ne1 = t->ne[1];
-    const int64_t ne2 = t->ne[2];
-    const int64_t ne3 = t->ne[3];
-    GGML_ASSERT(ne0 % QK_K == 0);
-
-    const int n_col_tiles    = hex_round_up(ne1, 32) / 32;
-    const int n_k_tiles      = hex_round_up(ne0, 32) / 32;
-    const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
-    const int64_t sb_per_row = ne0 / QK_K;
-
-    const size_t row_size_bytes = ggml_row_size(t->type, ne0);
-    const size_t slice_size     = (size_t) ne1 * row_size_bytes;
-    const int64_t start_slice   = offset / slice_size;
-    int64_t end_slice           = (offset + size + slice_size - 1) / slice_size;
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
+    GGML_ASSERT(t->ne[0] % QK_K == 0);
+    GGML_ASSERT(offset + size <= ggml_nbytes(t));
+    if (size == 0) {
+        return;
     }
 
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const size_t cur_start_byte     = (std::max)(offset, (size_t) slice_idx * slice_size);
-        const size_t cur_end_byte       = (std::min)(offset + size, (size_t) (slice_idx + 1) * slice_size);
-        const size_t slice_offset_start = cur_start_byte - (size_t) slice_idx * slice_size;
-        const size_t slice_offset_end   = cur_end_byte - (size_t) slice_idx * slice_size;
+    uint8_t *    dst_bytes    = (uint8_t *) data;
+    const size_t sb_per_row   = (size_t) (t->ne[0] / QK_K);
+    const size_t sb_per_slice = (size_t) t->ne[1] * sb_per_row;
+    const size_t n_col_tiles  = (size_t) (hex_round_up(t->ne[1], 32) / 32);
+    const size_t n_k_tiles    = (size_t) (hex_round_up(t->ne[0], 32) / 32);
+    const size_t matrix_size  = n_col_tiles * n_k_tiles * tile_size;
 
-        const int64_t start_row = slice_offset_start / row_size_bytes;
-        const int64_t end_row   = (std::min)((int64_t) ((slice_offset_end + row_size_bytes - 1) / row_size_bytes), ne1);
+    const size_t ib0 = offset / sizeof(BlockT);
+    const size_t ib1 = (offset + size + sizeof(BlockT) - 1) / sizeof(BlockT);
 
-        BlockT * dst_slice         = (BlockT *) (dst_bytes + (cur_start_byte - offset));
-        const uint8_t * matrix_src = (const uint8_t *) t->data + slice_idx * matrix_size;
+    for (size_t ib = ib0; ib < ib1; ++ib) {
+        const size_t slice    = ib / sb_per_slice;
+        const size_t in_slice = ib % sb_per_slice;
+        const size_t r        = in_slice / sb_per_row;
+        const size_t sb       = in_slice % sb_per_row;
+        const size_t ct       = r / 32;
+        const size_t row      = r % 32;
 
-        for (int64_t r = start_row; r < end_row; r++) {
-            const int ct  = (int) (r / 32);
-            const int row = (int) (r % 32);
-            BlockT * dst_row = dst_slice + (r - start_row) * sb_per_row;
+        const uint8_t * sb_tiles = (const uint8_t *) t->data + slice * matrix_size +
+                                   (ct * n_k_tiles + sb * 8) * tile_size;
 
-            for (int64_t sb = 0; sb < sb_per_row; sb++) {
-                BlockT * b = &dst_row[sb];
-                memset(b, 0, sizeof(BlockT));
-                const uint8_t * sb_tiles = matrix_src + ((size_t) ct * n_k_tiles + sb * 8) * tile_size;
-                unpack_sb(b, sb_tiles, tile_size, row);
-            }
-        }
+        BlockT blk;
+        memset(&blk, 0, sizeof(BlockT));
+        unpack_sb(&blk, sb_tiles, tile_size, (int) row);
+
+        const size_t blk_begin  = ib * sizeof(BlockT);
+        const size_t copy_begin = (std::max)(blk_begin, offset);
+        const size_t copy_end   = (std::min)(blk_begin + sizeof(BlockT), offset + size);
+        memcpy(dst_bytes + (copy_begin - offset),
+               (const uint8_t *) &blk + (copy_begin - blk_begin),
+               copy_end - copy_begin);
     }
 }
 
@@ -1683,16 +1676,6 @@ static void tq_block_encode(const uint8_t * codes, block_ptq1_0 & y) {
     }
 }
 
-static ggml_tensor tq_as_q2_0(const ggml_tensor * t) {
-    ggml_tensor r = *t;
-    r.type  = GGML_TYPE_Q2_0;
-    r.nb[0] = sizeof(block_q2_0);
-    r.nb[1] = ggml_row_size(GGML_TYPE_Q2_0, t->ne[0]);
-    r.nb[2] = r.nb[1] * t->ne[1];
-    r.nb[3] = r.nb[2] * t->ne[2];
-    return r;
-}
-
 static inline void repack_tq_codes_to_tile(const uint8_t * c, ggml_fp16_t d, uint8_t * tile, int row) {
     // Pack 64 unpacked 2-bit codes (0..2) directly into 4 x 128B HVX tile planes without intermediate Q2_0 staging.
     for (int p = 0; p < 4; ++p) {
@@ -1753,24 +1736,55 @@ static void repack_tq_tiled(ggml_tensor * t, const void * data, size_t size) {
 
 template <typename BlockT, int QkBlock = QK_K>
 static void repack_tiled_tq(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    const int    n_sub = QkBlock / QK2_0;
-    const size_t ib0   = offset / sizeof(BlockT);
-    const size_t ib1   = (offset + size + sizeof(BlockT) - 1) / sizeof(BlockT);
-
-    const ggml_tensor t_q2 = tq_as_q2_0(t);
-    std::vector<block_q2_0> q2((ib1 - ib0) * n_sub);
-    repack_tiled_q2_0(q2.data(), &t_q2, ib0 * n_sub * sizeof(block_q2_0), q2.size() * sizeof(block_q2_0));
-
-    std::vector<BlockT> out(ib1 - ib0);
-    for (size_t ib = 0; ib < out.size(); ib++) {
-        uint8_t codes[QkBlock];
-        for (int i = 0; i < QkBlock; i++) {
-            codes[i] = (q2[ib * n_sub + i / QK2_0].qs[(i % QK2_0) / 4] >> (2 * (i % 4))) & 3;
-        }
-        tq_block_encode(codes, out[ib]);
-        out[ib].d = q2[ib * n_sub].d;
+    GGML_ASSERT(t->ne[0] % QkBlock == 0);
+    GGML_ASSERT(offset + size <= ggml_nbytes(t));
+    if (size == 0) {
+        return;
     }
-    memcpy(data, (const uint8_t *) out.data() + (offset - ib0 * sizeof(BlockT)), size);
+
+    const int    n_sub            = QkBlock / QK2_0;
+    const size_t blocks_per_row   = (size_t) (t->ne[0] / QkBlock);
+    const size_t blocks_per_slice = (size_t) t->ne[1] * blocks_per_row;
+    const size_t n_weight_tiles   = blocks_per_row * n_sub;
+    const size_t n_col_tiles      = (size_t) (hex_round_up(t->ne[1], 32) / 32);
+    const size_t matrix_size      = n_col_tiles * n_weight_tiles * HTP_TENSOR_TILE_SIZE_Q2_0;
+
+    const size_t ib0 = offset / sizeof(BlockT);
+    const size_t ib1 = (offset + size + sizeof(BlockT) - 1) / sizeof(BlockT);
+
+    for (size_t ib = ib0; ib < ib1; ++ib) {
+        const size_t slice    = ib / blocks_per_slice;
+        const size_t in_slice = ib % blocks_per_slice;
+        const size_t r        = in_slice / blocks_per_row;
+        const size_t bk       = in_slice % blocks_per_row;
+        const size_t ct       = r / 32;
+        const size_t row      = r % 32;
+
+        const uint8_t * tile_base = (const uint8_t *) t->data + slice * matrix_size +
+                                    (ct * n_weight_tiles + bk * n_sub) * HTP_TENSOR_TILE_SIZE_Q2_0;
+
+        uint8_t codes[QkBlock];
+        for (int is = 0; is < n_sub; ++is) {
+            const uint8_t * tile = tile_base + (size_t) is * HTP_TENSOR_TILE_SIZE_Q2_0;
+            for (int group = 0; group < 16; ++group) {
+                for (int byte = 0; byte < 4; ++byte) {
+                    const uint8_t packed = tile[(group >> 2) * 128 + 4 * row + byte];
+                    codes[is * QK2_0 + 4 * group + byte] = (packed >> (2 * (group & 3))) & 3;
+                }
+            }
+        }
+
+        BlockT blk;
+        tq_block_encode(codes, blk);
+        memcpy(&blk.d, tile_base + 512 + 2 * row, sizeof(blk.d));
+
+        const size_t blk_begin  = ib * sizeof(BlockT);
+        const size_t copy_begin = (std::max)(blk_begin, offset);
+        const size_t copy_end   = (std::min)(blk_begin + sizeof(BlockT), offset + size);
+        memcpy((uint8_t *) data + (copy_begin - offset),
+               (const uint8_t *) &blk + (copy_begin - blk_begin),
+               copy_end - copy_begin);
+    }
 }
 
 // --- Codebook i-quants (IQ4_XS, IQ3, IQ2, IQ1) ---
@@ -1887,19 +1901,55 @@ static void repack_iq4_xs_tiled(ggml_tensor * t, const void * data, size_t size)
     });
 }
 
-// repack the iq4_nl tiles of an iq4_xs tensor into iq4_xs data (any offset: the whole tensor is unpacked)
+// Unpack one 256-weight superblock from Q4_0/IQ4_NL tiles into 8 stack block_iq4_nl blocks
+static inline void unpack_q4_0_superblock_nl(const ggml_tensor * t, size_t ib, block_iq4_nl nl[QK_K / QK4_NL]) {
+    const size_t sb_per_row   = (size_t) (t->ne[0] / QK_K);
+    const size_t sb_per_slice = (size_t) t->ne[1] * sb_per_row;
+    const size_t n_k_tiles    = sb_per_row * (QK_K / QK4_NL);
+    const size_t n_col_tiles  = (size_t) (hex_round_up(t->ne[1], 32) / 32);
+    const size_t matrix_size  = n_col_tiles * n_k_tiles * HTP_TENSOR_TILE_SIZE_Q4_0;
+
+    const size_t slice    = ib / sb_per_slice;
+    const size_t in_slice = ib % sb_per_slice;
+    const size_t r        = in_slice / sb_per_row;
+    const size_t bk       = in_slice % sb_per_row;
+    const size_t ct       = r / 32;
+    const size_t row      = r % 32;
+
+    const uint8_t * tile_base = (const uint8_t *) t->data + slice * matrix_size +
+                                (ct * n_k_tiles + bk * (QK_K / QK4_NL)) * HTP_TENSOR_TILE_SIZE_Q4_0;
+    for (int sub = 0; sub < QK_K / QK4_NL; ++sub) {
+        const uint8_t * tile_src = tile_base + (size_t) sub * HTP_TENSOR_TILE_SIZE_Q4_0;
+        unpack_4bit_wb_row(nl[sub].qs, tile_src, (int) row);
+        nl[sub].d = ((const ggml_half *) (tile_src + 512))[row];
+    }
+}
+
+// Stream iq4_nl tiles of an iq4_xs tensor into iq4_xs blocks over [offset, offset + size)
 static void repack_tiled_iq4_xs(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    const int64_t nb = ggml_nelements(t) / QK_K;
-    GGML_ASSERT(offset + size <= (size_t) nb * sizeof(block_iq4_xs));
+    GGML_ASSERT(t->ne[0] % QK_K == 0);
+    GGML_ASSERT(offset + size <= ggml_nbytes(t));
+    if (size == 0) {
+        return;
+    }
 
-    ggml_tensor t_nl = *t;
-    t_nl.type = GGML_TYPE_IQ4_NL;
-    std::vector<block_iq4_nl> nl(nb * (QK_K / QK4_NL));
-    repack_tiled_q4_0(nl.data(), &t_nl, 0, nl.size() * sizeof(block_iq4_nl));
+    const size_t ib0 = offset / sizeof(block_iq4_xs);
+    const size_t ib1 = (offset + size + sizeof(block_iq4_xs) - 1) / sizeof(block_iq4_xs);
 
-    std::vector<block_iq4_xs> xs(nb);
-    iq4_nl_to_iq4_xs(nl.data(), xs.data(), nb);
-    memcpy(data, (const uint8_t *) xs.data() + offset, size);
+    for (size_t ib = ib0; ib < ib1; ++ib) {
+        block_iq4_nl nl[QK_K / QK4_NL];
+        unpack_q4_0_superblock_nl(t, ib, nl);
+
+        block_iq4_xs xs;
+        iq4_nl_to_iq4_xs(nl, &xs, 1);
+
+        const size_t blk_begin  = ib * sizeof(block_iq4_xs);
+        const size_t copy_begin = (std::max)(blk_begin, offset);
+        const size_t copy_end   = (std::min)(blk_begin + sizeof(block_iq4_xs), offset + size);
+        memcpy((uint8_t *) data + (copy_begin - offset),
+               (const uint8_t *) &xs + (copy_begin - blk_begin),
+               copy_end - copy_begin);
+    }
 }
 
 // Codebook i-quants. Their grids only hold a few magnitudes, so every weight is a small integer code that the
@@ -2558,57 +2608,80 @@ static void iq_lut4_from_iq4_nl(enum ggml_type type, const block_iq4_nl * y, int
     }
 }
 
-// repack the tiles of an IQ2 / IQ1 / IQ3 tensor into its blocks (any offset: the whole tensor is unpacked)
+// Stream tiles of an IQ2 / IQ1 / IQ3 tensor into blocks over [offset, offset + size)
 static void repack_tiled_iq_codebook(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    const int64_t ne0 = t->ne[0];
-    const int64_t ne1 = t->ne[1];
-    const int64_t nb  = ggml_nelements(t) / QK_K;
+    GGML_ASSERT(t->ne[0] % QK_K == 0);
     GGML_ASSERT(offset + size <= ggml_nbytes(t));
-
-    std::vector<uint8_t> blocks(ggml_nbytes(t));
-
-    if (t->type == GGML_TYPE_IQ3_XXS || t->type == GGML_TYPE_IQ3_S) {
-        ggml_tensor t_nl = *t;
-        t_nl.type = GGML_TYPE_IQ4_NL;
-        std::vector<block_iq4_nl> nl(nb * (QK_K / QK4_NL));
-        repack_tiled_q4_0(nl.data(), &t_nl, 0, nl.size() * sizeof(block_iq4_nl));
-        iq_lut4_from_iq4_nl(t->type, nl.data(), nb, blocks.data());
-    } else {
-        const int    n_col_tiles = hex_round_up(ne1, 32) / 32;
-        const int    n_k_tiles   = ne0 / 32;
-        const size_t tile_size   = HTP_TENSOR_TILE_SIZE_IQ2_XS;
-        const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
-        const size_t row_size    = ggml_row_size(t->type, ne0);
-
-        std::vector<uint8_t> codes(ne0);
-        std::vector<float>   scales(ne0 / 16);
-
-        for (int64_t i23 = 0; i23 < t->ne[2] * t->ne[3]; i23++) {
-            const uint8_t * matrix_src = (const uint8_t *) t->data + i23 * matrix_size;
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const uint8_t   * tile  = matrix_src + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                    const uint8_t   * lo_pl = tile;
-                    const uint8_t   * hi_pl = tile + 256;
-                    const ggml_half * sc_pl = (const ggml_half *) (tile + 384);
-                    for (int lk = 0; lk < 32; lk++) {
-                        const int g   = lk >> 2;
-                        const int pos = row * 4 + (lk & 3);
-                        codes[kt * 32 + lk] = (uint8_t) (((lo_pl[(g >> 2) * 128 + pos] >> ((g & 3) * 2)) & 3) |
-                                                         (((hi_pl[pos] >> g) & 1) << 2));
-                    }
-                    for (int sub = 0; sub < 2; sub++) {
-                        scales[kt * 2 + sub] = GGML_FP16_TO_FP32(sc_pl[sub * 32 + row]);
-                    }
-                }
-                iq_lut3_encode_row(t->type, codes.data(), scales.data(), ne0, blocks.data() + (i23 * ne1 + r) * row_size);
-            }
-        }
+    if (size == 0) {
+        return;
     }
 
-    memcpy(data, blocks.data() + offset, size);
+    const size_t sb_bytes = ggml_type_size(t->type);
+    GGML_ASSERT(sb_bytes <= 128u);
+    const size_t ib0 = offset / sb_bytes;
+    const size_t ib1 = (offset + size + sb_bytes - 1) / sb_bytes;
+
+    alignas(8) uint8_t sb_buf[128];
+
+    if (t->type == GGML_TYPE_IQ3_XXS || t->type == GGML_TYPE_IQ3_S) {
+        for (size_t ib = ib0; ib < ib1; ++ib) {
+            block_iq4_nl nl[QK_K / QK4_NL];
+            unpack_q4_0_superblock_nl(t, ib, nl);
+            iq_lut4_from_iq4_nl(t->type, nl, 1, sb_buf);
+
+            const size_t blk_begin  = ib * sb_bytes;
+            const size_t copy_begin = (std::max)(blk_begin, offset);
+            const size_t copy_end   = (std::min)(blk_begin + sb_bytes, offset + size);
+            memcpy((uint8_t *) data + (copy_begin - offset),
+                   sb_buf + (copy_begin - blk_begin),
+                   copy_end - copy_begin);
+        }
+    } else {
+        const size_t sb_per_row   = (size_t) (t->ne[0] / QK_K);
+        const size_t sb_per_slice = (size_t) t->ne[1] * sb_per_row;
+        const size_t n_k_tiles    = (size_t) (t->ne[0] / 32);
+        const size_t n_col_tiles  = (size_t) (hex_round_up(t->ne[1], 32) / 32);
+        const size_t tile_size    = HTP_TENSOR_TILE_SIZE_IQ2_XS;
+        const size_t matrix_size  = n_col_tiles * n_k_tiles * tile_size;
+
+        uint8_t codes[QK_K];
+        float   scales[QK_K / 16];
+
+        for (size_t ib = ib0; ib < ib1; ++ib) {
+            const size_t slice    = ib / sb_per_slice;
+            const size_t in_slice = ib % sb_per_slice;
+            const size_t r        = in_slice / sb_per_row;
+            const size_t bk       = in_slice % sb_per_row;
+            const size_t ct       = r / 32;
+            const size_t row      = r % 32;
+
+            const uint8_t * tile_base = (const uint8_t *) t->data + slice * matrix_size +
+                                        (ct * n_k_tiles + bk * 8) * tile_size;
+            for (int sub_kt = 0; sub_kt < 8; ++sub_kt) {
+                const uint8_t   * tile  = tile_base + (size_t) sub_kt * tile_size;
+                const uint8_t   * lo_pl = tile;
+                const uint8_t   * hi_pl = tile + 256;
+                const ggml_half * sc_pl = (const ggml_half *) (tile + 384);
+                for (int lk = 0; lk < 32; ++lk) {
+                    const int g   = lk >> 2;
+                    const int pos = (int) row * 4 + (lk & 3);
+                    codes[sub_kt * 32 + lk] = (uint8_t) (((lo_pl[(g >> 2) * 128 + pos] >> ((g & 3) * 2)) & 3) |
+                                                         (((hi_pl[pos] >> g) & 1) << 2));
+                }
+                for (int sub = 0; sub < 2; ++sub) {
+                    scales[sub_kt * 2 + sub] = GGML_FP16_TO_FP32(sc_pl[sub * 32 + row]);
+                }
+            }
+            iq_lut3_encode_row(t->type, codes, scales, QK_K, sb_buf);
+
+            const size_t blk_begin  = ib * sb_bytes;
+            const size_t copy_begin = (std::max)(blk_begin, offset);
+            const size_t copy_end   = (std::min)(blk_begin + sb_bytes, offset + size);
+            memcpy((uint8_t *) data + (copy_begin - offset),
+                   sb_buf + (copy_begin - blk_begin),
+                   copy_end - copy_begin);
+        }
+    }
 }
 
 static void repack_tiled_nvfp4(void * data, const ggml_tensor * t, size_t offset, size_t size) {
