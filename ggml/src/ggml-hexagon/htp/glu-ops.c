@@ -745,22 +745,26 @@ static __attribute__((noinline)) void hvx_swiglu_f16_vec(HVX_Vector * restrict v
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
 #if __HVX_ARCH__ >= 81
-    _Pragma("clang loop unroll(disable)")
+    _Pragma("unroll(4)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector x   = vsrc0[i];
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f16(x);
+#if __HVX_ARCH__ >= 85
+        vdst[i]        = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x, sig), vsrc1[i]);
+#else
+        vdst[i]        = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x, sig), vsrc1[i]));
+#endif
+    }
 #else
     _Pragma("clang loop pipeline(disable) unroll(disable)")
-#endif
     for (uint32_t i = 0; i + 1 < nvec; i += 2) {
         HVX_Vector     x0   = vsrc0[i + 0];
         HVX_Vector     x1   = vsrc0[i + 1];
         HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(x0, x1);
-#if __HVX_ARCH__ >= 85
-        vdst[i + 0]         = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x0, Q6_V_lo_W(sigp)), vsrc1[i + 0]);
-        vdst[i + 1]         = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x1, Q6_V_hi_W(sigp)), vsrc1[i + 1]);
-#else
         vdst[i + 0]         = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x0, Q6_V_lo_W(sigp)), vsrc1[i + 0]));
         vdst[i + 1]         = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x1, Q6_V_hi_W(sigp)), vsrc1[i + 1]));
-#endif
     }
+#endif
 }
 
 static __attribute__((noinline)) void hvx_swiglu_f16_tail(HVX_Vector * restrict vdst,
@@ -791,6 +795,12 @@ static inline void hvx_swiglu_f16_aa(uint8_t * restrict dst, const uint8_t * res
     const uint32_t nloe = n % epv;
     uint32_t       i    = 0;
 
+#if __HVX_ARCH__ >= 81
+    if (nvec) {
+        hvx_swiglu_f16_vec(vdst, vsrc0, vsrc1, nvec);
+        i = nvec;
+    }
+#else
     if (nvec >= 2) {
         const uint32_t nvec2 = nvec & ~1u;
         hvx_swiglu_f16_vec(vdst, vsrc0, vsrc1, nvec2);
@@ -799,6 +809,8 @@ static inline void hvx_swiglu_f16_aa(uint8_t * restrict dst, const uint8_t * res
     if (i < nvec) {
         hvx_swiglu_f16_tail(vdst + i, vsrc0 + i, vsrc1 + i, epv);
     }
+#endif
+    (void) i;
     if (nloe) {
         hvx_swiglu_f16_tail(vdst + nvec, vsrc0 + nvec, vsrc1 + nvec, nloe);
     }
@@ -1084,11 +1096,14 @@ static __attribute__((noinline)) void hvx_sigglu_f16_vec(HVX_Vector * restrict v
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
 #if __HVX_ARCH__ >= 81
-    _Pragma("clang loop unroll(disable)")
-    for (uint32_t i = 0; i + 1 < nvec; i += 2) {
-        HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(vsrc0[i + 0], vsrc0[i + 1]);
-        vdst[i + 0]         = hvx_vec_mul_f16_f16(Q6_V_lo_W(sigp), vsrc1[i + 0]);
-        vdst[i + 1]         = hvx_vec_mul_f16_f16(Q6_V_hi_W(sigp), vsrc1[i + 1]);
+    _Pragma("unroll(4)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f16(vsrc0[i]);
+#if __HVX_ARCH__ >= 85
+        vdst[i]        = Q6_Vhf_vmpy_VhfVhf(sig, vsrc1[i]);
+#else
+        vdst[i]        = hvx_vec_mul_f16_f16(sig, vsrc1[i]);
+#endif
     }
 #else
     for (uint32_t i = 0; i + 2 < nvec; i += 3) {
@@ -1126,10 +1141,9 @@ static inline void hvx_sigglu_f16_aa(uint8_t * restrict dst, const uint8_t * res
     uint32_t       i    = 0;
 
 #if __HVX_ARCH__ >= 81
-    if (nvec >= 2) {
-        const uint32_t nvec2 = nvec & ~1u;
-        hvx_sigglu_f16_vec(vdst, vsrc0, vsrc1, nvec2);
-        i = nvec2;
+    if (nvec) {
+        hvx_sigglu_f16_vec(vdst, vsrc0, vsrc1, nvec);
+        i = nvec;
     }
 #else
     if (nvec >= 3) {

@@ -3051,14 +3051,12 @@ static __attribute__((noinline)) void hvx_gelu_f32_aa(uint8_t * restrict dst, co
 }
 
 static inline HVX_Vector hvx_vec_gelu_f16(HVX_Vector x) {
-    const HVX_Vector v_coef_a        = hvx_vec_splat_f16(0.044715f);
-    const HVX_Vector v_two_sqrt_2_pi = hvx_vec_splat_f16(1.5957691216057308f);
-    const HVX_Vector v_one           = hvx_vec_splat_f16(1.0f);
-
-    HVX_Vector x2   = hvx_vec_mul_f16_f16(x, x);
-    HVX_Vector coef = hvx_vec_add_f16_f16(hvx_vec_mul_f16_f16(x2, v_coef_a), v_one);
-    HVX_Vector y2   = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x, coef), v_two_sqrt_2_pi);
-    return hvx_vec_mul_f16_f16(x, hvx_vec_fast_sigmoid_f16(y2));
+    HVX_Vector sig = hvx_vec_fast_sigmoid_f16(hvx_glu_geglu_arg_f16(x));
+#if __HVX_ARCH__ >= 85
+    return Q6_Vhf_vmpy_VhfVhf(x, sig);
+#else
+    return hvx_vec_mul_f16_f16(x, sig);
+#endif
 }
 
 static inline void hvx_gelu_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
@@ -3067,9 +3065,22 @@ static inline void hvx_gelu_f16_aa(uint8_t * restrict dst, const uint8_t * restr
 
     const uint32_t nvec = n / VLEN_FP16;
     const uint32_t nloe = n % VLEN_FP16;
+    uint32_t       i    = 0;
 
-    _Pragma("unroll(2)")
-    for (uint32_t i = 0; i < nvec; i++) {
+    _Pragma("clang loop unroll(disable)")
+    for (; i + 1 < nvec; i += 2) {
+        HVX_Vector     x0 = vsrc[i + 0];
+        HVX_Vector     x1 = vsrc[i + 1];
+        HVX_VectorPair sp = hvx_vec_fast_sigmoid_f16_pair(hvx_glu_geglu_arg_f16(x0), hvx_glu_geglu_arg_f16(x1));
+#if __HVX_ARCH__ >= 85
+        vdst[i + 0] = Q6_Vhf_vmpy_VhfVhf(x0, Q6_V_lo_W(sp));
+        vdst[i + 1] = Q6_Vhf_vmpy_VhfVhf(x1, Q6_V_hi_W(sp));
+#else
+        vdst[i + 0] = hvx_vec_mul_f16_f16(x0, Q6_V_lo_W(sp));
+        vdst[i + 1] = hvx_vec_mul_f16_f16(x1, Q6_V_hi_W(sp));
+#endif
+    }
+    if (i < nvec) {
         vdst[i] = hvx_vec_gelu_f16(vsrc[i]);
     }
     if (nloe) {
