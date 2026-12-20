@@ -22,11 +22,16 @@
 #endif
 
 static inline uint32_t hex_ceil_pow2(uint32_t x) {
-    if (x <= 1) { return 1; }
+    if (x <= 1u) { return 1u; }
+#if defined(__GNUC__) || defined(__clang__)
+    if (x > 0x80000000u) { return 0u; }
+    return 1u << (32 - __builtin_clz(x - 1u));
+#else
     int p = 2;
     x--;
     while (x >>= 1) { p <<= 1; }
     return p;
+#endif
 }
 
 static inline size_t hmx_ceil_div(size_t num, size_t den) {
@@ -70,24 +75,52 @@ static inline void hex_swap_ptr(void ** p1, void ** p2) {
 }
 
 static inline bool hex_mul_overflow(size_t a, size_t b, size_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, out);
+#else
     if (a != 0 && b > SIZE_MAX / a) return true;
     *out = a * b;
     return false;
+#endif
 }
 
 static inline bool hex_add_overflow(size_t a, size_t b, size_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, out);
+#else
     if (a > SIZE_MAX - b) return true;
     *out = a + b;
     return false;
+#endif
 }
 
 static inline uint32_t hex_gcd_u32(uint32_t a, uint32_t b) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (a == 0u) return b;
+    if (b == 0u) return a;
+    const unsigned int az = (unsigned int) __builtin_ctz(a);
+    const unsigned int bz = (unsigned int) __builtin_ctz(b);
+    const unsigned int shift = az < bz ? az : bz;
+    a >>= az;
+    b >>= bz;
+    while (a != b) {
+        if (a > b) {
+            a -= b;
+            a >>= __builtin_ctz(a);
+        } else {
+            b -= a;
+            b >>= __builtin_ctz(b);
+        }
+    }
+    return a << shift;
+#else
     while (b != 0) {
         uint32_t t = b;
         b = a % b;
         a = t;
     }
     return a;
+#endif
 }
 
 #endif // HEX_COMMON_H
