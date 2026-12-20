@@ -81,11 +81,21 @@ static inline void lid_prep_push_step(dma_queue * dma_q, const struct htp_lid_co
 }
 
 static inline void lid_splat_q_row(HVX_Vector * restrict q_sp, const HVX_Vector * restrict qv, uint32_t D) {
+    // stage each VTCM vector into L1D so scalar loads + vsplat avoid per-element vror/vdelta
+    uint16_t l1d[VLEN_FP16] __attribute__((aligned(VLEN)));
     for (uint32_t d0 = 0; d0 < D; d0 += VLEN_FP16) {
-        const HVX_Vector v  = qv[d0 / VLEN_FP16];
-        const uint32_t   nd = MIN(VLEN_FP16, D - d0);
-        for (uint32_t j = 0; j < nd; ++j) {
-            *q_sp++ = hvx_vec_repl_f16(Q6_V_vror_VR(v, j * SIZEOF_FP16));
+        *(HVX_Vector *) l1d = qv[d0 / VLEN_FP16];
+        const uint32_t   nd  = MIN(VLEN_FP16, D - d0);
+        const uint32_t * p32 = (const uint32_t *) l1d;
+        uint32_t j = 0;
+        for (; j + 2 <= nd; j += 2) {
+            const uint32_t w = p32[j >> 1];
+            q_sp[0] = Q6_Vh_vsplat_R((int32_t) w);
+            q_sp[1] = Q6_Vh_vsplat_R((int32_t) (w >> 16));
+            q_sp += 2;
+        }
+        if (j < nd) {
+            *q_sp++ = Q6_Vh_vsplat_R((int32_t) l1d[j]);
         }
     }
 }
@@ -108,16 +118,33 @@ static void lid_prep_q_f16(HVX_Vector * restrict q_sp, const uint8_t * restrict 
 
 static void lid_prep_w_f32(HVX_Vector * restrict w_dst, const uint8_t * restrict ws, uint32_t ha, uint32_t hb) {
     const HVX_Vector * restrict wv = (const HVX_Vector *) ws;
-    for (uint32_t h = ha; h < hb; ++h) {
-        w_dst[h] = hvx_vec_repl4(Q6_V_vror_VR(wv[h / VLEN_FP32], (h % VLEN_FP32) * SIZEOF_FP32));
+    uint32_t l1d[VLEN_FP32] __attribute__((aligned(VLEN)));
+    uint32_t h = ha;
+    while (h < hb) {
+        const uint32_t blk  = h / VLEN_FP32;
+        const uint32_t end  = MIN((blk + 1) * VLEN_FP32, hb);
+        const uint32_t base = blk * VLEN_FP32;
+        *(HVX_Vector *) l1d = wv[blk];
+        for (; h < end; ++h) {
+            w_dst[h] = Q6_V_vsplat_R((int32_t) l1d[h - base]);
+        }
     }
 }
 
 static void lid_prep_w_f16(HVX_Vector * restrict w_dst, const uint8_t * restrict ws, uint32_t ha, uint32_t hb) {
     const HVX_Vector * restrict wv = (const HVX_Vector *) ws;
-    for (uint32_t h = ha; h < hb; ++h) {
-        const HVX_Vector vh = hvx_vec_repl_f16(Q6_V_vror_VR(wv[h / VLEN_FP16], (h % VLEN_FP16) * SIZEOF_FP16));
-        w_dst[h] = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(vh));
+    uint32_t l1d[VLEN_FP16] __attribute__((aligned(VLEN)));
+    uint32_t h = ha;
+    while (h < hb) {
+        const uint32_t       blk  = h / VLEN_FP16;
+        const uint32_t       end  = MIN((blk + 1) * VLEN_FP16, hb);
+        const uint32_t       base = blk * VLEN_FP16;
+        const HVX_VectorPair p    = hvx_vec_f16_to_f32(wv[blk]);
+        ((HVX_Vector *) l1d)[0]   = Q6_V_lo_W(p);
+        ((HVX_Vector *) l1d)[1]   = Q6_V_hi_W(p);
+        for (; h < end; ++h) {
+            w_dst[h] = Q6_V_vsplat_R((int32_t) l1d[h - base]);
+        }
     }
 }
 
