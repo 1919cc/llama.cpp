@@ -472,4 +472,35 @@ endif()
 if (GGML_HEXAGON)
     llama_build_and_test(test-hexagon-ext-npu.cpp ../ggml/src/ggml-hexagon/htp-ext-npu.cpp ../ggml/src/ggml-hexagon/htp-transport.cpp LABEL "main behavior backend" LINK ggml)
     target_include_directories(test-hexagon-ext-npu PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src/ggml-hexagon)
+
+    set(HEXAGON_UNIT_TESTS
+        test-arm-i8mm-ternary
+        test-bitcos-ternary
+        test-hexagon-ext-dops
+        test-hexagon-ext-echo-moe
+        test-hexagon-ext-elastic-mesh
+        test-hexagon-ext-hybrid-state
+        test-hexagon-ext-kv-codec
+        test-hexagon-ext-kv-radix
+        test-hexagon-ext-moe-stream
+        test-hexagon-ext-power-pareto
+        test-hexagon-ext-slo-sched
+        test-hexagon-ext-spec-kv
+        test-hexagon-ext-spec-mtp
+        test-hvx-bitcos-ternary
+        test-hvx-dq-ternary-bridge
+        test-hvx-gdn-leapquant
+        test-hvx-kv-2bit
+        test-hvx-ptq1-hmx
+        test-hvx-q2-vlut
+        test-hvx-ternary-vlut
+        test-ternary-reglut
+    )
+    foreach(HEX_TEST ${HEXAGON_UNIT_TESTS})
+        llama_build_and_test(${HEX_TEST}.cpp LABEL "main behavior backend" LINK ggml)
+        target_include_directories(${HEX_TEST} PRIVATE
+            ${CMAKE_SOURCE_DIR}
+            ${CMAKE_SOURCE_DIR}/ggml/src/ggml-hexagon
+            ${CMAKE_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+    endforeach()
 endif()
