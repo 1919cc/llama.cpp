@@ -16,11 +16,121 @@
 #define HTP_POOL_MAX 0
 #define HTP_POOL_AVG 1
 
+static __attribute__((noinline)) void pool_plane_hvx_max_k2(
+    const float * src, float * dst, const struct htp_pool_2d_kernel_params * p) {
+    const HVX_Vector seed = hvx_vec_splat_f32(-FLT_MAX);
+    if (p->kernel_y == 2) {
+        for (uint32_t oy = 0; oy < p->dst_y; ++oy) {
+            const float * row0 = src + (oy * 2 + 0) * p->src_x;
+            const float * row1 = src + (oy * 2 + 1) * p->src_x;
+            float * drow = dst + oy * p->dst_x;
+            uint32_t ox = 0;
+            for (; ox + 2 * VLEN_FP32 <= p->dst_x; ox += 2 * VLEN_FP32) {
+                const HVX_VectorPair d00 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row0 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row0 + ox * 2), -4);
+                const HVX_VectorPair d10 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row1 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row1 + ox * 2), -4);
+                const HVX_VectorPair d01 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row0 + ox * 2 + 3 * VLEN_FP32), *(const HVX_UVector *) (row0 + ox * 2 + 2 * VLEN_FP32), -4);
+                const HVX_VectorPair d11 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row1 + ox * 2 + 3 * VLEN_FP32), *(const HVX_UVector *) (row1 + ox * 2 + 2 * VLEN_FP32), -4);
+                *(HVX_UVector *) (drow + ox) = Q6_Vsf_vmax_VsfVsf(
+                    Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d00), Q6_V_hi_W(d00)),
+                    Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d10), Q6_V_hi_W(d10)));
+                *(HVX_UVector *) (drow + ox + VLEN_FP32) = Q6_Vsf_vmax_VsfVsf(
+                    Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d01), Q6_V_hi_W(d01)),
+                    Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d11), Q6_V_hi_W(d11)));
+            }
+            for (; ox < p->dst_x; ox += VLEN_FP32) {
+                const uint32_t rem = p->dst_x - ox;
+                const uint32_t nbytes = (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN;
+                const HVX_VectorPair d0 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row0 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row0 + ox * 2), -4);
+                const HVX_VectorPair d1 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row1 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row1 + ox * 2), -4);
+                const HVX_Vector m = Q6_Vsf_vmax_VsfVsf(
+                    Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d0), Q6_V_hi_W(d0)),
+                    Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d1), Q6_V_hi_W(d1)));
+                hvx_vec_store_u(drow + ox, nbytes, m);
+            }
+        }
+        return;
+    }
+    for (uint32_t oy = 0; oy < p->dst_y; ++oy) {
+        const uint32_t sy = oy * p->kernel_y;
+        for (uint32_t ox = 0; ox < p->dst_x; ox += VLEN_FP32) {
+            const uint32_t rem = p->dst_x - ox;
+            const uint32_t nbytes = (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN;
+            HVX_Vector acc = seed;
+            for (uint32_t ky = 0; ky < p->kernel_y; ++ky) {
+                const float * row = src + (sy + ky) * p->src_x;
+                const HVX_VectorPair d = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row + ox * 2), -4);
+                acc = Q6_Vsf_vmax_VsfVsf(acc, Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(d), Q6_V_hi_W(d)));
+            }
+            hvx_vec_store_u(dst + oy * p->dst_x + ox, nbytes, acc);
+        }
+    }
+}
+
+static __attribute__((noinline)) void pool_plane_hvx_avg_k2(
+    const float * src, float * dst, const struct htp_pool_2d_kernel_params * p) {
+    const HVX_Vector v_scale_qf = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(p->inv_kernel_area), Q6_V_vzero());
+    if (p->kernel_y == 2) {
+        for (uint32_t oy = 0; oy < p->dst_y; ++oy) {
+            const float * row0 = src + (oy * 2 + 0) * p->src_x;
+            const float * row1 = src + (oy * 2 + 1) * p->src_x;
+            float * drow = dst + oy * p->dst_x;
+            uint32_t ox = 0;
+            for (; ox + 2 * VLEN_FP32 <= p->dst_x; ox += 2 * VLEN_FP32) {
+                const HVX_VectorPair d00 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row0 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row0 + ox * 2), -4);
+                const HVX_VectorPair d10 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row1 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row1 + ox * 2), -4);
+                const HVX_VectorPair d01 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row0 + ox * 2 + 3 * VLEN_FP32), *(const HVX_UVector *) (row0 + ox * 2 + 2 * VLEN_FP32), -4);
+                const HVX_VectorPair d11 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row1 + ox * 2 + 3 * VLEN_FP32), *(const HVX_UVector *) (row1 + ox * 2 + 2 * VLEN_FP32), -4);
+                const HVX_Vector s0 = Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(d00), Q6_V_hi_W(d00)),
+                    Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(d10), Q6_V_hi_W(d10)));
+                const HVX_Vector s1 = Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(d01), Q6_V_hi_W(d01)),
+                    Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(d11), Q6_V_hi_W(d11)));
+                *(HVX_UVector *) (drow + ox) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(s0, v_scale_qf));
+                *(HVX_UVector *) (drow + ox + VLEN_FP32) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(s1, v_scale_qf));
+            }
+            for (; ox < p->dst_x; ox += VLEN_FP32) {
+                const uint32_t rem = p->dst_x - ox;
+                const uint32_t nbytes = (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN;
+                const HVX_VectorPair d0 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row0 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row0 + ox * 2), -4);
+                const HVX_VectorPair d1 = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row1 + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row1 + ox * 2), -4);
+                const HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(d0), Q6_V_hi_W(d0)),
+                    Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(d1), Q6_V_hi_W(d1)));
+                hvx_vec_store_u(drow + ox, nbytes, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(s, v_scale_qf)));
+            }
+        }
+        return;
+    }
+    for (uint32_t oy = 0; oy < p->dst_y; ++oy) {
+        const uint32_t sy = oy * p->kernel_y;
+        for (uint32_t ox = 0; ox < p->dst_x; ox += VLEN_FP32) {
+            const uint32_t rem = p->dst_x - ox;
+            const uint32_t nbytes = (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN;
+            HVX_Vector acc = Q6_V_vzero();
+            for (uint32_t ky = 0; ky < p->kernel_y; ++ky) {
+                const float * row = src + (sy + ky) * p->src_x;
+                const HVX_VectorPair d = Q6_W_vdeal_VVR(*(const HVX_UVector *) (row + ox * 2 + VLEN_FP32), *(const HVX_UVector *) (row + ox * 2), -4);
+                acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(d), Q6_V_hi_W(d)));
+            }
+            hvx_vec_store_u(dst + oy * p->dst_x + ox, nbytes, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(acc, v_scale_qf)));
+        }
+    }
+}
+
 // Fast path: exact non-overlapping tiling (stride == kernel, no padding), kernel_x in {1,2}.
 // Every window is guaranteed fully in-bounds, so this never needs boundary clamping.
 static void pool_plane_hvx(
     const float * src, float * dst, const struct htp_pool_2d_kernel_params * p) {
     const bool is_max = (p->pool_op == HTP_POOL_MAX);
+    if (p->kernel_x == 2) {
+        if (is_max) {
+            pool_plane_hvx_max_k2(src, dst, p);
+        } else {
+            pool_plane_hvx_avg_k2(src, dst, p);
+        }
+        return;
+    }
     const HVX_Vector scale = hvx_vec_splat_f32(p->inv_kernel_area);
     const HVX_Vector seed  = is_max ? hvx_vec_splat_f32(-FLT_MAX) : Q6_V_vsplat_R(0);
 
@@ -32,18 +142,8 @@ static void pool_plane_hvx(
             HVX_Vector acc = seed;
             for (uint32_t ky = 0; ky < p->kernel_y; ++ky) {
                 const float * row = src + (sy + ky) * p->src_x;
-                if (p->kernel_x == 2) {
-                    const HVX_Vector v0 = *(const HVX_UVector *) (row + ox * 2);
-                    const HVX_Vector v1 = *(const HVX_UVector *) (row + ox * 2 + VLEN_FP32);
-                    const HVX_VectorPair deinterleaved = Q6_W_vdeal_VVR(v1, v0, -4);
-                    const HVX_Vector lo = Q6_V_lo_W(deinterleaved);
-                    const HVX_Vector hi = Q6_V_hi_W(deinterleaved);
-                    acc = is_max ? Q6_Vsf_vmax_VsfVsf(acc, Q6_Vsf_vmax_VsfVsf(lo, hi))
-                                 : hvx_vec_add_f32_f32(acc, hvx_vec_add_f32_f32(lo, hi));
-                } else if (p->kernel_x == 1) {
-                    const HVX_Vector v = *(const HVX_UVector *) (row + ox);
-                    acc = is_max ? Q6_Vsf_vmax_VsfVsf(acc, v) : hvx_vec_add_f32_f32(acc, v);
-                }
+                const HVX_Vector v = *(const HVX_UVector *) (row + ox);
+                acc = is_max ? Q6_Vsf_vmax_VsfVsf(acc, v) : hvx_vec_add_f32_f32(acc, v);
             }
             hvx_vec_store_u(dst + oy * p->dst_x + ox, nbytes, is_max ? acc : hvx_vec_mul_f32_f32(acc, scale));
         }
