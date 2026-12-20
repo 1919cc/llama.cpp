@@ -1098,9 +1098,15 @@ void htp_pack_tensor_lowered_f16(struct ggml_tensor * t, const void * src, size_
     if ((uintptr_t) src % alignof(float) == 0) {
         ggml_fp32_to_fp16_row((const float *) src, dst, n);
     } else {
-        std::vector<float> tmp((size_t) n);
-        memcpy(tmp.data(), src, size);
-        ggml_fp32_to_fp16_row(tmp.data(), dst, n);
+        float tmp[256];
+        const uint8_t * sp = (const uint8_t *) src;
+        int64_t done = 0;
+        while (done < n) {
+            const int64_t chunk = std::min<int64_t>(n - done, 256);
+            memcpy(tmp, sp + (size_t) done * sizeof(float), (size_t) chunk * sizeof(float));
+            ggml_fp32_to_fp16_row(tmp, dst + done, chunk);
+            done += chunk;
+        }
     }
 }
 
@@ -1117,9 +1123,15 @@ void htp_unpack_tensor_lowered_f16(void * dst, const struct ggml_tensor * t, siz
     if ((uintptr_t) dst % alignof(float) == 0) {
         ggml_fp16_to_fp32_row(src, (float *) dst, n);
     } else {
-        std::vector<float> tmp((size_t) n);
-        ggml_fp16_to_fp32_row(src, tmp.data(), n);
-        memcpy(dst, tmp.data(), size);
+        float tmp[256];
+        uint8_t * dp = (uint8_t *) dst;
+        int64_t done = 0;
+        while (done < n) {
+            const int64_t chunk = std::min<int64_t>(n - done, 256);
+            ggml_fp16_to_fp32_row(src + done, tmp, chunk);
+            memcpy(dp + (size_t) done * sizeof(float), tmp, (size_t) chunk * sizeof(float));
+            done += chunk;
+        }
     }
 }
 
@@ -1284,19 +1296,42 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
     std::vector<saved_node> touched;
 
     // Rolled-back transactions re-solve the same nodes under the same lowering state many times.
-    // A solve depends only on the node, the flags of the tensors it can observe and its current
-    // kernel params, so memoize on those. The first solve of a node skips the memo entirely.
-    struct solve_memo_entry {
-        std::vector<uint32_t> flags;
-        int32_t               kp_in[HTP_OP_MAX_KERN_PARAMS];
-        int32_t               kp_out[HTP_OP_MAX_KERN_PARAMS];
-        bool                  ok;
+    // Only HTP_TENSOR_LOWERED_F16 mutates inside htp_lower_graph, so pack <= 64 dep flags into a
+    // single uint64_t bitmask and keep all deps/entries in flat pools to avoid per-entry heap allocs.
+    struct dep_span {
+        uint32_t off;
+        uint32_t cnt;
     };
 
-    std::vector<std::vector<const ggml_tensor *>> memo_deps(nodes.size());
-    std::vector<std::vector<solve_memo_entry>>    memo(nodes.size());
-    std::vector<uint8_t>                          memo_state(nodes.size(), 0); // 0: unsolved, 1: solved once, 2: memo active
-    std::vector<uint32_t>                         memo_key;
+    struct solve_memo_entry {
+        uint64_t f16_mask; // exact bitmask when dep_cnt <= 64, 64-bit hash of flag_pool slice otherwise
+        uint32_t kp_hash;
+        uint32_t flag_off; // offset in flag_pool when dep_cnt > 64
+        int      next;
+        int32_t  kp_in[HTP_OP_MAX_KERN_PARAMS];
+        int32_t  kp_out[HTP_OP_MAX_KERN_PARAMS];
+        bool     ok;
+    };
+
+    std::vector<const ggml_tensor *> dep_pool;
+    dep_pool.reserve(nodes.size() * 6);
+    std::vector<dep_span>            dep_spans(nodes.size(), { 0u, 0u });
+    std::vector<uint32_t>            flag_pool;
+    std::vector<solve_memo_entry>    memo_pool;
+    memo_pool.reserve(nodes.size() * 2);
+    std::vector<int>                 memo_head(nodes.size(), -1);
+    std::vector<uint8_t>             memo_state(nodes.size(), 0); // 0: unsolved, 1: solved once, 2: memo active
+    std::vector<const ggml_tensor *> tmp_deps;
+    std::vector<uint32_t>            memo_key;
+
+    auto hash_kp = [](const int32_t kp[HTP_OP_MAX_KERN_PARAMS]) -> uint32_t {
+        uint32_t h = 2166136261u;
+        for (int i = 0; i < HTP_OP_MAX_KERN_PARAMS; ++i) {
+            h ^= (uint32_t) kp[i];
+            h *= 16777619u;
+        }
+        return h;
+    };
 
     auto solve_node = [&](size_t idx) -> bool {
         htp_opnode & node = nodes[idx];
@@ -1304,12 +1339,12 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
             memo_state[idx] = 1;
             return htp_lower_inplace_types_ok(node) && htp_kparams_solve(sess, node);
         }
-        auto & deps = memo_deps[idx];
         if (memo_state[idx] == 1) {
+            tmp_deps.clear();
             auto add_dep = [&](const ggml_tensor * t) {
                 if (t) {
-                    deps.push_back(t);
-                    deps.push_back(htp_tensor_root(t));
+                    tmp_deps.push_back(t);
+                    tmp_deps.push_back(htp_tensor_root(t));
                 }
             };
             auto add_op = [&](const ggml_tensor * t) {
@@ -1330,17 +1365,45 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
             for (const ggml_tensor * t : node.fused) {
                 add_op(t);
             }
-            std::sort(deps.begin(), deps.end());
-            deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+            std::sort(tmp_deps.begin(), tmp_deps.end());
+            tmp_deps.erase(std::unique(tmp_deps.begin(), tmp_deps.end()), tmp_deps.end());
+            dep_spans[idx] = { (uint32_t) dep_pool.size(), (uint32_t) tmp_deps.size() };
+            dep_pool.insert(dep_pool.end(), tmp_deps.begin(), tmp_deps.end());
             memo_state[idx] = 2;
         }
 
-        memo_key.clear();
-        for (const ggml_tensor * t : deps) {
-            memo_key.push_back(ggml_hexagon_tensor_get_flags(t));
+        const dep_span span = dep_spans[idx];
+        const ggml_tensor * const * dep_ptr = span.cnt ? &dep_pool[span.off] : nullptr;
+        uint64_t f16_mask = 0;
+        const bool inline_flags = (span.cnt <= 64u);
+        if (inline_flags) {
+            for (uint32_t i = 0; i < span.cnt; ++i) {
+                if (ggml_hexagon_tensor_is_lowered_f16(dep_ptr[i])) {
+                    f16_mask |= (1ull << i);
+                }
+            }
+        } else {
+            memo_key.resize(span.cnt);
+            uint64_t fh = 14695981039346656037ull;
+            for (uint32_t i = 0; i < span.cnt; ++i) {
+                const uint32_t fl = ggml_hexagon_tensor_get_flags(dep_ptr[i]);
+                memo_key[i] = fl;
+                fh ^= (uint64_t) fl;
+                fh *= 1099511628211ull;
+            }
+            f16_mask = fh;
         }
-        for (const solve_memo_entry & e : memo[idx]) {
-            if (e.flags == memo_key && memcmp(e.kp_in, node.kernel_params, sizeof(e.kp_in)) == 0) {
+
+        const uint32_t kp_hash = hash_kp(node.kernel_params);
+        for (int mi = memo_head[idx]; mi >= 0; mi = memo_pool[mi].next) {
+            const solve_memo_entry & e = memo_pool[mi];
+            if (e.f16_mask != f16_mask || e.kp_hash != kp_hash) {
+                continue;
+            }
+            if (!inline_flags && memcmp(&flag_pool[e.flag_off], memo_key.data(), span.cnt * sizeof(uint32_t)) != 0) {
+                continue;
+            }
+            if (memcmp(e.kp_in, node.kernel_params, sizeof(e.kp_in)) == 0) {
                 if (e.ok) {
                     memcpy(node.kernel_params, e.kp_out, sizeof(e.kp_out));
                 }
@@ -1349,12 +1412,20 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         }
 
         solve_memo_entry e;
-        e.flags = memo_key;
+        e.f16_mask = f16_mask;
+        e.kp_hash  = kp_hash;
+        e.flag_off = 0u;
+        e.next     = memo_head[idx];
+        if (!inline_flags) {
+            e.flag_off = (uint32_t) flag_pool.size();
+            flag_pool.insert(flag_pool.end(), memo_key.begin(), memo_key.end());
+        }
         memcpy(e.kp_in, node.kernel_params, sizeof(e.kp_in));
         e.ok = htp_lower_inplace_types_ok(node) && htp_kparams_solve(sess, node);
         memcpy(e.kp_out, node.kernel_params, sizeof(e.kp_out));
         const bool ok = e.ok;
-        memo[idx].push_back(std::move(e));
+        memo_head[idx] = (int) memo_pool.size();
+        memo_pool.push_back(e);
         return ok;
     };
 
