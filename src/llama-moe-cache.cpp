@@ -81,6 +81,10 @@ struct moe_cache_lru {
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+    std::vector<int32_t> miss_idx;    // [n_expert] index in misses[0..n_c), or -1
+    std::vector<int32_t> miss_head;   // [n_c] head of per-miss token list
+    std::vector<int32_t> tok_next;    // linked list next indices for per-miss tokens
+    std::vector<int32_t> tok_id;      // token index for each miss occurrence
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
@@ -316,31 +320,47 @@ struct moe_cache_lru {
             });
             GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
             token_zero.assign(n_tokens, 0);
-            size_t n_keep = n_c;
-            for (size_t i = 0; i < n_keep; ) {
-                const int32_t e = misses[i];
-                uint64_t used = 0;
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            used |= token_zero[it];
-                        }
+            miss_idx.assign(n_expert, -1);
+            for (size_t i = 0; i < n_c; ++i) {
+                miss_idx[misses[i]] = (int32_t) i;
+            }
+            miss_head.assign(n_c, -1);
+            tok_next.clear();
+            tok_id.clear();
+            for (int64_t it = 0; it < n_tokens; ++it) {
+                const int32_t * row = ids + it*n_used;
+                for (int32_t k = 0; k < n_used; ++k) {
+                    const int32_t mi = miss_idx[row[k]];
+                    if (mi >= 0) {
+                        tok_next.push_back(miss_head[mi]);
+                        tok_id.push_back((int32_t) it);
+                        miss_head[mi] = (int32_t) tok_id.size() - 1;
                     }
                 }
+            }
+            size_t n_keep = n_c;
+            for (size_t i = 0; i < n_keep; ) {
+                const int32_t e  = misses[i];
+                const int32_t mi = miss_idx[e];
+                uint64_t used = 0;
+                for (int32_t p = miss_head[mi]; p >= 0; p = tok_next[p]) {
+                    used |= token_zero[tok_id[p]];
+                }
+#if defined(__GNUC__) || defined(__clang__)
+                const int32_t z = (~used == 0ull) ? 64 : __builtin_ctzll(~used);
+#else
                 int32_t z = 0;
                 while (z < 64 && (used >> z & 1)) {
                     z++;
                 }
+#endif
                 if (z >= n_zero) {
                     std::swap(misses[i], misses[--n_keep]);
                     continue;
                 }
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            token_zero[it] |= 1ull << z;
-                        }
-                    }
+                const uint64_t bit = 1ull << z;
+                for (int32_t p = miss_head[mi]; p >= 0; p = tok_next[p]) {
+                    token_zero[tok_id[p]] |= bit;
                 }
                 slots[e] = n_slots + z;
                 cpu.push_back({ e, n_slots + z });
