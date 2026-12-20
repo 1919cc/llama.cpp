@@ -141,6 +141,49 @@ static void dsv4_hc_unpack_f16_0_128(uint8_t * p) {
 
 #define DSV4_HC_LOAD1_f16s(v, ptr) DSV4_HC_LOAD1_f16(v, ptr)
 
+#define DSV4_HC_STORE2_QF32_f32(ptr, lo, hi)                    \
+    do {                                                        \
+        *(HVX_Vector *) (ptr)          = Q6_Vsf_equals_Vqf32(lo); \
+        *(HVX_Vector *) ((ptr) + VLEN) = Q6_Vsf_equals_Vqf32(hi); \
+    } while (0)
+
+#define DSV4_HC_STORE2_QF32_f16(ptr, lo, hi)                                               \
+    do {                                                                                   \
+        *(HVX_Vector *) (ptr) = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV((hi), (lo)))); \
+    } while (0)
+
+#define DSV4_HC_STORE2_QF32_f16s(ptr, lo, hi)                                    \
+    do {                                                                         \
+        *(HVX_Vector *) (ptr) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV((hi), (lo))); \
+    } while (0)
+
+#define DSV4_HC_STORE2_TAIL_QF32_f16s(ptr, lo, hi, has_hi)                       \
+    do {                                                                         \
+        (void) (has_hi);                                                         \
+        *(HVX_Vector *) (ptr) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV((hi), (lo))); \
+    } while (0)
+
+#define DSV4_HC_STORE2_TAIL_QF32_f32s(ptr, lo, hi, has_hi)                                            \
+    do {                                                                                              \
+        const HVX_VectorPair _p = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(hi), Q6_Vsf_equals_Vqf32(lo), -4); \
+        *(HVX_Vector *) (ptr) = Q6_V_lo_W(_p);                                                        \
+        if (has_hi) {                                                                                 \
+            *(HVX_Vector *) ((ptr) + VLEN) = Q6_V_hi_W(_p);                                           \
+        }                                                                                             \
+    } while (0)
+
+#define DSV4_HC_STORE1_QF32_f32(ptr, v)                   \
+    do {                                                  \
+        *(HVX_Vector *) (ptr) = Q6_Vsf_equals_Vqf32(v);   \
+    } while (0)
+
+#define DSV4_HC_STORE1_QF32_f16(ptr, v)                                                    \
+    do {                                                                                   \
+        *(HVX_Vector *) (ptr) = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV((v), (v)))); \
+    } while (0)
+
+#define DSV4_HC_STORE1_QF32_f16s(ptr, v) DSV4_HC_STORE1_QF32_f16(ptr, v)
+
 #define DSV4_HC_STORE1_f32(ptr, v)                   \
     do {                                             \
         *(HVX_Vector *) (ptr) = (v);                 \
@@ -264,32 +307,32 @@ static __attribute__((noinline)) void dsv4_hc_pre_plain_block_##SUFFIX(         
         const uint8_t * xb = x_spad + c * (X_CB);                                       \
         HVX_Vector x0, x1;                                                              \
         DSV4_HC_LOAD2_##TX(x0, x1, xb);                                                 \
-        HVX_Vector acc0 = hvx_vec_mul_f32_f32(x0, w0);                                  \
-        HVX_Vector acc1 = hvx_vec_mul_f32_f32(x1, w0);                                  \
+        HVX_Vector acc0 = Q6_Vqf32_vmpy_VsfVsf(x0, w0);                                 \
+        HVX_Vector acc1 = Q6_Vqf32_vmpy_VsfVsf(x1, w0);                                 \
         DSV4_HC_LOAD2_##TX(x0, x1, xb + row_stride);                                    \
-        acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(x0, w1));                  \
-        acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(x1, w1));                  \
+        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(x0, w1));            \
+        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(x1, w1));            \
         DSV4_HC_LOAD2_##TX(x0, x1, xb + 2 * row_stride);                                \
-        acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(x0, w2));                  \
-        acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(x1, w2));                  \
+        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(x0, w2));            \
+        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(x1, w2));            \
         DSV4_HC_LOAD2_##TX(x0, x1, xb + 3 * row_stride);                                \
-        acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(x0, w3));                  \
-        acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(x1, w3));                  \
-        DSV4_HC_STORE2_##TDST(d_spad + c * (D_CB), acc0, acc1);                         \
+        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(x0, w3));            \
+        acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(x1, w3));            \
+        DSV4_HC_STORE2_QF32_##TDST(d_spad + c * (D_CB), acc0, acc1);                    \
     }                                                                                   \
     if (count & 1u) {                                                                   \
         const uint32_t c = count - 1u;                                                  \
         const uint8_t * xb = x_spad + c * (X_CB);                                       \
         HVX_Vector x0;                                                                  \
         DSV4_HC_LOAD1_##TX(x0, xb);                                                     \
-        HVX_Vector acc0 = hvx_vec_mul_f32_f32(x0, w0);                                  \
+        HVX_Vector acc0 = Q6_Vqf32_vmpy_VsfVsf(x0, w0);                                 \
         DSV4_HC_LOAD1_##TX(x0, xb + row_stride);                                        \
-        acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(x0, w1));                  \
+        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(x0, w1));            \
         DSV4_HC_LOAD1_##TX(x0, xb + 2 * row_stride);                                    \
-        acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(x0, w2));                  \
+        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(x0, w2));            \
         DSV4_HC_LOAD1_##TX(x0, xb + 3 * row_stride);                                    \
-        acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(x0, w3));                  \
-        DSV4_HC_STORE1_##TDST(d_spad + c * (D_CB), acc0);                               \
+        acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(x0, w3));            \
+        DSV4_HC_STORE1_QF32_##TDST(d_spad + c * (D_CB), acc0);                          \
     }                                                                                   \
 }
 
@@ -391,39 +434,47 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
     }                                                                                   \
 }
 
-#define DSV4_HC_PRE_GATED_EVAL_F16(xb, gb, row_stride, scale_v, acc0, acc1)                              \
-    do {                                                                                                 \
-        const uint8_t * _xb = (xb);                                                                      \
-        const uint8_t * _gb = (gb);                                                                      \
-        const HVX_Vector _s0 = hvx_vec_fast_sigmoid_f16(*(const HVX_Vector *) _gb);                      \
-        const HVX_Vector _s1 = hvx_vec_fast_sigmoid_f16(*(const HVX_Vector *) (_gb + (row_stride)));     \
-        const HVX_Vector _s2 = hvx_vec_fast_sigmoid_f16(*(const HVX_Vector *) (_gb + 2 * (row_stride))); \
-        const HVX_Vector _s3 = hvx_vec_fast_sigmoid_f16(*(const HVX_Vector *) (_gb + 3 * (row_stride))); \
-        asm volatile("" : "+r"(_xb) : "v"(_s0), "v"(_s1), "v"(_s2), "v"(_s3));                           \
-        HVX_VectorPair _acc = hvx_vec_mpy_f32_f16(*(const HVX_Vector *) _xb, _s0);                       \
-        _acc = hvx_vec_mpyacc_f32_f16(_acc, *(const HVX_Vector *) (_xb + (row_stride)), _s1);            \
-        _acc = hvx_vec_mpyacc_f32_f16(_acc, *(const HVX_Vector *) (_xb + 2 * (row_stride)), _s2);        \
-        _acc = hvx_vec_mpyacc_f32_f16(_acc, *(const HVX_Vector *) (_xb + 3 * (row_stride)), _s3);        \
-        acc0 = hvx_vec_mul_f32_f32(Q6_V_lo_W(_acc), scale_v);                                            \
-        acc1 = hvx_vec_mul_f32_f32(Q6_V_hi_W(_acc), scale_v);                                            \
+#define DSV4_HC_PRE_GATED_EVAL_F16(xb, gb, row_stride, scale_qf, acc0, acc1)                            \
+    do {                                                                                                \
+        const uint8_t * _xb = (xb);                                                                     \
+        const uint8_t * _gb = (gb);                                                                     \
+        const HVX_VectorPair _sg01 = hvx_vec_fast_sigmoid_f16_pair(                                     \
+            *(const HVX_Vector *) _gb, *(const HVX_Vector *) (_gb + (row_stride)));                     \
+        const HVX_VectorPair _p0 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) _xb, Q6_V_lo_W(_sg01));  \
+        const HVX_VectorPair _p1 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (_xb + (row_stride)),     \
+                                                        Q6_V_hi_W(_sg01));                              \
+        HVX_Vector _a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(_p0), Q6_V_lo_W(_p1));                      \
+        HVX_Vector _a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(_p0), Q6_V_hi_W(_p1));                      \
+        const HVX_VectorPair _sg23 = hvx_vec_fast_sigmoid_f16_pair(                                     \
+            *(const HVX_Vector *) (_gb + 2 * (row_stride)),                                             \
+            *(const HVX_Vector *) (_gb + 3 * (row_stride)));                                            \
+        const HVX_VectorPair _p2 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (_xb + 2 * (row_stride)), \
+                                                        Q6_V_lo_W(_sg23));                              \
+        const HVX_VectorPair _p3 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (_xb + 3 * (row_stride)), \
+                                                        Q6_V_hi_W(_sg23));                              \
+        _a0  = Q6_Vqf32_vadd_Vqf32Vqf32(_a0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(_p2), Q6_V_lo_W(_p3))); \
+        _a1  = Q6_Vqf32_vadd_Vqf32Vqf32(_a1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(_p2), Q6_V_hi_W(_p3))); \
+        acc0 = Q6_Vqf32_vmpy_Vqf32Vqf32(_a0, scale_qf);                                                 \
+        acc1 = Q6_Vqf32_vmpy_Vqf32Vqf32(_a1, scale_qf);                                                 \
     } while (0)
 
-#define DEFINE_DSV4_HC_PRE_GATED_F16_BLOCK(SUFFIX, TDST, D_CB)                          \
-static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(                 \
-        const struct dsv4_hc_pre_context * dctx,                                        \
-        const struct dsv4_hc_block * block,                                             \
-        const uint8_t * x_spad,                                                         \
-        const uint8_t * g_spad,                                                         \
-        uint8_t * d_spad) {                                                             \
-    const uint32_t row_stride = dctx->dma_row_stride;                                   \
-    const HVX_Vector scale_v  = hvx_vec_splat_f32(dctx->scale);                         \
-    const uint32_t count      = block->count;                                           \
-    for (uint32_t c = 0; c < count; c += 2) {                                           \
-        HVX_Vector acc0, acc1;                                                          \
-        DSV4_HC_PRE_GATED_EVAL_F16(x_spad + c * 64, g_spad + c * 64, row_stride,        \
-                                   scale_v, acc0, acc1);                                \
-        DSV4_HC_STORE2_TAIL_##TDST(d_spad + c * (D_CB), acc0, acc1, c + 1 < count);     \
-    }                                                                                   \
+#define DEFINE_DSV4_HC_PRE_GATED_F16_BLOCK(SUFFIX, TDST, D_CB)                                          \
+static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(                                 \
+        const struct dsv4_hc_pre_context * dctx,                                                        \
+        const struct dsv4_hc_block * block,                                                             \
+        const uint8_t * x_spad,                                                                         \
+        const uint8_t * g_spad,                                                                         \
+        uint8_t * d_spad) {                                                                             \
+    const uint32_t   row_stride = dctx->dma_row_stride;                                                 \
+    const HVX_Vector scale_qf   = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(dctx->scale), Q6_V_vzero());   \
+    const uint32_t   count      = block->count;                                                         \
+    _Pragma("clang loop unroll(disable)")                                                               \
+    for (uint32_t c = 0; c < count; c += 2) {                                                           \
+        HVX_Vector acc0, acc1;                                                                          \
+        DSV4_HC_PRE_GATED_EVAL_F16(x_spad + c * 64, g_spad + c * 64, row_stride,                        \
+                                   scale_qf, acc0, acc1);                                               \
+        DSV4_HC_STORE2_TAIL_QF32_##TDST(d_spad + c * (D_CB), acc0, acc1, c + 1 < count);                \
+    }                                                                                                   \
 }
 
 DEFINE_DSV4_HC_PRE_GATED_BLOCK(f32_f32_f32, f32, f32, f32, 128, 128, 128)
