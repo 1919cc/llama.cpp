@@ -1595,3 +1595,119 @@ htp_ext_thermal_decision htp_ext_thermal_governor::update(double temp_c, double 
     }
     return d;
 }
+
+htp_ext_stream_scheduler::htp_ext_stream_scheduler(double event_sync_overhead_us)
+    : event_sync_overhead_us_(event_sync_overhead_us >= 0.0 ? event_sync_overhead_us : 0.0) {}
+
+uint32_t htp_ext_stream_scheduler::create_event() {
+    events_.push_back(event_state {});
+    return (uint32_t) events_.size(); // 1-based event IDs; 0 means no event
+}
+
+bool htp_ext_stream_scheduler::submit(const htp_ext_stream_task & task) {
+    const int s = (int) task.stream;
+    if (s < 0 || s >= (int) HTP_EXT_STREAM_COUNT || task.duration_us < 0.0) {
+        return false;
+    }
+    if (task.signal_event != 0) {
+        if (task.signal_event > events_.size() || events_[task.signal_event - 1].signaled) {
+            return false;
+        }
+    }
+
+    const double stream_ready = stream_cursor_[s];
+    double dep_ready = stream_ready;
+    for (uint32_t ev_id : task.wait_events) {
+        if (ev_id == 0 || ev_id > events_.size()) {
+            return false;
+        }
+        const event_state & ev = events_[ev_id - 1];
+        if (!ev.signaled) {
+            return false;
+        }
+        double arrival = ev.ready_us;
+        if (ev.src_stream != task.stream) {
+            arrival += event_sync_overhead_us_;
+        }
+        if (arrival > dep_ready) {
+            dep_ready = arrival;
+        }
+    }
+
+    const double start_us = dep_ready;
+    const double end_us   = start_us + task.duration_us;
+    const double wait_us  = start_us - stream_ready;
+
+    stream_cursor_[s] = end_us;
+    stream_busy_[s]  += task.duration_us;
+    serial_us_       += task.duration_us;
+
+    if (task.stream == HTP_EXT_STREAM_COMPUTE) {
+        if (compute_first_start_us_ < 0.0) {
+            compute_first_start_us_ = start_us;
+        }
+        if (end_us > compute_last_end_us_) {
+            compute_last_end_us_ = end_us;
+        }
+    }
+
+    if (task.signal_event != 0) {
+        event_state & ev = events_[task.signal_event - 1];
+        ev.signaled      = true;
+        ev.src_stream    = task.stream;
+        ev.ready_us      = end_us;
+    }
+
+    htp_ext_stream_timing t;
+    t.task_id  = task.task_id;
+    t.stream   = task.stream;
+    t.start_us = start_us;
+    t.end_us   = end_us;
+    t.wait_us  = wait_us;
+    timeline_.push_back(t);
+    return true;
+}
+
+void htp_ext_stream_scheduler::reset() {
+    for (int s = 0; s < (int) HTP_EXT_STREAM_COUNT; ++s) {
+        stream_cursor_[s] = 0.0;
+        stream_busy_[s]   = 0.0;
+    }
+    serial_us_              = 0.0;
+    compute_first_start_us_ = -1.0;
+    compute_last_end_us_    = 0.0;
+    events_.clear();
+    timeline_.clear();
+}
+
+htp_ext_stream_schedule_report htp_ext_stream_scheduler::report() const {
+    htp_ext_stream_schedule_report rep;
+    rep.n_tasks   = (uint64_t) timeline_.size();
+    rep.serial_us = serial_us_;
+    rep.timeline  = timeline_;
+
+    double makespan = 0.0;
+    for (int s = 0; s < (int) HTP_EXT_STREAM_COUNT; ++s) {
+        rep.stream_busy_us[s] = stream_busy_[s];
+        if (stream_cursor_[s] > makespan) {
+            makespan = stream_cursor_[s];
+        }
+    }
+    rep.makespan_us = makespan;
+    if (makespan > 0.0) {
+        rep.overlap_speedup = serial_us_ / makespan;
+        for (int s = 0; s < (int) HTP_EXT_STREAM_COUNT; ++s) {
+            rep.stream_util[s] = stream_busy_[s] / makespan;
+        }
+    } else {
+        rep.overlap_speedup = 1.0;
+    }
+
+    if (compute_first_start_us_ >= 0.0 && compute_last_end_us_ > compute_first_start_us_) {
+        const double comp_span = compute_last_end_us_ - compute_first_start_us_;
+        rep.compute_bubble_us  = comp_span > stream_busy_[HTP_EXT_STREAM_COMPUTE]
+                                     ? (comp_span - stream_busy_[HTP_EXT_STREAM_COMPUTE])
+                                     : 0.0;
+    }
+    return rep;
+}

@@ -530,3 +530,67 @@ private:
     htp_ext_perf_level     level_ = HTP_EXT_PERF_BURST;
     htp_ext_thermal_stats  stats_;
 };
+
+// Multi-stream async event-DAG scheduler for overlapping COMPUTE, H2D, D2H, and P2P DMA
+enum htp_ext_stream_kind {
+    HTP_EXT_STREAM_COMPUTE = 0,
+    HTP_EXT_STREAM_H2D     = 1,
+    HTP_EXT_STREAM_D2H     = 2,
+    HTP_EXT_STREAM_P2P     = 3,
+    HTP_EXT_STREAM_COUNT   = 4,
+};
+
+struct htp_ext_stream_task {
+    uint32_t              task_id      = 0;
+    htp_ext_stream_kind   stream       = HTP_EXT_STREAM_COMPUTE;
+    double                duration_us  = 0.0;
+    uint64_t              bytes        = 0;
+    std::vector<uint32_t> wait_events;
+    uint32_t              signal_event = 0;
+};
+
+struct htp_ext_stream_timing {
+    uint32_t            task_id  = 0;
+    htp_ext_stream_kind stream   = HTP_EXT_STREAM_COMPUTE;
+    double              start_us = 0.0;
+    double              end_us   = 0.0;
+    double              wait_us  = 0.0;
+};
+
+struct htp_ext_stream_schedule_report {
+    uint64_t n_tasks           = 0;
+    double   serial_us         = 0.0;
+    double   makespan_us       = 0.0;
+    double   overlap_speedup   = 1.0;
+    double   compute_bubble_us = 0.0;
+    double   stream_busy_us[HTP_EXT_STREAM_COUNT] = { 0.0, 0.0, 0.0, 0.0 };
+    double   stream_util[HTP_EXT_STREAM_COUNT]    = { 0.0, 0.0, 0.0, 0.0 };
+    std::vector<htp_ext_stream_timing> timeline;
+};
+
+class htp_ext_stream_scheduler {
+public:
+    explicit htp_ext_stream_scheduler(double event_sync_overhead_us = 0.5);
+
+    uint32_t create_event();
+    bool     submit(const htp_ext_stream_task & task);
+    void     reset();
+
+    htp_ext_stream_schedule_report report() const;
+
+private:
+    struct event_state {
+        bool                signaled  = false;
+        htp_ext_stream_kind src_stream = HTP_EXT_STREAM_COMPUTE;
+        double              ready_us  = 0.0;
+    };
+
+    double                         event_sync_overhead_us_ = 0.5;
+    double                         stream_cursor_[HTP_EXT_STREAM_COUNT] = { 0.0, 0.0, 0.0, 0.0 };
+    double                         stream_busy_[HTP_EXT_STREAM_COUNT]   = { 0.0, 0.0, 0.0, 0.0 };
+    double                         serial_us_                           = 0.0;
+    double                         compute_first_start_us_              = -1.0;
+    double                         compute_last_end_us_                 = 0.0;
+    std::vector<event_state>       events_;
+    std::vector<htp_ext_stream_timing> timeline_;
+};
