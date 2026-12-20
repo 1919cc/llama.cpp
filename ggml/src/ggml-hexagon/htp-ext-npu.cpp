@@ -1807,3 +1807,357 @@ htp_ext_stream_schedule_report htp_ext_stream_scheduler::report() const {
     }
     return rep;
 }
+
+// ============================================================================
+// Prefetch-Steered Routing (PSR, arXiv:2610.34721)
+// ============================================================================
+
+htp_ext_psr_router::htp_ext_psr_router(const htp_ext_psr_config & cfg)
+    : cfg_(cfg) {
+    uint32_t cap = cfg_.cache_capacity;
+    if (cfg_.expert_bytes > 0 && cfg_.soc_vmem_budget_bytes > 0) {
+        const uint64_t safe_cap = (std::min)(cfg_.soc_vmem_budget_bytes, 3865470566ULL);
+        const uint64_t max_fit  = safe_cap / cfg_.expert_bytes;
+        if (max_fit < (uint64_t) cap) {
+            cap = (uint32_t) max_fit;
+        }
+    }
+    if (cap > cfg_.n_experts) {
+        cap = cfg_.n_experts;
+    }
+    eff_capacity_ = cap;
+    stats_.effective_capacity = eff_capacity_;
+}
+
+void htp_ext_psr_router::reset() {
+    psr_clock_  = 0;
+    base_clock_ = 0;
+    psr_cache_.clear();
+    base_lru_cache_.clear();
+    stats_ = htp_ext_psr_stats{};
+    stats_.effective_capacity = eff_capacity_;
+}
+
+bool htp_ext_psr_router::cache_contains(const std::vector<cache_slot> & cache, uint32_t expert_id) {
+    for (const auto & s : cache) {
+        if (s.expert_id == expert_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool htp_ext_psr_router::is_logical_resident(uint32_t expert_id) const {
+    return cache_contains(psr_cache_, expert_id);
+}
+
+void htp_ext_psr_router::touch_or_insert(
+        std::vector<cache_slot> & cache,
+        uint32_t cap,
+        uint32_t expert_id,
+        uint64_t & clock) {
+    if (cap == 0) {
+        return;
+    }
+    ++clock;
+    for (auto & s : cache) {
+        if (s.expert_id == expert_id) {
+            s.last_use = clock;
+            return;
+        }
+    }
+    if (cache.size() < cap) {
+        cache.push_back(cache_slot{ expert_id, clock });
+        return;
+    }
+    size_t victim = 0;
+    for (size_t i = 1; i < cache.size(); ++i) {
+        if (cache[i].last_use < cache[victim].last_use ||
+            (cache[i].last_use == cache[victim].last_use && cache[i].expert_id < cache[victim].expert_id)) {
+            victim = i;
+        }
+    }
+    cache[victim].expert_id = expert_id;
+    cache[victim].last_use  = clock;
+}
+
+htp_ext_psr_step_result htp_ext_psr_router::step(
+        const std::vector<float> &    logits,
+        const std::vector<uint32_t> & predicted_prefetch,
+        double                        physical_jitter_us) {
+    htp_ext_psr_step_result res;
+    const uint32_t n_exp = (uint32_t) logits.size();
+    const uint32_t k     = (std::min)(cfg_.top_k, n_exp);
+    if (k == 0) {
+        return res;
+    }
+
+    // 1. Deterministic bounded prefetch insertion into logical cache
+    uint32_t inserted = 0;
+    for (uint32_t e : predicted_prefetch) {
+        if (inserted >= cfg_.max_inserts_per_token) {
+            break;
+        }
+        if (e < n_exp && !cache_contains(psr_cache_, e)) {
+            touch_or_insert(psr_cache_, eff_capacity_, e, psr_clock_);
+            ++inserted;
+        }
+    }
+
+    // 2. Deterministic descending sort (tie-break by expert_id for reproducibility)
+    std::vector<uint32_t> order(n_exp);
+    for (uint32_t i = 0; i < n_exp; ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        if (logits[a] != logits[b]) {
+            return logits[a] > logits[b];
+        }
+        return a < b;
+    });
+
+    // Baseline exact-routing LRU accounting
+    for (uint32_t j = 0; j < k; ++j) {
+        const uint32_t e = order[j];
+        if (!cache_contains(base_lru_cache_, e)) {
+            res.baseline_misses++;
+        }
+        touch_or_insert(base_lru_cache_, eff_capacity_, e, base_clock_);
+    }
+
+    // 3. PSR steering: replace borderline misses with best unselected logical resident within tau
+    std::vector<uint32_t> chosen(order.begin(), order.begin() + (ptrdiff_t) k);
+    std::vector<uint8_t>  in_chosen(n_exp, 0);
+    for (uint32_t e : chosen) {
+        in_chosen[e] = 1;
+    }
+
+    for (int j = (int) k - 1; j >= 0; --j) {
+        const uint32_t cur = chosen[(size_t) j];
+        if (cache_contains(psr_cache_, cur)) {
+            continue;
+        }
+        uint32_t best_res = n_exp;
+        for (uint32_t idx = k; idx < n_exp; ++idx) {
+            const uint32_t cand = order[idx];
+            if (!in_chosen[cand] && cache_contains(psr_cache_, cand)) {
+                if (logits[cand] + cfg_.steer_margin_tau >= logits[cur]) {
+                    best_res = cand;
+                }
+                break;
+            }
+        }
+        if (best_res < n_exp) {
+            in_chosen[cur]      = 0;
+            in_chosen[best_res] = 1;
+            chosen[(size_t) j]  = best_res;
+            res.steered_count++;
+        }
+    }
+
+    std::sort(chosen.begin(), chosen.end(), [&](uint32_t a, uint32_t b) {
+        if (logits[a] != logits[b]) {
+            return logits[a] > logits[b];
+        }
+        return a < b;
+    });
+
+    // 4. Deterministic logical cache update & softmax renormalization
+    float max_l = logits[chosen[0]];
+    for (uint32_t e : chosen) {
+        if (logits[e] > max_l) {
+            max_l = logits[e];
+        }
+    }
+    res.selected_experts = chosen;
+    res.selected_weights.resize(k, 0.0f);
+    double wsum = 0.0;
+    for (uint32_t j = 0; j < k; ++j) {
+        const uint32_t e = chosen[j];
+        if (cache_contains(psr_cache_, e)) {
+            res.logical_hits++;
+        } else {
+            res.logical_misses++;
+        }
+        touch_or_insert(psr_cache_, eff_capacity_, e, psr_clock_);
+        const double w = std::exp((double) logits[e] - (double) max_l);
+        res.selected_weights[j] = (float) w;
+        wsum += w;
+    }
+    if (wsum > 0.0) {
+        for (uint32_t j = 0; j < k; ++j) {
+            res.selected_weights[j] = (float) ((double) res.selected_weights[j] / wsum);
+        }
+    }
+
+    const double jitter_eff = physical_jitter_us > 0.0 ? physical_jitter_us : 0.0;
+    res.step_stall_us     = (double) res.logical_misses * (cfg_.pcie_fetch_us + jitter_eff);
+    res.baseline_stall_us = (double) res.baseline_misses * (cfg_.pcie_fetch_us + jitter_eff);
+
+    stats_.n_steps++;
+    stats_.total_selected        += k;
+    stats_.total_logical_hits    += res.logical_hits;
+    stats_.total_logical_misses  += res.logical_misses;
+    stats_.total_steered         += res.steered_count;
+    stats_.total_baseline_misses += res.baseline_misses;
+    stats_.resident_bytes         = (uint64_t) psr_cache_.size() * cfg_.expert_bytes;
+    stats_.total_stall_us        += res.step_stall_us;
+    stats_.baseline_stall_us     += res.baseline_stall_us;
+    return res;
+}
+
+// ============================================================================
+// ConServe Conversation-Level Disaggregated Scheduler (arXiv:2606.01839)
+// ============================================================================
+
+htp_ext_conserve_scheduler::htp_ext_conserve_scheduler(const std::vector<htp_ext_conserve_tier> & tiers)
+    : tiers_(tiers) {
+    for (auto & t : tiers_) {
+        if (t.is_soc && t.kv_budget_bytes > 3865470566ULL) {
+            t.kv_budget_bytes = 3865470566ULL;
+        }
+    }
+}
+
+double htp_ext_conserve_scheduler::comp_ratio_for(htp_ext_comp_mode mode) {
+    switch (mode) {
+        case HTP_EXT_COMP_NONE:      return 1.0;
+        case HTP_EXT_COMP_F16:       return 2.0;
+        case HTP_EXT_COMP_Q8_0:      return 3.76;
+        case HTP_EXT_COMP_KV2_TURBO: return 12.8;
+        case HTP_EXT_COMP_KV2_QJL:   return 8.0;
+    }
+    return 1.0;
+}
+
+htp_ext_conserve_assignment htp_ext_conserve_scheduler::begin_conversation(
+        uint64_t          conv_id,
+        uint32_t          first_turn_prompt_tokens,
+        uint64_t          kv_bytes_per_token,
+        htp_ext_comp_mode kv_comp) {
+    htp_ext_conserve_assignment out;
+    out.conv_id = conv_id;
+    out.kv_comp = kv_comp;
+    if (tiers_.empty() || first_turn_prompt_tokens == 0 || kv_bytes_per_token == 0) {
+        return out;
+    }
+    for (const auto & c : active_convs_) {
+        if (c.conv_id == conv_id) {
+            return out;
+        }
+    }
+
+    const uint64_t raw_kv = (uint64_t) first_turn_prompt_tokens * kv_bytes_per_token;
+
+    // 1. Select highest-TOPS prefill tier using observable first-turn length (prefer eNPU for long prompts)
+    size_t pre_idx = 0;
+    for (size_t i = 1; i < tiers_.size(); ++i) {
+        if (tiers_[i].prefill_tok_s > tiers_[pre_idx].prefill_tok_s) {
+            pre_idx = i;
+        }
+    }
+
+    // 2. Select lowest-occupancy feasible decode tier using observable live KV usage
+    size_t dec_idx = tiers_.size();
+    double best_occ = 2.0;
+    for (size_t i = 0; i < tiers_.size(); ++i) {
+        if (tiers_[i].kv_used_bytes + raw_kv > tiers_[i].kv_budget_bytes) {
+            continue;
+        }
+        const double occ = tiers_[i].kv_budget_bytes > 0
+            ? (double) tiers_[i].kv_used_bytes / (double) tiers_[i].kv_budget_bytes
+            : 1.0;
+        if (occ < best_occ || (occ == best_occ && tiers_[i].decode_tok_s > tiers_[dec_idx].decode_tok_s)) {
+            best_occ = occ;
+            dec_idx  = i;
+        }
+    }
+    if (dec_idx == tiers_.size()) {
+        return out;
+    }
+
+    // Short prompt: keep on decode tier directly to avoid unnecessary handoff
+    if (first_turn_prompt_tokens < 256u) {
+        pre_idx = dec_idx;
+    }
+
+    const double pre_ms = 1000.0 * (double) first_turn_prompt_tokens / (std::max)(tiers_[pre_idx].prefill_tok_s, 1.0);
+    uint64_t wire_kv    = 0;
+    double   xfer_ms    = 0.0;
+    if (pre_idx != dec_idx) {
+        const double ratio = comp_ratio_for(kv_comp);
+        wire_kv = (uint64_t) std::ceil((double) raw_kv / ratio);
+        const double bw_b_per_ms = (std::max)(tiers_[pre_idx].link_bw_gbps, 1.0) * 1e6;
+        xfer_ms = (double) wire_kv / bw_b_per_ms;
+        stats_.total_kv_migrations++;
+        stats_.total_wire_kv_bytes += wire_kv;
+    }
+
+    tiers_[dec_idx].kv_used_bytes += raw_kv;
+    active_convs_.push_back(conv_state{ conv_id, (uint32_t) dec_idx, kv_bytes_per_token, raw_kv, kv_comp });
+
+    const double ttfet_ms = pre_ms + xfer_ms;
+    stats_.n_conversations++;
+    stats_.n_turns_total++;
+    stats_.total_ttfet_ms += ttfet_ms;
+    stats_.naive_ttfet_ms += ttfet_ms;
+    if (pre_idx != dec_idx) {
+        stats_.per_turn_naive_migs++;
+        stats_.naive_wire_kv_bytes += wire_kv;
+    }
+
+    out.prefill_tier_id = tiers_[pre_idx].tier_id;
+    out.decode_tier_id  = tiers_[dec_idx].tier_id;
+    out.kv_bytes_pinned = raw_kv;
+    out.wire_kv_bytes   = wire_kv;
+    out.est_ttfet_ms    = ttfet_ms;
+    out.accepted        = true;
+    return out;
+}
+
+bool htp_ext_conserve_scheduler::append_turn(
+        uint64_t conv_id,
+        uint32_t new_prompt_tokens,
+        uint32_t gen_tokens) {
+    for (auto & c : active_convs_) {
+        if (c.conv_id != conv_id) {
+            continue;
+        }
+        const uint64_t delta_kv = (uint64_t) (new_prompt_tokens + gen_tokens) * c.kv_bytes_per_token;
+        auto & tier = tiers_[c.decode_tier_idx];
+        if (tier.kv_used_bytes + delta_kv > tier.kv_budget_bytes) {
+            return false;
+        }
+        tier.kv_used_bytes += delta_kv;
+        c.kv_bytes_pinned  += delta_kv;
+        stats_.n_turns_total++;
+
+        // Compare against naive turn-level disagg that re-migrates full accumulated KV each turn
+        const double ratio = comp_ratio_for(c.kv_comp);
+        const uint64_t naive_wire = (uint64_t) std::ceil((double) c.kv_bytes_pinned / ratio);
+        const double bw_b_per_ms  = (std::max)(tier.link_bw_gbps, 1.0) * 1e6;
+        const double turn_pre_ms  = 1000.0 * (double) new_prompt_tokens / (std::max)(tier.prefill_tok_s, 1.0);
+        stats_.total_ttfet_ms      += turn_pre_ms;
+        stats_.naive_ttfet_ms      += turn_pre_ms + (double) naive_wire / bw_b_per_ms;
+        stats_.per_turn_naive_migs += 1;
+        stats_.naive_wire_kv_bytes += naive_wire;
+        return true;
+    }
+    return false;
+}
+
+bool htp_ext_conserve_scheduler::end_conversation(uint64_t conv_id) {
+    for (size_t i = 0; i < active_convs_.size(); ++i) {
+        if (active_convs_[i].conv_id == conv_id) {
+            auto & tier = tiers_[active_convs_[i].decode_tier_idx];
+            if (tier.kv_used_bytes >= active_convs_[i].kv_bytes_pinned) {
+                tier.kv_used_bytes -= active_convs_[i].kv_bytes_pinned;
+            } else {
+                tier.kv_used_bytes = 0;
+            }
+            active_convs_.erase(active_convs_.begin() + (ptrdiff_t) i);
+            return true;
+        }
+    }
+    return false;
+}
