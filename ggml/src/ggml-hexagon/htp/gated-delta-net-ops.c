@@ -64,12 +64,22 @@ struct htp_gdn_context {
 // below FLT_MIN (whose 8-bit biased exponent wraps mod 256 to ~1e38 / inf on silicon).
 #define GDN_FTZ_MIN_SH1 0x52000000
 
+static inline HVX_Vector gdn_splat_nosink(int32_t bits) {
+    // prevent LICM from hoisting 1-cycle splats across noinline calls into 128B stack spills
+    __asm__ volatile("" : "+r"(bits));
+    return Q6_V_vsplat_R(bits);
+}
+
 static inline HVX_Vector gdn_ftz_f32_v(HVX_Vector v, HVX_Vector v_ftz) {
     return Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(Q6_Vw_vasl_VwR(v, 1), v_ftz), v);
 }
 
 static inline HVX_Vector gdn_ftz_f32(HVX_Vector v) {
     return gdn_ftz_f32_v(v, Q6_V_vsplat_R(GDN_FTZ_MIN_SH1));
+}
+
+static inline HVX_Vector gdn_ftz_f32_nosink(HVX_Vector v) {
+    return gdn_ftz_f32_v(v, gdn_splat_nosink(GDN_FTZ_MIN_SH1));
 }
 
 static __attribute__((noinline)) HVX_Vector gdn_mul_dot_f32(float * restrict dst, const HVX_Vector * restrict mul, const HVX_Vector * restrict dot, uint32_t n) {
@@ -1145,8 +1155,9 @@ static __attribute__((noinline)) void gdn_step_kda_f32(
         vg[nvec] = gdn_vec_exp_f32(hvx_vec_load_u(g_t + nvec * epv, nloe * sizeof(float)));
     }
 
-    const HVX_Vector vbeta  = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
-    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+    int32_t beta_bits  = Q6_R_vextract_VR(gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t))), 0);
+    int32_t scale_bits = 0;
+    memcpy(&scale_bits, &scale, sizeof(scale_bits));
 
     uint32_t j = 0;
     for (; j + 8 <= S_v; j += 8) {
@@ -1164,12 +1175,12 @@ static __attribute__((noinline)) void gdn_step_kda_f32(
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
         HVX_Vector diff   = hvx_vec_sub_f32_f32(vv_t, vsums);
-        HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(diff, vbeta));
+        HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(diff, gdn_splat_nosink(beta_bits)));
 
         HVX_Vector vattn = gdn_add_scaled_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7,
                                                    vk, vdelta, vq, S_v);
 
-        HVX_Vector res_attn = hvx_vec_mul_f32_f32(vattn, vscale);
+        HVX_Vector res_attn = hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits));
         hvx_vec_store_u(out_buf + j, 8 * sizeof(float), res_attn);
     }
     for (; j + 4 <= S_v; j += 4) {
@@ -1182,20 +1193,20 @@ static __attribute__((noinline)) void gdn_step_kda_f32(
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
         HVX_Vector diff   = hvx_vec_sub_f32_f32(vv_t, vsums);
-        HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(diff, vbeta));
+        HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(diff, gdn_splat_nosink(beta_bits)));
 
         HVX_Vector vattn = gdn_add_scaled_dot4_f32(row0, row1, row2, row3, vk, vdelta, vq, S_v);
 
-        HVX_Vector res_attn = hvx_vec_mul_f32_f32(vattn, vscale);
+        HVX_Vector res_attn = hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits));
         hvx_vec_store_u(out_buf + j, 4 * sizeof(float), res_attn);
     }
     for (; j < S_v; ++j) {
         float * row = s_work + j * S_v;
         HVX_Vector vsum = gdn_mul_dot_f32(row, vg, vk, S_v);
         HVX_Vector vv_t = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
-        HVX_Vector vdj  = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsum), vbeta));
+        HVX_Vector vdj  = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsum), gdn_splat_nosink(beta_bits)));
         HVX_Vector vres = gdn_add_scaled_dot_f32(row, vk, vdj, vq, S_v);
-        hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, vscale));
+        hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, gdn_splat_nosink(scale_bits)));
     }
 
     gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
@@ -1527,9 +1538,11 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
     gctx->load_k(vk, k_t, S_v);
     gctx->load_v((HVX_Vector *) v_buf, v_t, S_v);
 
-    const HVX_Vector vgate  = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t)));
-    const HVX_Vector vbeta  = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
-    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+    // keep scalar bits in GPRs so noinline dot/update calls do not spill HVX splats
+    const int32_t gate_bits = Q6_R_vextract_VR(gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t))), 0);
+    const int32_t beta_bits = Q6_R_vextract_VR(gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t))), 0);
+    int32_t       scale_bits = 0;
+    memcpy(&scale_bits, &scale, sizeof(scale_bits));
 
     if (!has_memory) {
         if (!k_next) {
@@ -1546,13 +1559,16 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
 
                 HVX_Vector vmem   = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
                 HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
-                HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta));
+                HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
+                HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
+                *(HVX_Vector *) mem_buf = Q6_V_vror_VR(vdelta, 4 * sizeof(float));
 
                 HVX_Vector vattn0 = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_v);
-                HVX_Vector vattn1 = gdn_scale_add_dot4_f32(row4, row5, row6, row7, vgate, vk,
-                                                           Q6_V_vror_VR(vdelta, 4 * sizeof(float)), vq, S_v);
-                hvx_vec_store_u(out_buf + j + 0, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn0, vscale));
-                hvx_vec_store_u(out_buf + j + 4, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn1, vscale));
+                hvx_vec_store_u(out_buf + j + 0, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn0, gdn_splat_nosink(scale_bits)));
+
+                HVX_Vector vdelta1 = *(const HVX_Vector *) mem_buf;
+                HVX_Vector vattn1  = gdn_scale_add_dot4_f32(row4, row5, row6, row7, gdn_splat_nosink(gate_bits), vk, vdelta1, vq, S_v);
+                hvx_vec_store_u(out_buf + j + 4, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn1, gdn_splat_nosink(scale_bits)));
             }
             for (; j + 4 <= S_v; j += 4) {
                 float * row0 = s_work + (j + 0) * S_v;
@@ -1562,18 +1578,20 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
 
                 HVX_Vector vmem   = gdn_dot4_f32(row0, row1, row2, row3, vk, S_v);
                 HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
-                HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta));
+                HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
+                HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
 
                 HVX_Vector vattn = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_v);
-                hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn, vscale));
+                hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits)));
             }
             for (; j < S_v; ++j) {
-                float * row     = s_work + j * S_v;
-                HVX_Vector vmem = gdn_dot_f32(row, vk, S_v);
-                HVX_Vector vv_t = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
-                HVX_Vector vdj  = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta));
-                HVX_Vector vres = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_v);
-                hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, vscale));
+                float * row      = s_work + j * S_v;
+                HVX_Vector vmem  = gdn_dot_f32(row, vk, S_v);
+                HVX_Vector vv_t  = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
+                HVX_Vector vgate = gdn_splat_nosink(gate_bits);
+                HVX_Vector vdj   = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
+                HVX_Vector vres  = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_v);
+                hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, gdn_splat_nosink(scale_bits)));
             }
             gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
             return;
@@ -1620,20 +1638,22 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
 
             HVX_Vector vmem   = hvx_vmemu(mem_buf + j);
             HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
-            HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta));
+            HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
+            HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
 
             HVX_VectorPair vp = gdn_scale_add_dual_dot4_f32(row0, row1, row2, row3,
                                                             vgate, vk, vdelta, vq, vk_next, S_v);
-            hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), vscale));
+            hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), gdn_splat_nosink(scale_bits)));
             hvx_vec_store_u(mem_buf + j, 4 * sizeof(float), Q6_V_hi_W(vp));
         }
         for (; j < S_v; ++j) {
             float * row       = s_work + j * S_v;
             HVX_Vector vmem   = hvx_vec_repl_f32(hvx_vmemu(mem_buf + j));
             HVX_Vector vv_t   = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
-            HVX_Vector vdj    = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta));
+            HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
+            HVX_Vector vdj    = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
             HVX_VectorPair vp = gdn_scale_add_dual_dot_f32(row, vgate, vk, vdj, vq, vk_next, S_v);
-            hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), vscale));
+            hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), gdn_splat_nosink(scale_bits)));
             hvx_vec_store_u(mem_buf + j, sizeof(float), Q6_V_hi_W(vp));
         }
     } else {
@@ -1646,18 +1666,20 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
 
             HVX_Vector vmem   = hvx_vmemu(mem_buf + j);
             HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
-            HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta));
+            HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
+            HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
 
             HVX_Vector vattn = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_v);
-            hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn, vscale));
+            hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits)));
         }
         for (; j < S_v; ++j) {
-            float * row     = s_work + j * S_v;
-            HVX_Vector vmem = hvx_vec_repl_f32(hvx_vmemu(mem_buf + j));
-            HVX_Vector vv_t = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
-            HVX_Vector vdj  = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta));
-            HVX_Vector vres = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_v);
-            hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, vscale));
+            float * row      = s_work + j * S_v;
+            HVX_Vector vmem  = hvx_vec_repl_f32(hvx_vmemu(mem_buf + j));
+            HVX_Vector vv_t  = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
+            HVX_Vector vgate = gdn_splat_nosink(gate_bits);
+            HVX_Vector vdj   = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
+            HVX_Vector vres  = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_v);
+            hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, gdn_splat_nosink(scale_bits)));
         }
     }
 
@@ -1696,12 +1718,11 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
     gctx->load_k(vk, k_t, 128);
     gctx->load_v((HVX_Vector *) v_buf, v_t, 128);
 
-    const HVX_Vector vgate  = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t)));
-    const HVX_Vector vbeta  = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
-    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
-
     if (!has_memory) {
         if (!k_next) {
+            const HVX_Vector vgate  = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t)));
+            const HVX_Vector vbeta  = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
+            const HVX_Vector vscale = hvx_vec_splat_f32(scale);
             gdn_step_scalar_f32_128(s_work, out_buf, vk, vq, v_buf, vgate, vbeta, vscale);
             gctx->store_out(attn_out, (const HVX_Vector *) out_buf, 128);
             return;
@@ -1711,8 +1732,14 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
 
     if (k_next) {
         gctx->load_k(vk_next, k_next, 128);
+        const HVX_Vector vgate  = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t)));
+        const HVX_Vector vbeta  = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
+        const HVX_Vector vscale = hvx_vec_splat_f32(scale);
         gdn_step_scalar_dual_f32_128(s_work, out_buf, mem_buf, vk, vq, vk_next, v_buf, vgate, vbeta, vscale);
     } else {
+        const HVX_Vector vgate  = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t)));
+        const HVX_Vector vbeta  = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
+        const HVX_Vector vscale = hvx_vec_splat_f32(scale);
         gdn_step_scalar_final_f32_128(s_work, out_buf, mem_buf, vk, vq, v_buf, vgate, vbeta, vscale);
     }
 
@@ -1812,7 +1839,7 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
     gdn_load_vec_f32(vk, k_t, S_v);
     gdn_load_vec_f32((HVX_Vector *) v_buf, v_t, S_v);
 
-    HVX_Vector vgate = Q6_V_vzero();
+    int32_t gate_bits = 0;
     if (kda) {
         for (uint32_t i = 0; i < nvec; ++i) {
             vg[i] = gdn_vec_exp_f32(hvx_vmemu(g_t + i * epv));
@@ -1821,10 +1848,10 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
             vg[nvec] = gdn_vec_exp_f32(hvx_vec_load_u(g_t + nvec * epv, nloe * sizeof(float)));
         }
     } else {
-        vgate = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t)));
+        gate_bits = Q6_R_vextract_VR(gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_t))), 0);
     }
 
-    const HVX_Vector vbeta = gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t)));
+    const int32_t beta_bits = Q6_R_vextract_VR(gdn_ftz_f32(hvx_vec_repl_f32(hvx_vmemu(beta_t))), 0);
 
     uint32_t j = 0;
     for (; j + 8 <= S_v; j += 8) {
@@ -1839,10 +1866,10 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
 
         HVX_Vector vsums = kda
             ? gdn_mul_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vg, vk, S_v)
-            : gdn_mul_scalar_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vgate, vk, S_v);
+            : gdn_mul_scalar_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, gdn_splat_nosink(gate_bits), vk, S_v);
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
-        HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsums), vbeta));
+        HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsums), gdn_splat_nosink(beta_bits)));
 
         gdn_add_scaled8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, vdelta, S_v);
     }
@@ -1854,10 +1881,10 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
 
         HVX_Vector vsums = kda
             ? gdn_mul_dot4_f32(row0, row1, row2, row3, vg, vk, S_v)
-            : gdn_mul_scalar_dot4_f32(row0, row1, row2, row3, vgate, vk, S_v);
+            : gdn_mul_scalar_dot4_f32(row0, row1, row2, row3, gdn_splat_nosink(gate_bits), vk, S_v);
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
-        HVX_Vector vdelta = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsums), vbeta));
+        HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsums), gdn_splat_nosink(beta_bits)));
 
         gdn_add_scaled4_f32(row0, row1, row2, row3, vk, vdelta, S_v);
     }
@@ -1865,9 +1892,9 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
         float * row = s_work + j * S_v;
         HVX_Vector vsum = kda
             ? gdn_mul_dot_f32(row, vg, vk, S_v)
-            : gdn_mul_scalar_dot_f32(row, vgate, vk, S_v);
+            : gdn_mul_scalar_dot_f32(row, gdn_splat_nosink(gate_bits), vk, S_v);
         HVX_Vector vv_t = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
-        HVX_Vector vdj  = gdn_ftz_f32(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsum), vbeta));
+        HVX_Vector vdj  = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsum), gdn_splat_nosink(beta_bits)));
         gdn_add_scaled_f32(row, vk, vdj, S_v);
     }
 }
