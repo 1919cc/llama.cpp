@@ -158,8 +158,44 @@ static __attribute__((noinline)) void hvx_allreduce_sum_q8_f32(
     const float * restrict res,
     uint32_t n
 ) {
-    const uint32_t nb = n / QK8_0;
-    for (uint32_t b = 0; b < nb; b++) {
+    const uint32_t nb        = n / QK8_0;
+    const HVX_Vector c_qs    = hvx_vmem(hvx_q8_0_qs_vrdelta);
+    const HVX_Vector c_s01   = hvx_vmem(hvx_q8_0_s01_vdelta);
+    const HVX_Vector c_s23   = hvx_vmem(hvx_q8_0_s23_vdelta);
+    const HVX_VectorPred q120 = Q6_Q_vsetq_R(120);
+
+    uint32_t b = 0;
+    for (; b + 3 < nb; b += 4) {
+        HVX_Vector a0 = res ? hvx_vmem(res + (b + 0) * 32) : Q6_V_vzero();
+        HVX_Vector a1 = res ? hvx_vmem(res + (b + 1) * 32) : Q6_V_vzero();
+        HVX_Vector a2 = res ? hvx_vmem(res + (b + 2) * 32) : Q6_V_vzero();
+        HVX_Vector a3 = res ? hvx_vmem(res + (b + 3) * 32) : Q6_V_vzero();
+
+        for (uint32_t r = 0; r < n_ranks; r++) {
+            const uint8_t *  s  = srcs[r] + (size_t) b * sizeof(block_q8_0);
+            const HVX_Vector v0 = *(const HVX_UVector *) s;
+            const HVX_Vector v1 = *(const HVX_UVector *) (s + VLEN);
+            const HVX_Vector qs = Q6_V_vmux_QVV(q120, Q6_V_vrdelta_VV(v0, c_qs), Q6_V_vror_VR(v1, 8));
+
+            const HVX_VectorPair d01  = hvx_vec_f16_to_f32(Q6_V_vdelta_VV(v0, c_s01));
+            const HVX_VectorPair d23  = hvx_vec_f16_to_f32(Q6_V_vdelta_VV(v0, c_s23));
+            const HVX_VectorPair qh   = Q6_Wh_vunpack_Vb(qs);
+            const HVX_VectorPair qw01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(qh));
+            const HVX_VectorPair qw23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(qh));
+
+            a0 = hvx_ar_add_f32(a0, hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_lo_W(qw01)), Q6_V_lo_W(d01)));
+            a1 = hvx_ar_add_f32(a1, hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_hi_W(qw01)), Q6_V_hi_W(d01)));
+            a2 = hvx_ar_add_f32(a2, hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_lo_W(qw23)), Q6_V_lo_W(d23)));
+            a3 = hvx_ar_add_f32(a3, hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_hi_W(qw23)), Q6_V_hi_W(d23)));
+        }
+
+        hvx_vmem(dst + (b + 0) * 32) = a0;
+        hvx_vmem(dst + (b + 1) * 32) = a1;
+        hvx_vmem(dst + (b + 2) * 32) = a2;
+        hvx_vmem(dst + (b + 3) * 32) = a3;
+    }
+
+    for (; b < nb; b++) {
         HVX_Vector acc = res ? hvx_vmem(res + b * 32) : Q6_V_vzero();
         for (uint32_t r = 0; r < n_ranks; r++) {
             const block_q8_0 * blk = ((const block_q8_0 *) srcs[r]) + b;
@@ -167,8 +203,7 @@ static __attribute__((noinline)) void hvx_allreduce_sum_q8_f32(
             HVX_Vector vd     = Q6_V_lo_W(hvx_vec_f16_to_f32(vd_f16));
             HVX_Vector vq     = *(const HVX_UVector *) blk->qs;
             HVX_Vector v32    = Q6_V_lo_W(Q6_Ww_vunpack_Vh(Q6_V_lo_W(Q6_Wh_vunpack_Vb(vq))));
-            HVX_Vector vf     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v32), vd));
-            acc = hvx_ar_add_f32(acc, vf);
+            acc = hvx_ar_add_f32(acc, hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v32), vd));
         }
         hvx_vmem(dst + b * 32) = acc;
     }
