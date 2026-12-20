@@ -243,45 +243,48 @@ static inline int htp_mm_hmx_compute_chunks(size_t   vtcm_total,
     size_t best_mn   = 0;
     size_t best_m = 0, best_n = 0;
 
-    const size_t max_nc_budget = (usable / per_n_cost);
-    const size_t n_max = hex_align_down(hex_smin((size_t)n, max_nc_budget), HTP_MM_HMX_TILE_N_COLS);
-    for (size_t nc = n_max; nc >= HTP_MM_HMX_TILE_N_COLS; nc -= HTP_MM_HMX_TILE_N_COLS) {
-        size_t n_fixed = 0, ncmn = 0, mc_denom = 0;
-        if (hex_mul_overflow(nc, per_n_cost, &n_fixed)) continue;
-        if (n_fixed >= usable) goto next_nc;
+    const size_t max_nc_n  = (usable - 1u) / per_n_cost;
+    const size_t max_nc_mn = (SIZE_MAX - per_m_cost) / per_mn_cost;
+    const size_t nc_cap    = hex_smin(hex_smin(n, max_nc_n), max_nc_mn);
+    const size_t n_max     = hex_align_down(nc_cap, HTP_MM_HMX_TILE_N_COLS);
 
-        if (hex_mul_overflow(nc, per_mn_cost, &ncmn)) goto next_nc;
-        if (hex_add_overflow(per_m_cost, ncmn, &mc_denom) || mc_denom == 0) goto next_nc;
+    if (n_max >= HTP_MM_HMX_TILE_N_COLS) {
+        size_t n_fixed  = n_max * per_n_cost;
+        size_t mc_denom = per_m_cost + n_max * per_mn_cost;
+        const size_t step_n  = HTP_MM_HMX_TILE_N_COLS * per_n_cost;
+        const size_t step_mn = HTP_MM_HMX_TILE_N_COLS * per_mn_cost;
 
-        {
-            size_t remain = usable - n_fixed;
-            size_t mc = remain / mc_denom;
-            mc = hex_align_down(mc, m_align);
-            mc = hex_smin(mc, m);
-
-            if (mc == 0) {
-                goto next_nc;
+        for (size_t nc = n_max; ; nc -= HTP_MM_HMX_TILE_N_COLS) {
+            const size_t remain = usable - n_fixed;
+            size_t mc = hex_align_down(remain / mc_denom, m_align);
+            if (mc > m) {
+                mc = m;
             }
-
-            size_t mblocks = ((size_t) m + mc - 1) / mc;
-            size_t nblocks = ((size_t) n + nc - 1) / nc;
-            size_t cost    = mblocks * m_block_cost + nblocks * n_block_cost;
-            size_t rem     = n % nc;
-            size_t tail_waste = (rem == 0) ? 0 : (nc - rem);
-            size_t mn      = mc * nc;
-            if (cost < best_cost ||
-                (cost == best_cost && tail_waste < best_tail_waste) ||
-                (cost == best_cost && tail_waste == best_tail_waste && mn > best_mn)) {
-                best_cost       = cost;
-                best_tail_waste = tail_waste;
-                best_mn         = mn;
-                best_m          = mc;
-                best_n          = nc;
+            if (mc != 0) {
+                const size_t mblocks = (m + mc - 1u) / mc;
+                const size_t nblocks = (n + nc - 1u) / nc;
+                const size_t cost    = mblocks * m_block_cost + nblocks * n_block_cost;
+                if (cost <= best_cost) {
+                    const size_t rem        = n - (nblocks - 1u) * nc;
+                    const size_t tail_waste = nc - rem;
+                    const size_t mn         = mc * nc;
+                    if (cost < best_cost ||
+                        tail_waste < best_tail_waste ||
+                        (tail_waste == best_tail_waste && mn > best_mn)) {
+                        best_cost       = cost;
+                        best_tail_waste = tail_waste;
+                        best_mn         = mn;
+                        best_m          = mc;
+                        best_n          = nc;
+                    }
+                }
             }
+            if (nc == HTP_MM_HMX_TILE_N_COLS) {
+                break;
+            }
+            n_fixed  -= step_n;
+            mc_denom -= step_mn;
         }
-
-next_nc:
-        if (nc == HTP_MM_HMX_TILE_N_COLS) break;  // avoid size_t underflow
     }
 
     if (best_m == 0 || best_n == 0) return -1;
@@ -1060,12 +1063,36 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
         dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
     );
 
-    while (m_chunk > 2 && L.total_bytes > vtcm_budget) {
-        m_chunk -= 2;
-        htp_mm_hvx_vtcm_layout_build_ex(
-            &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
-        );
+    if (m_chunk > 2 && L.total_bytes > vtcm_budget) {
+        // Layout size is non-decreasing for m_chunk >= 2; binary search matching parity.
+        const uint32_t parity = m_chunk & 1U;
+        uint32_t lo = 1u;
+        uint32_t hi = (m_chunk - parity) / 2u - 1u;
+        uint32_t best_m = 0;
+        struct htp_mm_hvx_vtcm_layout best_L = L;
+        while (lo <= hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            const uint32_t cand_m = mid * 2u + parity;
+            struct htp_mm_hvx_vtcm_layout cand_L;
+            htp_mm_hvx_vtcm_layout_build_ex(
+                &cand_L, kernel_type, wtype, ne10, cand_m, n_hvx,
+                dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
+            );
+            if (cand_L.total_bytes <= vtcm_budget) {
+                best_m = cand_m;
+                best_L = cand_L;
+                lo = mid + 1u;
+            } else {
+                if (mid == 0u) break;
+                hi = mid - 1u;
+            }
+        }
+        if (best_m != 0u) {
+            m_chunk = best_m;
+            L = best_L;
+        } else {
+            m_chunk = 2u + parity;
+        }
     }
 
     if (m_chunk > 1 && L.total_bytes > vtcm_budget) {
@@ -1137,6 +1164,21 @@ static inline size_t htp_mm_hmx_get_batched_vtcm_size(
     return L.total_bytes;
 }
 
+static inline size_t htp_mm_hmx_get_2d_vtcm_size_core_with_c(
+    int kernel_type, int wtype, uint32_t k, size_t mc, size_t nc, bool pipeline, uint32_t act_hvx, uint32_t aligned_tile_size, size_t bias_size,
+    size_t res_in_elem_size, size_t res_out_elem_size, bool is_glu, size_t scale_size, size_t norm_size, bool * c_limited
+) {
+    struct htp_mm_hmx_vtcm_layout L;
+    htp_mm_hmx_vtcm_layout_build_core(&L, kernel_type, wtype, k, mc, nc, 1, pipeline, act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size, norm_size);
+    if (!L.can_preissue_weight) {
+        const size_t min_f32_size = hex_align_up((size_t) act_hvx * (htp_mm_kernel_is_hmx_w8a8(kernel_type) ? 8u : HTP_MM_DMA_ACT_MULTIPLIER) * k * sizeof(float), 128);
+        if (L.act_f32_bytes == min_f32_size) {
+            *c_limited = true;
+        }
+    }
+    return L.total_bytes;
+}
+
 static inline bool htp_mm_hmx_solve_batched_params(
     int wtype,
     uint32_t k,
@@ -1153,51 +1195,33 @@ static inline bool htp_mm_hmx_solve_batched_params(
     int * act_hvx_out,
     size_t * vtcm_size_out
 ) {
-    size_t best_mblocks = SIZE_MAX;
-    int best_act_hvx = 0;
-    size_t best_m_chunk = 0;
-    size_t best_n_chunk = 0;
-    size_t best_vtcm_size = 0;
+    if (n_hvx < 1) {
+        return false;
+    }
+    const size_t group_overhead = htp_mm_hmx_get_batched_overhead() + (bias_size > 0 ? hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE) : 0);
+    size_t group_size_per_n, group_size_per_m, group_size_per_mn;
+    htp_mm_hmx_get_batched_chunk_costs(k, group_size, &group_size_per_n, &group_size_per_m, &group_size_per_mn);
+    group_size_per_mn += res_out_elem_size;
 
-    int act_hvx = n_hvx;
-    while (act_hvx >= 1) {
-        size_t group_overhead = htp_mm_hmx_get_batched_overhead() + (bias_size > 0 ? hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE) : 0);
-        size_t group_size_per_n, group_size_per_m, group_size_per_mn;
-        htp_mm_hmx_get_batched_chunk_costs(k, group_size, &group_size_per_n, &group_size_per_m, &group_size_per_mn);
-        group_size_per_mn += res_out_elem_size;
-
-        size_t m_chunk_candidate = 0;
-        size_t n_chunk_candidate = 0;
-        size_t vtcm_size_candidate = 0;
-
-        if (htp_mm_hmx_compute_chunks(vtcm_budget, group_overhead, group_size_per_n, group_size_per_m, group_size_per_mn, hex_align_up(ne11, 32), ne01_padded, HTP_MM_HMX_TILE_N_ROWS,
-                               (size_t) ne01_padded * HTP_MM_HMX_COST_W_DEQUANT, (size_t) ne11 * HTP_MM_HMX_COST_A_CONVERT,
-                                &m_chunk_candidate, &n_chunk_candidate, &vtcm_size_candidate) == 0) {
-            size_t exact_size = htp_mm_hmx_get_batched_vtcm_size(wtype, k, m_chunk_candidate, n_chunk_candidate, group_size, pipeline, act_hvx, bias_size, res_out_elem_size);
-            if (exact_size <= vtcm_budget) {
-                size_t mblocks = ((size_t) ne11 + m_chunk_candidate - 1) / m_chunk_candidate;
-                if (mblocks < best_mblocks || (mblocks == best_mblocks && act_hvx > best_act_hvx)) {
-                    best_mblocks = mblocks;
-                    best_act_hvx = act_hvx;
-                    best_m_chunk = m_chunk_candidate;
-                    best_n_chunk = n_chunk_candidate;
-                    best_vtcm_size = exact_size;
-                }
-            }
-        }
-        if (act_hvx == 1) {
-            act_hvx = 0;
-        } else {
-            act_hvx /= 2;
-        }
+    size_t m_chunk_candidate = 0;
+    size_t n_chunk_candidate = 0;
+    size_t vtcm_size_candidate = 0;
+    if (htp_mm_hmx_compute_chunks(vtcm_budget, group_overhead, group_size_per_n, group_size_per_m, group_size_per_mn, hex_align_up(ne11, 32), ne01_padded, HTP_MM_HMX_TILE_N_ROWS,
+                                  (size_t) ne01_padded * HTP_MM_HMX_COST_W_DEQUANT, (size_t) ne11 * HTP_MM_HMX_COST_A_CONVERT,
+                                  &m_chunk_candidate, &n_chunk_candidate, &vtcm_size_candidate) != 0) {
+        return false;
     }
 
-    if (best_act_hvx > 0) {
-        *m_chunk_out = best_m_chunk;
-        *n_chunk_out = best_n_chunk;
-        *vtcm_size_out = best_vtcm_size;
-        *act_hvx_out = best_act_hvx;
-        return true;
+    // m_chunk_candidate is independent of act_hvx, so the largest feasible act_hvx is optimal.
+    for (int act_hvx = n_hvx; act_hvx >= 1; act_hvx = (act_hvx == 1) ? 0 : (act_hvx / 2)) {
+        const size_t exact_size = htp_mm_hmx_get_batched_vtcm_size(wtype, k, m_chunk_candidate, n_chunk_candidate, group_size, pipeline, act_hvx, bias_size, res_out_elem_size);
+        if (exact_size <= vtcm_budget) {
+            *m_chunk_out   = m_chunk_candidate;
+            *n_chunk_out   = n_chunk_candidate;
+            *vtcm_size_out = exact_size;
+            *act_hvx_out   = act_hvx;
+            return true;
+        }
     }
     return false;
 }
@@ -1267,7 +1291,9 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
             nc_cap = 512u;
         }
     }
-    const size_t nc_hi = hex_align_down(hex_smin(nc_cap, usable / per_n_approx), HTP_MM_HMX_TILE_N_COLS);
+    const size_t max_nc_n  = (usable - 1u) / per_n_approx;
+    const size_t max_nc_mn = (SIZE_MAX - per_m_approx) / per_mn_approx;
+    const size_t nc_hi     = hex_align_down(hex_smin(hex_smin(nc_cap, max_nc_n), max_nc_mn), HTP_MM_HMX_TILE_N_COLS);
     if (nc_hi < HTP_MM_HMX_TILE_N_COLS) {
         return false;
     }
@@ -1275,6 +1301,10 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
     const size_t min_nc_pref = (n_total >= 2u * HTP_MM_HMX_TILE_N_COLS && nc_hi >= 2u * HTP_MM_HMX_TILE_N_COLS)
         ? (2u * HTP_MM_HMX_TILE_N_COLS)
         : HTP_MM_HMX_TILE_N_COLS;
+
+    const size_t hvx_cnt = (n_hvx > 0) ? (size_t) n_hvx : 1u;
+    const size_t step_n  = HTP_MM_HMX_TILE_N_COLS * per_n_approx;
+    const size_t step_mn = HTP_MM_HMX_TILE_N_COLS * per_mn_approx;
 
     size_t best_mblocks   = SIZE_MAX;
     size_t best_ncost     = SIZE_MAX;
@@ -1285,72 +1315,87 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
 
     for (int act_hvx = n_hvx; act_hvx >= 1; act_hvx = (act_hvx == 1) ? 0 : (act_hvx / 2)) {
         const uint32_t layout_act_hvx = (uint32_t) act_hvx;
+        bool any_c_limited = false;
+        size_t n_fixed  = nc_hi * per_n_approx;
+        size_t mc_denom = per_m_approx + nc_hi * per_mn_approx;
 
-        for (size_t nc = nc_hi; nc >= HTP_MM_HMX_TILE_N_COLS; nc -= HTP_MM_HMX_TILE_N_COLS) {
+        for (size_t nc = nc_hi; ; nc -= HTP_MM_HMX_TILE_N_COLS) {
             if (nc < min_nc_pref && best_act_hvx > 0) {
                 break;
             }
-            size_t n_fixed = 0, ncmn = 0, mc_denom = 0;
-            if (hex_mul_overflow(nc, per_n_approx, &n_fixed) || n_fixed >= usable) {
-                if (nc == HTP_MM_HMX_TILE_N_COLS) break;
-                continue;
+            size_t mc_init = hex_align_down((usable - n_fixed) / mc_denom, m_align);
+            if (mc_init > m_target) {
+                mc_init = m_target;
             }
-            if (hex_mul_overflow(nc, per_mn_approx, &ncmn) ||
-                hex_add_overflow(per_m_approx, ncmn, &mc_denom) || mc_denom == 0) {
-                if (nc == HTP_MM_HMX_TILE_N_COLS) break;
-                continue;
-            }
-
-            size_t mc = hex_align_down((usable - n_fixed) / mc_denom, m_align);
-            mc = hex_smin(mc, m_target);
-            while (mc >= m_align) {
-                size_t exact = htp_mm_hmx_get_2d_vtcm_size_core(
-                    kernel_type, wtype, k, mc, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size, norm_size);
-                if (exact <= vtcm_budget) {
-                    const size_t mblocks = (m_rows + mc - 1u) / mc;
-                    size_t mc_tight = (mblocks > 1u)
-                        ? hex_smin(mc, hex_align_up((m_rows + mblocks - 1u) / mblocks, m_align))
-                        : mc;
-                    if (mc_tight != mc) {
-                        size_t exact_tight = htp_mm_hmx_get_2d_vtcm_size_core(
-                            kernel_type, wtype, k, mc_tight, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size, norm_size);
-                        if (exact_tight <= vtcm_budget) {
-                            mc    = mc_tight;
-                            exact = exact_tight;
+            if (mc_init >= m_align) {
+                size_t mc    = mc_init;
+                size_t exact = htp_mm_hmx_get_2d_vtcm_size_core_with_c(
+                    kernel_type, wtype, k, mc, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size, norm_size, &any_c_limited);
+                if (exact > vtcm_budget) {
+                    size_t lo = 1u;
+                    size_t hi = (mc_init / m_align) - 1u;
+                    mc = 0;
+                    while (lo <= hi) {
+                        const size_t mid = lo + ((hi - lo) >> 1);
+                        const size_t cand_mc = mid * m_align;
+                        const size_t cand_sz = htp_mm_hmx_get_2d_vtcm_size_core_with_c(
+                            kernel_type, wtype, k, cand_mc, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size, norm_size, &any_c_limited);
+                        if (cand_sz <= vtcm_budget) {
+                            mc    = cand_mc;
+                            exact = cand_sz;
+                            lo    = mid + 1u;
+                        } else {
+                            if (mid == 0u) break;
+                            hi = mid - 1u;
                         }
                     }
-
-                    const size_t nblocks    = (n_total + nc - 1u) / nc;
-                    const size_t col_tiles  = nc / HTP_MM_HMX_TILE_N_COLS;
-                    const size_t hvx_cnt    = (n_hvx > 0) ? (size_t) n_hvx : 1u;
-                    const size_t eff_nc     = (col_tiles >= hvx_cnt)
-                        ? (((col_tiles + hvx_cnt - 1u) / hvx_cnt) * hvx_cnt * HTP_MM_HMX_TILE_N_COLS)
-                        : nc;
-                    const size_t pipe_tail  = pipeline ? ((nblocks == 1u) ? (2u * eff_nc) : eff_nc) : 0u;
-                    const size_t ncost      = nblocks * eff_nc + pipe_tail + nblocks * HTP_MM_HMX_TILE_N_COLS;
-
-                    const bool better =
-                        (mblocks < best_mblocks) ||
-                        (mblocks == best_mblocks && ncost < best_ncost) ||
-                        (mblocks == best_mblocks && ncost == best_ncost && act_hvx > best_act_hvx) ||
-                        (mblocks == best_mblocks && ncost == best_ncost && act_hvx == best_act_hvx && nc < best_nc);
-
-                    if (better) {
-                        best_mblocks   = mblocks;
-                        best_ncost     = ncost;
-                        best_act_hvx   = act_hvx;
-                        best_mc        = mc;
-                        best_nc        = nc;
-                        best_vtcm_size = exact;
-                    }
-                    break;
                 }
-                mc -= m_align;
+                if (mc >= m_align) {
+                    const size_t mblocks = (m_rows + mc - 1u) / mc;
+                    if (mblocks <= best_mblocks) {
+                        size_t mc_tight = (mblocks > 1u)
+                            ? hex_smin(mc, hex_align_up((m_rows + mblocks - 1u) / mblocks, m_align))
+                            : mc;
+                        if (mc_tight != mc) {
+                            const size_t exact_tight = htp_mm_hmx_get_2d_vtcm_size_core_with_c(
+                                kernel_type, wtype, k, mc_tight, nc, pipeline, layout_act_hvx, aligned_tile_size, bias_size, res_in_elem_size, res_out_elem_size, is_glu, scale_size, norm_size, &any_c_limited);
+                            if (exact_tight <= vtcm_budget) {
+                                mc    = mc_tight;
+                                exact = exact_tight;
+                            }
+                        }
+
+                        const size_t nblocks   = (n_total + nc - 1u) / nc;
+                        const size_t col_tiles = nc / HTP_MM_HMX_TILE_N_COLS;
+                        const size_t eff_nc    = (col_tiles >= hvx_cnt)
+                            ? (((col_tiles + hvx_cnt - 1u) / hvx_cnt) * hvx_cnt * HTP_MM_HMX_TILE_N_COLS)
+                            : nc;
+                        const size_t pipe_tail = pipeline ? ((nblocks == 1u) ? (2u * eff_nc) : eff_nc) : 0u;
+                        const size_t ncost     = nblocks * eff_nc + pipe_tail + nblocks * HTP_MM_HMX_TILE_N_COLS;
+
+                        const bool better =
+                            (mblocks < best_mblocks) ||
+                            (ncost < best_ncost) ||
+                            (ncost == best_ncost && act_hvx > best_act_hvx) ||
+                            (ncost == best_ncost && act_hvx == best_act_hvx && nc < best_nc);
+
+                        if (better) {
+                            best_mblocks   = mblocks;
+                            best_ncost     = ncost;
+                            best_act_hvx   = act_hvx;
+                            best_mc        = mc;
+                            best_nc        = nc;
+                            best_vtcm_size = exact;
+                        }
+                    }
+                }
             }
 
             if ((best_mblocks == 1u && best_nc >= n_total) || nc == HTP_MM_HMX_TILE_N_COLS) break;
+            n_fixed  -= step_n;
+            mc_denom -= step_mn;
         }
-        if (best_mblocks == 1u && (best_nc >= n_total || best_nc >= 128u)) break;
+        if ((best_mblocks == 1u && (best_nc >= n_total || best_nc >= 128u)) || !any_c_limited) break;
     }
 
     if (best_act_hvx > 0) {
