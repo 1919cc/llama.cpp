@@ -399,6 +399,71 @@ static __attribute__((noinline)) void hvx_glu_swiglu_f16_inplace(
 #endif
 }
 
+#if __HVX_ARCH__ >= 85
+static __attribute__((noinline)) void hvx_glu_reglu_f16_inplace(
+        HVX_Vector * restrict vg, const HVX_Vector * restrict vz, uint32_t nvec) {
+    const HVX_Vector v_max_f16 = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_zero    = Q6_V_vzero();
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0u; i < nvec; ++i) {
+        const HVX_Vector act = Q6_Vhf_vmax_VhfVhf(vz[i], v_zero);
+        const HVX_Vector raw = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(act, vg[i]));
+        vg[i]                = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(raw, v_max_f16), v_min_f16);
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_sigmoid_f16_inplace(
+        HVX_Vector * restrict vg, const HVX_Vector * restrict vz, uint32_t nvec) {
+    const HVX_Vector v_max_f16 = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0u; i < nvec; ++i) {
+        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(vz[i]);
+        const HVX_Vector raw = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(sig, vg[i]));
+        vg[i]                = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(raw, v_max_f16), v_min_f16);
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_geglu_f16_inplace(
+        HVX_Vector * restrict vg, const HVX_Vector * restrict vz, uint32_t nvec) {
+    const HVX_Vector v_max_f16 = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0u; i < nvec; ++i) {
+        const HVX_Vector z   = vz[i];
+        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(hvx_glu_geglu_arg_f16(z));
+        const HVX_Vector raw = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(z, sig), vg[i]));
+        vg[i]                = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(raw, v_max_f16), v_min_f16);
+    }
+}
+
+static __attribute__((noinline)) void hvx_glu_geglu_quick_f16_inplace(
+        HVX_Vector * restrict vg, const HVX_Vector * restrict vz, uint32_t nvec) {
+    const HVX_Vector v_max_f16 = Q6_Vh_vsplat_R(0x7bff);
+    const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0u; i < nvec; ++i) {
+        const HVX_Vector z   = vz[i];
+        const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(HVX_GLU_ARG_GEGLU_QUICK_F16(z));
+        const HVX_Vector raw = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(z, sig), vg[i]));
+        vg[i]                = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(raw, v_max_f16), v_min_f16);
+    }
+}
+
+static inline void hvx_glu_other_f16_inplace(
+        HVX_Vector * restrict       vg,
+        const HVX_Vector * restrict vz,
+        uint32_t                    nvec,
+        uint8_t                     glu_op) {
+    switch (glu_op) {
+        case HTP_OP_GLU_REGLU:   hvx_glu_reglu_f16_inplace(vg, vz, nvec);       return;
+        case HTP_OP_GLU_SIGMOID: hvx_glu_sigmoid_f16_inplace(vg, vz, nvec);     return;
+        case HTP_OP_GLU_GEGLU:   hvx_glu_geglu_f16_inplace(vg, vz, nvec);       return;
+        default:                 hvx_glu_geglu_quick_f16_inplace(vg, vz, nvec); return;
+    }
+}
+#else
 static __attribute__((noinline)) void hvx_glu_other_f16_inplace(
         HVX_Vector * restrict       vg,
         const HVX_Vector * restrict vz,
@@ -445,6 +510,7 @@ static __attribute__((noinline)) void hvx_glu_other_f16_inplace(
         vg[i]                = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(raw, v_max_f16), v_min_f16);
     }
 }
+#endif
 
 static inline HVX_Vector hvx_glu_eval_f32(HVX_Vector z, uint8_t glu_op) {
     switch (glu_op) {
