@@ -2273,9 +2273,6 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     const int32x4_t vzero = vdupq_n_s32(0);
 
-    ggml_int8x16x2_t q2bytes;
-    uint8_t aux[16];
-
     float sum = 0;
 
     for (int i = 0; i < nb; ++i) {
@@ -2288,49 +2285,60 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
         const uint8x16_t mins_and_scales = vld1q_u8(sc);
         const uint8x16_t scales = vandq_u8(mins_and_scales, m4);
-        vst1q_u8(aux, scales);
+        const uint16x8_t sc_lo  = vmovl_u8(vget_low_u8(scales));
+        const uint16x8_t sc_hi  = vmovl_u8(vget_high_u8(scales));
+        const int32x4_t  sc32_0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc_lo)));
+        const int32x4_t  sc32_1 = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sc_lo)));
+        const int32x4_t  sc32_2 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc_hi)));
+        const int32x4_t  sc32_3 = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sc_hi)));
 
         const uint8x16_t mins = vshrq_n_u8(mins_and_scales, 4);
         const ggml_int16x8x2_t q8sums = ggml_vld1q_s16_x2(y[i].bsums);
-        const ggml_int16x8x2_t mins16 = {{vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mins))), vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(mins)))}};
-        const int32x4_t s0 = vaddq_s32(vmull_s16(vget_low_s16 (mins16.val[0]), vget_low_s16 (q8sums.val[0])),
-                                       vmull_s16(vget_high_s16(mins16.val[0]), vget_high_s16(q8sums.val[0])));
-        const int32x4_t s1 = vaddq_s32(vmull_s16(vget_low_s16 (mins16.val[1]), vget_low_s16 (q8sums.val[1])),
-                                       vmull_s16(vget_high_s16(mins16.val[1]), vget_high_s16(q8sums.val[1])));
+        const int16x8_t mins16_0 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mins)));
+        const int16x8_t mins16_1 = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(mins)));
+        const int32x4_t s0 = vmlal_s16(vmull_s16(vget_low_s16 (mins16_0), vget_low_s16 (q8sums.val[0])),
+                                       vget_high_s16(mins16_0), vget_high_s16(q8sums.val[0]));
+        const int32x4_t s1 = vmlal_s16(vmull_s16(vget_low_s16 (mins16_1), vget_low_s16 (q8sums.val[1])),
+                                       vget_high_s16(mins16_1), vget_high_s16(q8sums.val[1]));
         sum += dmin * vaddvq_s32(vaddq_s32(s0, s1));
 
-        int isum = 0;
-        int is = 0;
+        int32x4_t sumi0 = vzero;
+        int32x4_t sumi1 = vzero;
 
-// We use this macro instead of a function call because for some reason
-// the code runs 2-3% slower, even if the function is declared inline
-#define MULTIPLY_ACCUM_WITH_SCALE(index)\
-        isum += vaddvq_s32(ggml_vdotq_s32(vzero, q2bytes.val[0], q8bytes.val[0])) * aux[is+(index)];\
-        isum += vaddvq_s32(ggml_vdotq_s32(vzero, q2bytes.val[1], q8bytes.val[1])) * aux[is+1+(index)];
+        {
+            const ggml_uint8x16x2_t q2b = ggml_vld1q_u8_x2(q2);
+            const ggml_int8x16x4_t  q8a = ggml_vld1q_s8_x4(q8);
+            const int32x4_t p0 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(q2b.val[0], m3)), q8a.val[0]);
+            const int32x4_t p1 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(q2b.val[1], m3)), q8a.val[1]);
+            const int32x4_t p2 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[0], 2), m3)), q8a.val[2]);
+            const int32x4_t p3 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[1], 2), m3)), q8a.val[3]);
+            sumi0 = vmlaq_s32(sumi0, vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3)), sc32_0);
 
-#define SHIFT_MULTIPLY_ACCUM_WITH_SCALE(shift, index)\
-        q8bytes = ggml_vld1q_s8_x2(q8); q8 += 32;\
-        q2bytes.val[0] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.val[0], (shift)), m3));\
-        q2bytes.val[1] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2bits.val[1], (shift)), m3));\
-        MULTIPLY_ACCUM_WITH_SCALE((index));
+            const ggml_int8x16x4_t  q8b = ggml_vld1q_s8_x4(q8 + 64);
+            const int32x4_t p4 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[0], 4), m3)), q8b.val[0]);
+            const int32x4_t p5 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[1], 4), m3)), q8b.val[1]);
+            const int32x4_t p6 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vshrq_n_u8(q2b.val[0], 6)), q8b.val[2]);
+            const int32x4_t p7 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vshrq_n_u8(q2b.val[1], 6)), q8b.val[3]);
+            sumi1 = vmlaq_s32(sumi1, vpaddq_s32(vpaddq_s32(p4, p5), vpaddq_s32(p6, p7)), sc32_1);
+        }
+        {
+            const ggml_uint8x16x2_t q2b = ggml_vld1q_u8_x2(q2 + 32);
+            const ggml_int8x16x4_t  q8a = ggml_vld1q_s8_x4(q8 + 128);
+            const int32x4_t p0 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(q2b.val[0], m3)), q8a.val[0]);
+            const int32x4_t p1 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(q2b.val[1], m3)), q8a.val[1]);
+            const int32x4_t p2 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[0], 2), m3)), q8a.val[2]);
+            const int32x4_t p3 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[1], 2), m3)), q8a.val[3]);
+            sumi0 = vmlaq_s32(sumi0, vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3)), sc32_2);
 
-        for (int j = 0; j < QK_K/128; ++j) {
-            const ggml_uint8x16x2_t q2bits = ggml_vld1q_u8_x2(q2); q2 += 32;
-
-            ggml_int8x16x2_t q8bytes = ggml_vld1q_s8_x2(q8); q8 += 32;
-            q2bytes.val[0] = vreinterpretq_s8_u8(vandq_u8(q2bits.val[0], m3));
-            q2bytes.val[1] = vreinterpretq_s8_u8(vandq_u8(q2bits.val[1], m3));
-
-            MULTIPLY_ACCUM_WITH_SCALE(0);
-
-            SHIFT_MULTIPLY_ACCUM_WITH_SCALE(2, 2);
-            SHIFT_MULTIPLY_ACCUM_WITH_SCALE(4, 4);
-            SHIFT_MULTIPLY_ACCUM_WITH_SCALE(6, 6);
-
-            is += 8;
+            const ggml_int8x16x4_t  q8b = ggml_vld1q_s8_x4(q8 + 192);
+            const int32x4_t p4 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[0], 4), m3)), q8b.val[0]);
+            const int32x4_t p5 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q2b.val[1], 4), m3)), q8b.val[1]);
+            const int32x4_t p6 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vshrq_n_u8(q2b.val[0], 6)), q8b.val[2]);
+            const int32x4_t p7 = ggml_vdotq_s32(vzero, vreinterpretq_s8_u8(vshrq_n_u8(q2b.val[1], 6)), q8b.val[3]);
+            sumi1 = vmlaq_s32(sumi1, vpaddq_s32(vpaddq_s32(p4, p5), vpaddq_s32(p6, p7)), sc32_3);
         }
 
-        sum += d * isum;
+        sum += d * vaddvq_s32(vaddq_s32(sumi0, sumi1));
     }
 
     *s = sum;
