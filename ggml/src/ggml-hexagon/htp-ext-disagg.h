@@ -1,0 +1,139 @@
+#pragma once
+
+#include "htp-ext-npu.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+struct htp_ext_depth_pivot_model {
+    uint32_t n_layers                   = 32;
+    uint32_t hidden_dim                 = 4096;
+    uint64_t layer_weight_bytes         = 128ULL * 1024 * 1024;
+    uint64_t kv_bytes_per_layer_per_tok = 32ULL * 1024;
+    double   layer_prefill_flops        = 3.0e8;
+    uint64_t layer_decode_bytes         = 128ULL * 1024 * 1024;
+    double   local_tflops               = 18.0;
+    double   ext_tflops                 = 90.0;
+};
+
+struct htp_ext_depth_pivot_load {
+    uint32_t n_prompt_tokens     = 512;
+    uint32_t n_gen_tokens        = 64;
+    uint32_t kv_seq_len          = 512;
+    uint32_t prefill_queue_depth = 1;
+    uint32_t decode_queue_depth  = 1;
+    double   local_congestion    = 1.0;
+    double   ext_congestion      = 1.0;
+    double   comp_wire_ratio     = 3.76;
+    double   ttft_weight         = 0.5;
+};
+
+struct htp_ext_depth_pivot_plan {
+    uint32_t pivot_layer           = 0; // layers [0, pivot_layer) on local SoC; [pivot_layer, n_layers) on external NPU
+    bool     migrated              = false;
+    double   est_ttft_ms           = 0.0;
+    double   est_tpot_ms           = 0.0;
+    double   est_boundary_xfer_us  = 0.0;
+    double   est_kv_handoff_us     = 0.0;
+    uint64_t local_resident_bytes  = 0;
+    uint64_t ext_resident_bytes    = 0;
+    double   cost_improvement_pct  = 0.0;
+};
+
+// Dynamic intermediate-layer PD disaggregation planner (DepthPivot) for SoC + external NPU
+class htp_ext_depth_pivot_planner {
+public:
+    htp_ext_depth_pivot_planner(const htp_ext_npu_caps &          local_caps,
+                                const htp_ext_npu_caps &          ext_caps,
+                                const htp_ext_depth_pivot_model & model,
+                                double                            hysteresis_pct = 2.0);
+
+    htp_ext_depth_pivot_plan plan(const htp_ext_depth_pivot_load & load);
+
+    double estimate_boundary_xfer_us(uint32_t pivot_layer, const htp_ext_depth_pivot_load & load) const;
+
+    uint32_t current_pivot() const { return current_pivot_; }
+    uint64_t plan_count() const { return n_plans_; }
+    uint64_t migration_count() const { return n_migrations_; }
+
+private:
+    struct eval_result {
+        bool     feasible             = false;
+        double   ttft_ms              = 0.0;
+        double   tpot_ms              = 0.0;
+        double   boundary_xfer_us     = 0.0;
+        double   kv_handoff_us        = 0.0;
+        double   objective            = 0.0;
+        uint64_t local_resident_bytes = 0;
+        uint64_t ext_resident_bytes   = 0;
+    };
+
+    eval_result evaluate(uint32_t pivot_layer, const htp_ext_depth_pivot_load & load) const;
+
+    htp_ext_npu_caps          local_;
+    htp_ext_npu_caps          ext_;
+    htp_ext_depth_pivot_model model_;
+    double                    hysteresis_pct_ = 2.0;
+    bool                      has_pivot_      = false;
+    uint32_t                  current_pivot_  = 0;
+    uint64_t                  n_plans_        = 0;
+    uint64_t                  n_migrations_   = 0;
+};
+
+enum htp_ext_rac_mode {
+    HTP_EXT_RAC_Q8_RESIDUAL = 0, // grouped-affine (alpha, beta) + INT8 residual (38 B / 32 elems)
+    HTP_EXT_RAC_Q4_RESIDUAL = 1, // grouped-affine (alpha, beta) + INT4 residual (22 B / 32 elems)
+    HTP_EXT_RAC_AUTO        = 2, // adaptive per-group Q4/Q8/direct-Q8 fallback based on residual energy ratio
+};
+
+struct htp_ext_rac_result {
+    bool   ok                = false;
+    size_t raw_bytes         = 0;
+    size_t wire_bytes        = 0;
+    double wire_ratio        = 1.0;
+    size_t n_groups_q4       = 0;
+    size_t n_groups_q8       = 0;
+    size_t n_groups_fallback = 0;
+};
+
+struct htp_ext_rac_stats {
+    uint64_t total_raw_bytes  = 0;
+    uint64_t total_wire_bytes = 0;
+    uint64_t total_groups_q4  = 0;
+    uint64_t total_groups_q8  = 0;
+    uint64_t total_groups_fb  = 0;
+
+    double wire_ratio() const {
+        return total_wire_bytes > 0 ? (double) total_raw_bytes / (double) total_wire_bytes : 1.0;
+    }
+};
+
+// Reference-Aware grouped-affine residual activation codec (RAC) for PCIe/MHI boundary tensors
+class htp_ext_rac_codec {
+public:
+    static constexpr size_t GROUP_SIZE = 32;
+
+    explicit htp_ext_rac_codec(double q4_energy_thresh = 0.20, double q8_energy_thresh = 0.85);
+
+    htp_ext_rac_result encode(const float *          src,
+                              const float *          ref,
+                              size_t                 n_elems,
+                              htp_ext_rac_mode       mode,
+                              std::vector<uint8_t> & out_wire);
+
+    bool decode(const std::vector<uint8_t> & wire,
+                const float *                ref,
+                size_t                       n_elems,
+                float *                      dst) const;
+
+    static double cosine_similarity(const float * a, const float * b, size_t n_elems);
+
+    const htp_ext_rac_stats & stats() const { return stats_; }
+    void reset_stats() { stats_ = {}; }
+
+private:
+    double            q4_energy_thresh_ = 0.20;
+    double            q8_energy_thresh_ = 0.85;
+    htp_ext_rac_stats stats_;
+};

@@ -15,6 +15,8 @@ set(HEXAGON_HOST_SOURCES
     htp-repack.h
     htp-ext-npu.cpp
     htp-ext-npu.h
+    htp-ext-disagg.cpp
+    htp-ext-disagg.h
     htp-transport.cpp
     htp-transport.h
     htp-drv.h
