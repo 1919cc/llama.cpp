@@ -2971,7 +2971,51 @@ static __attribute__((noinline)) HVX_Vector hvx_vec_gelu_f32(HVX_Vector x) {
     return hvx_vec_gelu_f32_inline(x);
 }
 
-static inline void hvx_gelu_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+// Compute sigmoid from pre-scaled v_qf = 0.5 * arg * log2(e) in Vqf32 with 3-step Goldschmidt
+static inline HVX_Vector hvx_unary_sigmoid_from_log2_f32_3it(HVX_Vector v_qf,
+                                                             HVX_Vector guard_x,
+                                                             HVX_Vector one,
+                                                             HVX_Vector max_x,
+                                                             HVX_Vector min_x) {
+    const HVX_Vector zero      = Q6_V_vzero();
+    const HVX_Vector c_log2f   = Q6_V_vsplat_R(FAST_SIGMOID_LOG2F);
+    const HVX_Vector c1_qf     = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(FAST_SIGMOID_C1), zero);
+    const HVX_Vector c2_qf     = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(FAST_SIGMOID_C2), zero);
+    const HVX_Vector inv_aprox = Q6_V_vsplat_R(0x7EEEEBB3);
+
+    HVX_Vector in_int = hvx_vec_truncate_f32(Q6_Vsf_equals_Vqf32(v_qf));
+    HVX_Vector f      = Q6_Vqf32_vsub_Vqf32Vsf(v_qf, Q6_Vsf_equals_Vw(in_int));
+    HVX_Vector ff     = Q6_Vqf32_vmpy_Vqf32Vqf32(f, f);
+
+    HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(ff, c2_qf), c_log2f);
+    HVX_Vector v2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f, c1_qf), ff), f);
+
+    HVX_Vector v3 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(v2, v1)), in_int, 24);
+    HVX_Vector v4 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(v2, v1));
+#if __HVX_ARCH__ >= 79
+    HVX_Vector v5   = Q6_Vsf_vsub_VsfVsf(v3, v4);
+    HVX_Vector r0   = Q6_Vw_vsub_VwVw(inv_aprox, v5);
+    HVX_Vector e_qf = Q6_Vqf32_vsub_VsfVsf(one, Q6_Vsf_vmpy_VsfVsf(r0, v5));
+#else
+    HVX_Vector v5   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v3, v4));
+    HVX_Vector r0   = Q6_Vw_vsub_VwVw(inv_aprox, v5);
+    HVX_Vector e_qf = Q6_Vqf32_vsub_VsfVsf(one, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r0, v5)));
+#endif
+
+    HVX_Vector e2  = Q6_Vqf32_vmpy_Vqf32Vqf32(e_qf, e_qf);
+    HVX_Vector q1  = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(r0, zero), Q6_Vqf32_vadd_Vqf32Vsf(e_qf, one));
+    HVX_Vector e4  = Q6_Vqf32_vmpy_Vqf32Vqf32(e2, e2);
+    HVX_Vector q2  = Q6_Vqf32_vmpy_Vqf32Vqf32(q1, Q6_Vqf32_vadd_Vqf32Vsf(e2, one));
+    HVX_Vector q3  = Q6_Vqf32_vmpy_Vqf32Vqf32(q2, Q6_Vqf32_vadd_Vqf32Vsf(e4, one));
+    HVX_Vector out = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(v3, zero), q3));
+
+    const HVX_VectorPred pred_max = Q6_Q_vcmp_gt_VsfVsf(max_x, guard_x);
+    const HVX_VectorPred pred_min = Q6_Q_vcmp_gt_VsfVsf(guard_x, min_x);
+    out                           = Q6_V_vmux_QVV(pred_max, out, one);
+    return Q6_V_vmux_QVV(pred_min, out, zero);
+}
+
+static __attribute__((noinline)) void hvx_gelu_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
     assert((unsigned long) dst % 128 == 0);
     assert((unsigned long) src % 128 == 0);
 
@@ -2981,22 +3025,25 @@ static inline void hvx_gelu_f32_aa(uint8_t * restrict dst, const uint8_t * restr
     const uint32_t nvec = n / VLEN_FP32;
     const uint32_t nloe = n % VLEN_FP32;
 
-    const HVX_Vector zero      = Q6_V_vzero();
-    const HVX_Vector v_2c      = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(2.0f * 0.044715f * 0.7978845608028654f), zero);
-    const HVX_Vector v_2s      = hvx_vec_splat_f32(2.0f * 0.7978845608028654f);
-    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
-    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+    const HVX_Vector zero     = Q6_V_vzero();
+    const HVX_Vector v_a_log2 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(0.044715f * 0.7978845608028654f * 1.442695022f), zero);
+    const HVX_Vector v_b_log2 = hvx_vec_splat_f32(0.7978845608028654f * 1.442695022f);
+    const HVX_Vector v_one    = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_x  = hvx_vec_splat_f32(9.987f);
+    const HVX_Vector v_min_x  = hvx_vec_splat_f32(-9.987f);
 
     uint32_t i = 0;
-    _Pragma("clang loop unroll(disable)")
+    _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        HVX_Vector x  = vsrc[i];
-        HVX_Vector u2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(
-            Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x), v_2c), v_2s),
-            Q6_Vqf32_vadd_VsfVsf(x, zero)));
-        HVX_Vector s  = hvx_vec_fast_sigmoid_f32_guard(u2, v_one, v_max_exp, v_min_exp);
-        vdst[i]       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, s));
+        HVX_Vector x    = vsrc[i];
+        HVX_Vector coef = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x), v_a_log2), v_b_log2);
+        HVX_Vector v_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(coef, Q6_Vqf32_vadd_VsfVsf(x, zero));
+        HVX_Vector s    = hvx_unary_sigmoid_from_log2_f32_3it(v_qf, x, v_one, v_max_x, v_min_x);
+#if __HVX_ARCH__ >= 79
+        vdst[i] = Q6_Vsf_vmpy_VsfVsf(x, s);
+#else
+        vdst[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, s));
+#endif
     }
     if (nloe) {
         hvx_vec_store_a(&vdst[i], nloe * sizeof(float), hvx_vec_gelu_f32(vsrc[i]));
@@ -3042,19 +3089,32 @@ static __attribute__((noinline)) HVX_Vector hvx_vec_gelu_quick_f32(HVX_Vector x)
     return hvx_vec_gelu_quick_f32_inline(x);
 }
 
-static inline void hvx_gelu_quick_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+static __attribute__((noinline)) void hvx_gelu_quick_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
     assert((unsigned long) dst % 128 == 0);
     assert((unsigned long) src % 128 == 0);
 
-    HVX_Vector * restrict vdst = (HVX_Vector *) dst;
-    HVX_Vector * restrict vsrc = (HVX_Vector *) src;
+    HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
 
     const uint32_t nvec = n / VLEN_FP32;
     const uint32_t nloe = n % VLEN_FP32;
 
+    const HVX_Vector v_scale_log2 = hvx_vec_splat_f32(1.702f * 0.721347511f);
+    const HVX_Vector v_one        = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_x      = hvx_vec_splat_f32(51.116f);
+    const HVX_Vector v_min_x      = hvx_vec_splat_f32(-51.116f);
+
     uint32_t i = 0;
+    _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        vdst[i] = hvx_vec_gelu_quick_f32(vsrc[i]);
+        HVX_Vector x    = vsrc[i];
+        HVX_Vector v_qf = Q6_Vqf32_vmpy_VsfVsf(x, v_scale_log2);
+        HVX_Vector s    = hvx_unary_sigmoid_from_log2_f32_3it(v_qf, x, v_one, v_max_x, v_min_x);
+#if __HVX_ARCH__ >= 79
+        vdst[i] = Q6_Vsf_vmpy_VsfVsf(x, s);
+#else
+        vdst[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, s));
+#endif
     }
     if (nloe) {
         hvx_vec_store_a(&vdst[i], nloe * sizeof(float), hvx_vec_gelu_quick_f32(vsrc[i]));
@@ -3067,15 +3127,25 @@ static inline HVX_Vector hvx_vec_gelu_quick_f16(HVX_Vector x) {
     return hvx_vec_mul_f16_f16(x, hvx_vec_fast_sigmoid_f16(scaled));
 }
 
-static inline void hvx_gelu_quick_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+static __attribute__((noinline)) void hvx_gelu_quick_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
     HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
 
     const uint32_t nvec = n / VLEN_FP16;
     const uint32_t nloe = n % VLEN_FP16;
 
-    _Pragma("clang loop pipeline(disable) unroll(disable)")
-    for (uint32_t i = 0; i < nvec; i++) {
+    const HVX_Vector v_scale = hvx_vec_splat_f16(1.702f);
+
+    uint32_t i = 0;
+    _Pragma("clang loop unroll(disable)")
+    for (; i + 2 <= nvec; i += 2) {
+        HVX_Vector x0 = vsrc[i + 0];
+        HVX_Vector x1 = vsrc[i + 1];
+        HVX_VectorPair sp = hvx_vec_fast_sigmoid_f16_pair(hvx_vec_mul_f16_f16(x0, v_scale), hvx_vec_mul_f16_f16(x1, v_scale));
+        vdst[i + 0] = hvx_vec_mul_f16_f16(x0, Q6_V_lo_W(sp));
+        vdst[i + 1] = hvx_vec_mul_f16_f16(x1, Q6_V_hi_W(sp));
+    }
+    if (i < nvec) {
         vdst[i] = hvx_vec_gelu_quick_f16(vsrc[i]);
     }
     if (nloe) {
