@@ -417,6 +417,11 @@ static void repack_to_tiled_grid_32(ggml_tensor * t, const void * data, size_t o
 template <typename DstElemT, int ELEMS_PER_KTILE, typename UnpackTileFn>
 static void unpack_from_tiled_grid_32(void * data, const ggml_tensor * t, size_t offset, size_t size,
                                       size_t tile_size, UnpackTileFn && unpack_tile) {
+    GGML_ASSERT(offset + size <= ggml_nbytes(t));
+    if (size == 0) {
+        return;
+    }
+
     uint8_t * dst_bytes = (uint8_t *) data;
     const int64_t ne0 = t->ne[0];
     const int64_t ne1 = t->ne[1];
@@ -435,6 +440,7 @@ static void unpack_from_tiled_grid_32(void * data, const ggml_tensor * t, size_t
     }
 
     const int64_t row_stride = (ne0 / (32 / ELEMS_PER_KTILE));
+    std::vector<DstElemT> band_buf;
 
     for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
         const size_t cur_start_byte     = (std::max)(offset, (size_t) slice_idx * slice_size);
@@ -448,14 +454,42 @@ static void unpack_from_tiled_grid_32(void * data, const ggml_tensor * t, size_t
         const int start_ct = (int) (start_row / 32);
         const int end_ct   = (std::min)((int) ((end_row + 31) / 32), n_col_tiles);
 
-        DstElemT * dst_slice = (DstElemT *) (dst_bytes + (cur_start_byte - offset));
+        uint8_t * dst_slice_bytes  = dst_bytes + (cur_start_byte - offset);
         const uint8_t * matrix_src = (const uint8_t *) t->data + slice_idx * matrix_size;
 
+        const bool whole_rows = (slice_offset_start % row_size_bytes == 0) && (slice_offset_end % row_size_bytes == 0);
+        const bool aligned    = ((uintptr_t) dst_slice_bytes % alignof(DstElemT)) == 0;
+        if (whole_rows && aligned) {
+            DstElemT * dst_slice = (DstElemT *) dst_slice_bytes;
+            for (int ct = start_ct; ct < end_ct; ct++) {
+                for (int kt = 0; kt < n_k_tiles; kt++) {
+                    const uint8_t * tile_src = matrix_src + ((size_t) ct * n_k_tiles + kt) * tile_size;
+                    unpack_tile(dst_slice, tile_src, ne0, start_row, end_row, row_stride, ct, kt);
+                }
+            }
+            continue;
+        }
+
+        // Streaming partial/unaligned path: stage at most one 32-row tile band at a time
         for (int ct = start_ct; ct < end_ct; ct++) {
+            const int64_t band_start_row = (std::max)(start_row, (int64_t) ct * 32);
+            const int64_t band_end_row   = (std::min)(end_row,   (int64_t) (ct + 1) * 32);
+            const size_t  band_elems     = (size_t) (band_end_row - band_start_row) * (size_t) row_stride;
+            if (band_buf.size() < band_elems) {
+                band_buf.resize(band_elems);
+            }
             for (int kt = 0; kt < n_k_tiles; kt++) {
                 const uint8_t * tile_src = matrix_src + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                unpack_tile(dst_slice, tile_src, ne0, start_row, end_row, row_stride, ct, kt);
+                unpack_tile(band_buf.data(), tile_src, ne0, band_start_row, band_end_row, row_stride, ct, kt);
             }
+
+            const size_t band_byte_begin = (size_t) band_start_row * row_size_bytes;
+            const size_t band_byte_end   = (size_t) band_end_row * row_size_bytes;
+            const size_t copy_begin      = (std::max)(band_byte_begin, slice_offset_start);
+            const size_t copy_end        = (std::min)(band_byte_end,   slice_offset_end);
+            memcpy(dst_slice_bytes + (copy_begin - slice_offset_start),
+                   (const uint8_t *) band_buf.data() + (copy_begin - band_byte_begin),
+                   copy_end - copy_begin);
         }
     }
 }
@@ -782,6 +816,9 @@ static void repack_q2_0_tiled(ggml_tensor * t, const void * data, size_t offset,
 static void repack_tiled_q2_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
     GGML_ASSERT(t->ne[0] % 64 == 0);
     GGML_ASSERT(offset + size <= ggml_nbytes(t));
+    if (size == 0) {
+        return;
+    }
 
     const size_t first_block = offset / sizeof(block_q2_0);
     const size_t end_block = (offset + size + sizeof(block_q2_0) - 1) / sizeof(block_q2_0);
@@ -814,7 +851,9 @@ static void repack_tiled_q2_0(void * data, const ggml_tensor * t, size_t offset,
         const size_t block_begin = block_index * sizeof(block_q2_0);
         const size_t copy_begin = (std::max)(block_begin, offset);
         const size_t copy_end = (std::min)(block_begin + sizeof(block_q2_0), offset + size);
-        memcpy((uint8_t *) data + copy_begin - offset, (const uint8_t *) &block + copy_begin - block_begin, copy_end - copy_begin);
+        memcpy((uint8_t *) data + (copy_begin - offset),
+               (const uint8_t *) &block + (copy_begin - block_begin),
+               copy_end - copy_begin);
     }
 }
 
@@ -1519,55 +1558,50 @@ static void repack_q1_0_tiled(ggml_tensor * t, const void * data, size_t offset,
 }
 
 static void repack_tiled_q1_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q1_0 * dst_matrix = (block_q1_0 *) data;
-    const int64_t ne0 = t->ne[0];
-    const int64_t ne1 = t->ne[1];
-    const int64_t ne2 = t->ne[2];
-    const int64_t ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up(ne1, 32) / 32;
-    const int n_k_tiles = ne0 / QK1_0;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q1_0;
-    const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
-    const size_t row_size_bytes = ggml_row_size(t->type, ne0);
-    const size_t slice_size = ne1 * row_size_bytes;
-    const int64_t start_slice = offset / slice_size;
-    const int64_t end_slice = (std::min)((int64_t) ((offset + size + slice_size - 1) / slice_size), ne2 * ne3);
+    GGML_ASSERT(t->ne[0] % QK1_0 == 0);
+    GGML_ASSERT(offset + size <= ggml_nbytes(t));
+    if (size == 0) {
+        return;
+    }
 
-    GGML_ASSERT(ne0 % QK1_0 == 0);
+    const size_t blocks_per_row   = (size_t) (t->ne[0] / QK1_0);
+    const size_t blocks_per_slice = (size_t) t->ne[1] * blocks_per_row;
+    const size_t n_col_tiles      = (size_t) (hex_round_up(t->ne[1], 32) / 32);
+    const size_t n_k_tiles        = blocks_per_row;
+    const size_t tile_size        = HTP_TENSOR_TILE_SIZE_Q1_0;
+    const size_t matrix_size      = n_col_tiles * n_k_tiles * tile_size;
 
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const size_t cur_start_byte = (std::max)(offset, (size_t) slice_idx * slice_size);
-        const size_t cur_end_byte = (std::min)(offset + size, (size_t) (slice_idx + 1) * slice_size);
-        const int64_t start_row = (cur_start_byte - (size_t) slice_idx * slice_size) / row_size_bytes;
-        const int64_t end_row = (std::min)((int64_t) ((cur_end_byte - (size_t) slice_idx * slice_size + row_size_bytes - 1) / row_size_bytes), ne1);
-        block_q1_0 * dst_slice = dst_matrix + (cur_start_byte - offset) / sizeof(block_q1_0);
-        const uint8_t * matrix_src = (const uint8_t *) t->data + slice_idx * matrix_size;
+    const size_t first_block = offset / sizeof(block_q1_0);
+    const size_t end_block   = (offset + size + sizeof(block_q1_0) - 1) / sizeof(block_q1_0);
 
-        for (int ct = start_row / 32; ct < (end_row + 31) / 32; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                const uint8_t * tile_src = matrix_src + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
+    for (size_t block_index = first_block; block_index < end_block; ++block_index) {
+        const size_t slice    = block_index / blocks_per_slice;
+        const size_t in_slice = block_index % blocks_per_slice;
+        const size_t r        = in_slice / blocks_per_row;
+        const size_t kt       = in_slice % blocks_per_row;
+        const size_t ct       = r / 32;
+        const int    row      = (int) (r % 32);
 
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = ct * 32 + row;
-                    if (r < start_row || r >= end_row) {
-                        continue;
-                    }
+        const uint8_t *   tile_src  = (const uint8_t *) t->data + slice * matrix_size + (ct * n_k_tiles + kt) * tile_size;
+        const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
 
-                    block_q1_0 & block = dst_slice[(r - start_row) * n_k_tiles + kt];
-                    memset(block.qs, 0, sizeof(block.qs));
-                    block.d = scale_src[row];
-                    for (int k = 0; k < QK1_0; k++) {
-                        int byte_offset;
-                        int bit;
-                        q1_0_tiled_bit_location(k, row, byte_offset, bit);
-                        if (tile_src[byte_offset] & (1u << bit)) {
-                            block.qs[k / 8] |= (uint8_t) (1u << (k % 8));
-                        }
-                    }
-                }
+        block_q1_0 block = {};
+        block.d = scale_src[row];
+        for (int k = 0; k < QK1_0; k++) {
+            int byte_offset;
+            int bit;
+            q1_0_tiled_bit_location(k, row, byte_offset, bit);
+            if (tile_src[byte_offset] & (1u << bit)) {
+                block.qs[k / 8] |= (uint8_t) (1u << (k % 8));
             }
         }
+
+        const size_t block_begin = block_index * sizeof(block_q1_0);
+        const size_t copy_begin  = (std::max)(block_begin, offset);
+        const size_t copy_end    = (std::min)(block_begin + sizeof(block_q1_0), offset + size);
+        memcpy((uint8_t *) data + (copy_begin - offset),
+               (const uint8_t *) &block + (copy_begin - block_begin),
+               copy_end - copy_begin);
     }
 }
 
@@ -2687,6 +2721,9 @@ static void repack_tiled_iq_codebook(void * data, const ggml_tensor * t, size_t 
 static void repack_tiled_nvfp4(void * data, const ggml_tensor * t, size_t offset, size_t size) {
     GGML_ASSERT(t->ne[0] % QK_NVFP4 == 0);
     GGML_ASSERT(offset + size <= ggml_nbytes(t));
+    if (size == 0) {
+        return;
+    }
 
     const size_t blocks_per_row   = t->ne[0] / QK_NVFP4;
     const size_t blocks_per_slice = t->ne[1] * blocks_per_row;
@@ -2718,7 +2755,9 @@ static void repack_tiled_nvfp4(void * data, const ggml_tensor * t, size_t offset
         const size_t block_begin = block_index * sizeof(block_nvfp4);
         const size_t copy_begin  = (std::max)(block_begin, offset);
         const size_t copy_end    = (std::min)(block_begin + sizeof(block_nvfp4), offset + size);
-        memcpy((uint8_t *) data + copy_begin - offset, (const uint8_t *) &b + copy_begin - block_begin, copy_end - copy_begin);
+        memcpy((uint8_t *) data + (copy_begin - offset),
+               (const uint8_t *) &b + (copy_begin - block_begin),
+               copy_end - copy_begin);
     }
 }
 
