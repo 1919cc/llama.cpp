@@ -597,3 +597,144 @@ private:
     std::vector<event_state>       events_;
     std::vector<htp_ext_stream_timing> timeline_;
 };
+
+// Prefetch-Steered Routing (PSR, arXiv:2610.34721): deterministic logical expert cache
+// decoupled from physical PCIe/DDR transfer arrival jitter.
+struct htp_ext_psr_config {
+    uint32_t n_experts             = 64;
+    uint32_t top_k                 = 4;
+    uint32_t cache_capacity        = 16;
+    uint64_t expert_bytes          = 64ULL * 1024 * 1024;
+    uint64_t soc_vmem_budget_bytes = 3865470566ULL; // 3.60 GiB safe cap (< 3.8 GB CDSP)
+    uint32_t max_inserts_per_token = 2;
+    float    steer_margin_tau      = 0.15f;
+    double   pcie_fetch_us         = 180.0;
+};
+
+struct htp_ext_psr_step_result {
+    std::vector<uint32_t> selected_experts;
+    std::vector<float>    selected_weights;
+    uint32_t              logical_hits     = 0;
+    uint32_t              logical_misses   = 0;
+    uint32_t              steered_count    = 0;
+    uint32_t              baseline_misses  = 0;
+    double                step_stall_us    = 0.0;
+    double                baseline_stall_us = 0.0;
+};
+
+struct htp_ext_psr_stats {
+    uint64_t n_steps              = 0;
+    uint64_t total_selected       = 0;
+    uint64_t total_logical_hits   = 0;
+    uint64_t total_logical_misses = 0;
+    uint64_t total_steered        = 0;
+    uint64_t total_baseline_misses = 0;
+    uint32_t effective_capacity   = 0;
+    uint64_t resident_bytes       = 0;
+    double   total_stall_us       = 0.0;
+    double   baseline_stall_us    = 0.0;
+};
+
+class htp_ext_psr_router {
+public:
+    explicit htp_ext_psr_router(const htp_ext_psr_config & cfg);
+
+    // Physical transfer jitter_us affects only latency accounting, never logical routing.
+    htp_ext_psr_step_result step(
+        const std::vector<float> &    logits,
+        const std::vector<uint32_t> & predicted_prefetch,
+        double                        physical_jitter_us = 0.0);
+
+    bool is_logical_resident(uint32_t expert_id) const;
+    uint32_t effective_capacity() const { return eff_capacity_; }
+    const htp_ext_psr_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    struct cache_slot {
+        uint32_t expert_id = 0;
+        uint64_t last_use  = 0;
+    };
+
+    void touch_or_insert(std::vector<cache_slot> & cache, uint32_t cap, uint32_t expert_id, uint64_t & clock);
+    static bool cache_contains(const std::vector<cache_slot> & cache, uint32_t expert_id);
+
+    htp_ext_psr_config      cfg_;
+    uint32_t                eff_capacity_  = 0;
+    uint64_t                psr_clock_     = 0;
+    uint64_t                base_clock_    = 0;
+    std::vector<cache_slot> psr_cache_;
+    std::vector<cache_slot> base_lru_cache_;
+    htp_ext_psr_stats       stats_;
+};
+
+// ConServe (arXiv:2606.01839): observation-based conversation-level disaggregated scheduler
+// pinning multi-turn agentic tails after a single exact compressed KV handoff.
+struct htp_ext_conserve_tier {
+    uint32_t tier_id          = 0;
+    bool     is_soc           = false;
+    uint64_t kv_budget_bytes  = 0;
+    uint64_t kv_used_bytes    = 0;
+    double   prefill_tok_s    = 10000.0;
+    double   decode_tok_s     = 100.0;
+    double   link_bw_gbps     = 24.0;
+    double   power_watts      = 10.0;
+};
+
+struct htp_ext_conserve_assignment {
+    uint64_t          conv_id         = 0;
+    uint32_t          prefill_tier_id = 0;
+    uint32_t          decode_tier_id  = 0;
+    htp_ext_comp_mode kv_comp         = HTP_EXT_COMP_KV2_TURBO;
+    uint64_t          kv_bytes_pinned = 0;
+    uint64_t          wire_kv_bytes   = 0;
+    double            est_ttfet_ms    = 0.0;
+    bool              accepted        = false;
+};
+
+struct htp_ext_conserve_stats {
+    uint64_t n_conversations       = 0;
+    uint64_t n_turns_total         = 0;
+    uint64_t total_kv_migrations   = 0;
+    uint64_t per_turn_naive_migs   = 0;
+    uint64_t total_wire_kv_bytes   = 0;
+    uint64_t naive_wire_kv_bytes   = 0;
+    double   total_ttfet_ms        = 0.0;
+    double   naive_ttfet_ms        = 0.0;
+};
+
+class htp_ext_conserve_scheduler {
+public:
+    explicit htp_ext_conserve_scheduler(const std::vector<htp_ext_conserve_tier> & tiers);
+
+    htp_ext_conserve_assignment begin_conversation(
+        uint64_t          conv_id,
+        uint32_t          first_turn_prompt_tokens,
+        uint64_t          kv_bytes_per_token,
+        htp_ext_comp_mode kv_comp);
+
+    bool append_turn(
+        uint64_t conv_id,
+        uint32_t new_prompt_tokens,
+        uint32_t gen_tokens);
+
+    bool end_conversation(uint64_t conv_id);
+
+    const std::vector<htp_ext_conserve_tier> & tiers() const { return tiers_; }
+    const htp_ext_conserve_stats & stats() const { return stats_; }
+
+private:
+    struct conv_state {
+        uint64_t          conv_id            = 0;
+        uint32_t          decode_tier_idx    = 0;
+        uint64_t          kv_bytes_per_token = 0;
+        uint64_t          kv_bytes_pinned    = 0;
+        htp_ext_comp_mode kv_comp            = HTP_EXT_COMP_KV2_TURBO;
+    };
+
+    static double comp_ratio_for(htp_ext_comp_mode mode);
+
+    std::vector<htp_ext_conserve_tier> tiers_;
+    std::vector<conv_state>            active_convs_;
+    htp_ext_conserve_stats             stats_;
+};

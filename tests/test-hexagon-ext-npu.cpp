@@ -1151,6 +1151,139 @@ static int test_p2p_fabric_moe_alltoall_compressed() {
     return 0;
 }
 
+static int test_psr_deterministic_cache_aware_routing() {
+    htp_ext_psr_config cfg;
+    cfg.n_experts             = 64;
+    cfg.top_k                 = 4;
+    cfg.cache_capacity        = 32; // capped down by SoC vmem budget below
+    cfg.expert_bytes          = 256ULL * 1024 * 1024;
+    cfg.soc_vmem_budget_bytes = 3865470566ULL; // 3.60 GiB -> fits at most 14 experts
+    cfg.max_inserts_per_token = 2;
+    cfg.steer_margin_tau      = 0.30f;
+    cfg.pcie_fetch_us         = 200.0;
+
+    htp_ext_psr_router r_no_jitter(cfg);
+    htp_ext_psr_router r_high_jitter(cfg);
+    htp_ext_psr_router r_var_jitter(cfg);
+
+    // Enforce strict <= 3.60 GiB SoC resident cap
+    CHECK(r_no_jitter.effective_capacity() == 14u);
+
+    constexpr size_t N_STEPS = 128;
+    uint32_t rng = 0x51a7f321u;
+    auto next_u = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return rng;
+    };
+
+    for (size_t step = 0; step < N_STEPS; ++step) {
+        std::vector<float> logits(cfg.n_experts, -2.0f);
+        // 8 hot experts + 16 warm correlated experts + random cold spikes with borderline margins
+        const uint32_t cluster = (uint32_t) ((step / 8u) % 4u) * 4u + 8u;
+        for (uint32_t e = 0; e < 8u; ++e) {
+            logits[e] = 1.6f + 0.25f * (float) (next_u() & 0xFFu) / 255.0f;
+        }
+        for (uint32_t e = cluster; e < cluster + 4u; ++e) {
+            logits[e] = 1.75f + 0.20f * (float) (next_u() & 0xFFu) / 255.0f;
+        }
+        const uint32_t cold0 = 24u + (next_u() % 40u);
+        const uint32_t cold1 = 24u + (next_u() % 40u);
+        logits[cold0] = 1.85f; // borderline cold expert within tau of warm residents
+        logits[cold1] = 1.82f;
+
+        std::vector<uint32_t> pred = { cluster, cluster + 1u, (cluster + 4u) % 24u };
+        const double var_j = (step & 1u) ? 450.0 : 0.0;
+
+        const auto a = r_no_jitter.step(logits, pred, 0.0);
+        const auto b = r_high_jitter.step(logits, pred, 300.0);
+        const auto c = r_var_jitter.step(logits, pred, var_j);
+
+        // Bit-exact semantic routing determinism regardless of PCIe transfer jitter
+        CHECK(a.selected_experts == b.selected_experts);
+        CHECK(a.selected_experts == c.selected_experts);
+        CHECK(a.selected_weights == b.selected_weights);
+        CHECK(a.selected_weights == c.selected_weights);
+        CHECK(a.selected_experts.size() == cfg.top_k);
+        float wsum = 0.0f;
+        for (float w : a.selected_weights) {
+            CHECK(w > 0.0f && w <= 1.0f);
+            wsum += w;
+        }
+        CHECK(std::fabs(wsum - 1.0f) < 1e-5f);
+    }
+
+    const auto & st = r_no_jitter.stats();
+    CHECK(st.resident_bytes <= cfg.soc_vmem_budget_bytes);
+    CHECK(st.total_steered > 0);
+    CHECK(st.total_logical_misses * 2u <= st.total_baseline_misses);
+    CHECK(st.total_stall_us * 2.0 <= st.baseline_stall_us);
+    return 0;
+}
+
+static int test_conserve_conversation_level_disagg_scheduler() {
+    std::vector<htp_ext_conserve_tier> tiers(3);
+    // Tier 0: SoC HTP0 (oversized request must be clamped to 3.60 GiB)
+    tiers[0].tier_id         = 0;
+    tiers[0].is_soc          = true;
+    tiers[0].kv_budget_bytes = 6ULL * 1024 * 1024 * 1024;
+    tiers[0].prefill_tok_s   = 18000.0;
+    tiers[0].decode_tok_s    = 140.0;
+    tiers[0].link_bw_gbps    = 24.0;
+    tiers[0].power_watts     = 6.0;
+    // Tier 1 & 2: Discrete PCIe Hexagon eNPUs (high-TOPS prefill + 16 GiB LPDDR5X)
+    for (uint32_t i = 1; i <= 2; ++i) {
+        tiers[i].tier_id         = i;
+        tiers[i].is_soc          = false;
+        tiers[i].kv_budget_bytes = 16ULL * 1024 * 1024 * 1024;
+        tiers[i].prefill_tok_s   = (i == 1) ? 45000.0 : 38000.0;
+        tiers[i].decode_tok_s    = 180.0;
+        tiers[i].link_bw_gbps    = 32.0;
+        tiers[i].power_watts     = 35.0;
+    }
+
+    htp_ext_conserve_scheduler sched(tiers);
+    CHECK(sched.tiers()[0].kv_budget_bytes == 3865470566ULL);
+
+    constexpr uint64_t KV_BYTES_PER_TOK = 131072ULL; // 128 KiB/tok
+    constexpr uint32_t N_CONVS          = 12;
+    constexpr uint32_t N_TURNS          = 8;
+
+    uint32_t tier_assign_counts[3] = { 0, 0, 0 };
+    for (uint32_t c = 0; c < N_CONVS; ++c) {
+        const auto a = sched.begin_conversation(1000u + c, 2048u, KV_BYTES_PER_TOK, HTP_EXT_COMP_KV2_TURBO);
+        CHECK(a.accepted);
+        CHECK(a.prefill_tier_id == 1u); // highest-TOPS eNPU selected for long Turn-0 prefill
+        CHECK(a.decode_tier_id < 3u);
+        tier_assign_counts[a.decode_tier_id]++;
+    }
+    // Load balancing must spread conversations across available tiers without violating SoC cap
+    CHECK(tier_assign_counts[0] > 0 && tier_assign_counts[1] > 0 && tier_assign_counts[2] > 0);
+    CHECK(sched.tiers()[0].kv_used_bytes <= 3865470566ULL);
+
+    // Run 7 follow-up agentic tool-call turns per conversation: ZERO extra migrations
+    const uint64_t migs_after_t0 = sched.stats().total_kv_migrations;
+    CHECK(migs_after_t0 <= N_CONVS);
+    for (uint32_t t = 1; t < N_TURNS; ++t) {
+        for (uint32_t c = 0; c < N_CONVS; ++c) {
+            CHECK(sched.append_turn(1000u + c, 256u, 64u));
+        }
+    }
+    CHECK(sched.stats().total_kv_migrations == migs_after_t0);
+    CHECK(sched.stats().n_turns_total == (uint64_t) N_CONVS * N_TURNS);
+    CHECK(sched.stats().per_turn_naive_migs > sched.stats().total_kv_migrations * 5u);
+    CHECK(sched.stats().total_wire_kv_bytes * 8u < sched.stats().naive_wire_kv_bytes);
+    CHECK(sched.stats().total_ttfet_ms < sched.stats().naive_ttfet_ms);
+
+    // Release all conversations and verify zero KV memory leak across all tiers
+    for (uint32_t c = 0; c < N_CONVS; ++c) {
+        CHECK(sched.end_conversation(1000u + c));
+    }
+    for (const auto & tier : sched.tiers()) {
+        CHECK(tier.kv_used_bytes == 0);
+    }
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -1174,6 +1307,8 @@ int main() {
     if (test_fast_qjl_unbiased_attention_scoring() != 0) return 1;
     if (test_p2p_fabric_turboquant_qjl_wire_compression() != 0) return 1;
     if (test_p2p_fabric_moe_alltoall_compressed() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 22 SUITES PASSED\n");
+    if (test_psr_deterministic_cache_aware_routing() != 0) return 1;
+    if (test_conserve_conversation_level_disagg_scheduler() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 24 SUITES PASSED\n");
     return 0;
 }
