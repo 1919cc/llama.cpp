@@ -1275,6 +1275,118 @@ static void tiled_vec_dot_q1_0_32x2_packed(const uint32_t n, void * restrict s0,
     store_row(s1, valid_rows, v_acc_sf_c1, sz1);
 }
 
+static inline __attribute__((always_inline)) void q1_0_32xn_quarter_acc(
+    uint32_t n_cols,
+    HVX_Vector v_plane,
+    const hvx_tiled_q8_tile_t l1d[4][16],
+    uint32_t act_idx,
+    HVX_Vector v_tile_qf[4]
+) {
+    HVX_Vector v_sum[4];
+    #pragma unroll
+    for (uint32_t c = 0; c < n_cols; c++) {
+        v_sum[c] = Q6_V_vsplat_R(l1d[c][act_idx].aux0 >> 3);
+    }
+
+    #pragma unroll
+    for (int g = 0; g < 8; g++) {
+        const HVX_Vector v_w = Q6_V_vand_QR(Q6_Q_vand_VR(v_plane, 0x01010101u << g), 0x02020202);
+        #pragma unroll
+        for (uint32_t c = 0; c < n_cols; c++) {
+            v_sum[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sum[c], v_w, (int32_t) l1d[c][act_idx].a[g]);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t c = 0; c < n_cols; c++) {
+        const HVX_Vector v_da_sf = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(Q6_V_vsplat_R((int32_t) l1d[c][act_idx].scale_pair)));
+        v_tile_qf[c] = Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf[c], Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum[c]), v_da_sf));
+    }
+}
+
+static inline __attribute__((always_inline)) void tiled_vec_dot_q1_0_32xn_packed_impl(
+    uint32_t n_cols,
+    const uint32_t n,
+    uint8_t * restrict s,
+    const void * restrict vx,
+    const uint8_t * restrict vy,
+    size_t vy_stride,
+    uint32_t valid_rows,
+    const void * restrict sz,
+    hvx_tiled_store_row_fn_t store_row
+) {
+    const uint8_t * restrict tile_ptr = vx;
+
+    HVX_Vector v_acc[4];
+    #pragma unroll
+    for (uint32_t c = 0; c < n_cols; c++) {
+        v_acc[c] = Q6_V_vzero();
+    }
+    hvx_tiled_q8_tile_t l1d[4][16] __attribute__((aligned(128)));
+
+    const uint32_t n_k_tiles = n / HTP_TENSOR_TILE_K_Q1_0;
+    for (uint32_t k0 = 0; k0 < n_k_tiles; k0 += 4u) {
+        const uint32_t cnt = (k0 + 4u <= n_k_tiles) ? 4u : (n_k_tiles - k0);
+        #pragma clang loop unroll(disable)
+        for (uint32_t c = 0; c < n_cols; c++) {
+            hvx_tiled_q8_stage_l1d(l1d[c], vy + c * vy_stride, k0 * 4u, cnt * 4u);
+        }
+
+        #pragma clang loop unroll(disable)
+        for (uint32_t kt = 0; kt < cnt; kt += 2u) {
+            const HVX_Vector * restrict vp = (const HVX_Vector *) (tile_ptr + ((k0 + kt) >> 1) * 1152u);
+
+            HVX_Vector v_tile_qf[4];
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_tile_qf[c] = Q6_V_vzero();
+            }
+            #pragma clang loop unroll(disable)
+            for (int q = 0; q < 4; q++) {
+                q1_0_32xn_quarter_acc(n_cols, vp[q], l1d, kt * 4u + (uint32_t) q, v_tile_qf);
+            }
+            const HVX_Vector v4    = vp[4];
+            const HVX_Vector v_dw0 = Q6_V_lo_W(hvx_vec_f16_to_f32(v4));
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_acc[c] = hvx_tiled_acc_f32(v_acc[c], Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(v_tile_qf[c]), v_dw0));
+            }
+
+            HVX_Vector v_prev = v4;
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_tile_qf[c] = Q6_V_vzero();
+            }
+            #pragma clang loop unroll(disable)
+            for (int q = 0; q < 4; q++) {
+                const HVX_Vector v_next  = vp[5 + q];
+                const HVX_Vector v_plane = Q6_V_valign_VVR(v_next, v_prev, 64);
+                v_prev = v_next;
+                q1_0_32xn_quarter_acc(n_cols, v_plane, l1d, (kt + 1u) * 4u + (uint32_t) q, v_tile_qf);
+            }
+            const HVX_Vector v_dw1 = Q6_V_lo_W(hvx_vec_f16_to_f32(Q6_V_vror_VR(v_prev, 64)));
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_acc[c] = hvx_tiled_acc_f32(v_acc[c], Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(v_tile_qf[c]), v_dw1));
+            }
+        }
+    }
+
+    for (uint32_t c = 0; c < n_cols; c++) {
+        store_row(s + c * 128, valid_rows, v_acc[c], sz);
+    }
+}
+
+static void tiled_vec_dot_q1_0_32x3_packed(const uint32_t n, uint8_t * restrict s, const void * restrict vx, const uint8_t * restrict vy, size_t vy_stride, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_q1_0_32xn_packed_impl(3, n, s, vx, vy, vy_stride, valid_rows, sz, store_row);
+}
+
+#if __HVX_ARCH__ >= 85
+static void tiled_vec_dot_q1_0_32x4_packed(const uint32_t n, uint8_t * restrict s, const void * restrict vx, const uint8_t * restrict vy, size_t vy_stride, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_q1_0_32xn_packed_impl(4, n, s, vx, vy, vy_stride, valid_rows, sz, store_row);
+}
+#endif
+
 static void tiled_vec_dot_q4_0_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
     const uint8_t * restrict tile_ptr = vx;
     const uint8_t * restrict y_q = vy;
