@@ -821,6 +821,132 @@ static int test_p2p_fabric_aer_ring_fault_isolation() {
     return 0;
 }
 
+static int test_turboquant_2bit_kv_handoff_and_loopback() {
+    const htp_ext_npu_caps pre_caps = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 0, true);
+    const htp_ext_npu_caps dec_caps = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_NONE, 0, true);
+    CHECK((pre_caps.link_comp_mask & (1u << HTP_EXT_COMP_KV2_TURBO)) != 0);
+    CHECK((pre_caps.link_comp_mask & (1u << HTP_EXT_COMP_KV2_QJL)) != 0);
+
+    htp_ext_loopback_device pre_dev(pre_caps, 4 * 1024 * 1024);
+    htp_ext_loopback_device dec_dev(dec_caps, 4 * 1024 * 1024);
+
+    // 4 layers x 1024 KV floats with 10x channel outliers to exercise FWHT32 smoothing
+    constexpr size_t N_LAYERS = 4;
+    constexpr size_t N_ELEMS  = 1024;
+    std::vector<std::vector<float>> src_k(N_LAYERS, std::vector<float>(N_ELEMS));
+    std::vector<std::vector<float>> src_v(N_LAYERS, std::vector<float>(N_ELEMS));
+    for (size_t l = 0; l < N_LAYERS; ++l) {
+        for (size_t i = 0; i < N_ELEMS; ++i) {
+            const float base_k = std::sin((float) (l * 131 + i) * 0.19f);
+            const float base_v = std::cos((float) (l * 97 + i) * 0.13f);
+            const float spike  = ((i % 32) == 5) ? 10.0f : 1.0f;
+            src_k[l][i] = base_k * spike;
+            src_v[l][i] = base_v * spike;
+        }
+    }
+
+    htp_ext_kv_handoff_ring ring_q8(pre_dev, dec_dev, N_ELEMS, HTP_EXT_COMP_Q8_0, HTP_EXT_COMP_Q8_0);
+    htp_ext_kv_handoff_ring ring_tq(pre_dev, dec_dev, N_ELEMS, HTP_EXT_COMP_KV2_QJL, HTP_EXT_COMP_KV2_TURBO);
+    CHECK(ring_q8.is_ready() && ring_tq.is_ready());
+
+    std::vector<std::vector<float>> dk_q8, dv_q8, dk_tq, dv_tq;
+    CHECK(ring_q8.stream_layers(src_k, src_v, dk_q8, dv_q8, 0.5));
+    CHECK(ring_tq.stream_layers(src_k, src_v, dk_tq, dv_tq, 0.5));
+
+    // Exact wire size checks: KV2_TURBO = 10 B/32 (12.8x vs F32), KV2_QJL = 16 B/32 (8.0x vs F32)
+    CHECK(htp_ext_compressed_nbytes(N_ELEMS, HTP_EXT_COMP_KV2_TURBO) == (N_ELEMS / 32u) * 10u);
+    CHECK(htp_ext_compressed_nbytes(N_ELEMS, HTP_EXT_COMP_KV2_QJL)   == (N_ELEMS / 32u) * 16u);
+    CHECK(ring_tq.stats().wire_kv_bytes == N_LAYERS * ((N_ELEMS / 32u) * 16u + (N_ELEMS / 32u) * 10u));
+    CHECK((double) ring_tq.stats().raw_kv_bytes / (double) ring_tq.stats().wire_kv_bytes > 9.8);
+    CHECK(ring_tq.stats().wire_kv_bytes * 2u < ring_q8.stats().wire_kv_bytes);
+
+    // Check high cosine similarity after rotated 2-bit round-trip despite 10x outliers
+    auto cosine = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double) a[i] * (double) b[i];
+            na  += (double) a[i] * (double) a[i];
+            nb  += (double) b[i] * (double) b[i];
+        }
+        return dot / (std::sqrt(na * nb) + 1e-12);
+    };
+    for (size_t l = 0; l < N_LAYERS; ++l) {
+        CHECK(cosine(src_k[l], dk_tq[l]) > 0.90);
+        CHECK(cosine(src_v[l], dv_tq[l]) > 0.90);
+    }
+
+    // Disagg planner must reflect lower KV transfer latency with KV2_TURBO vs Q8_0
+    htp_ext_workload_desc wl_q8;
+    wl_q8.n_layers               = 32;
+    wl_q8.layer_weight_bytes     = 60ULL * 1024 * 1024;
+    wl_q8.act_bytes_per_token    = 16384;
+    wl_q8.kv_bytes_per_layer_tok = 8192;
+    wl_q8.n_prompt_tokens        = 2048;
+    wl_q8.n_gen_tokens           = 128;
+    wl_q8.n_ctx                  = 4096;
+    wl_q8.link_comp              = HTP_EXT_COMP_Q8_0;
+    htp_ext_workload_desc wl_tq  = wl_q8;
+    wl_tq.link_comp              = HTP_EXT_COMP_KV2_TURBO;
+
+    const htp_ext_disagg_plan p_q8 = htp_ext_plan_disagg(dec_caps, pre_caps, wl_q8);
+    const htp_ext_disagg_plan p_tq = htp_ext_plan_disagg(dec_caps, pre_caps, wl_tq);
+    CHECK(p_tq.est_kv_xfer_ms <= p_q8.est_kv_xfer_ms);
+    return 0;
+}
+
+static int test_fast_qjl_unbiased_attention_scoring() {
+    constexpr size_t D = 128;
+    constexpr size_t N_KEYS = 64;
+    const size_t wire_n = htp_ext_compressed_nbytes(D, HTP_EXT_COMP_KV2_QJL);
+    CHECK(wire_n == (D / 32u) * 16u);
+
+    std::vector<float> q(D);
+    for (size_t i = 0; i < D; ++i) {
+        q[i] = std::sin((float) (i + 1) * 0.37f) + 0.25f * std::cos((float) i * 0.11f);
+    }
+
+    double sum_err_qjl  = 0.0;
+    double mse_qjl      = 0.0;
+    double ref_energy   = 0.0;
+    std::vector<uint8_t> wire(wire_n);
+    std::vector<float>   k(D);
+    uint32_t rng = 0x13579bdfu;
+    auto next_f = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return ((float) (int32_t) rng / 2147483648.0f);
+    };
+
+    for (size_t t = 0; t < N_KEYS; ++t) {
+        double exact = 0.0;
+        for (size_t i = 0; i < D; ++i) {
+            // Mix structured alignment with query + random residual + occasional outlier
+            k[i] = 0.6f * q[i] * ((t & 1u) ? 1.0f : -0.5f) + 0.5f * next_f() + (((i % 32) == 3) ? 4.0f * next_f() : 0.0f);
+            exact += (double) q[i] * (double) k[i];
+        }
+        CHECK(htp_ext_compress_f32(k.data(), D, HTP_EXT_COMP_KV2_QJL, wire.data(), wire.size()) == wire_n);
+
+        float est_qjl = 0.0f;
+        CHECK(htp_ext_kv_qjl_dot_f32(q.data(), wire.data(), wire.size(), D, 0u, &est_qjl));
+
+        const double err = (double) est_qjl - exact;
+        sum_err_qjl += err;
+        mse_qjl     += err * err;
+        ref_energy  += exact * exact;
+    }
+
+    const double rel_rmse  = std::sqrt(mse_qjl / (ref_energy + 1e-12));
+    const double mean_bias = std::fabs(sum_err_qjl / (double) N_KEYS);
+    CHECK(rel_rmse < 0.20);
+    CHECK(mean_bias < 1.5);
+
+    // Fail-closed validation on short wire buffer / null pointers
+    float dummy = 0.0f;
+    CHECK(!htp_ext_kv_qjl_dot_f32(q.data(), wire.data(), wire_n - 1u, D, 0u, &dummy));
+    CHECK(!htp_ext_kv_qjl_dot_f32(nullptr, wire.data(), wire_n, D, 0u, &dummy));
+    CHECK(!htp_ext_kv_qjl_dot_f32(q.data(), wire.data(), wire_n, D, 0u, nullptr));
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -840,6 +966,8 @@ int main() {
     if (test_mhi_transport_aer_fault_recovery() != 0) return 1;
     if (test_p2p_fabric_copy_and_ring_allreduce() != 0) return 1;
     if (test_p2p_fabric_aer_ring_fault_isolation() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 18 SUITES PASSED\n");
+    if (test_turboquant_2bit_kv_handoff_and_loopback() != 0) return 1;
+    if (test_fast_qjl_unbiased_attention_scoring() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 20 SUITES PASSED\n");
     return 0;
 }

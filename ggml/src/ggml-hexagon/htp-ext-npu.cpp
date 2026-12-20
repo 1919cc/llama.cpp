@@ -1,4 +1,5 @@
 #include "htp-ext-npu.h"
+#include "htp-ext-kv-codec.h"
 
 #include "ggml.h"
 
@@ -298,6 +299,14 @@ size_t htp_ext_compressed_nbytes(size_t n_elems, htp_ext_comp_mode mode) {
             const size_t n_blocks = (n_elems + 31u) / 32u;
             return n_blocks * 34u;
         }
+        case HTP_EXT_COMP_KV2_TURBO: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            return n_blocks * sizeof(htp_ext_kv_block_2bit);
+        }
+        case HTP_EXT_COMP_KV2_QJL: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            return n_blocks * sizeof(htp_ext_kv_block_2bit_qjl);
+        }
         case HTP_EXT_COMP_NONE:
         default:
             return n_elems * sizeof(float);
@@ -358,6 +367,34 @@ size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode
             return needed;
         }
 
+        case HTP_EXT_COMP_KV2_TURBO: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                float buf[32] = {};
+                std::memcpy(buf, src + base, cnt * sizeof(float));
+                htp_ext_kv_block_2bit blk;
+                htp_ext_kv_quant_2bit_block(buf, &blk, nullptr, true);
+                std::memcpy(dst + b * sizeof(blk), &blk, sizeof(blk));
+            }
+            return needed;
+        }
+
+        case HTP_EXT_COMP_KV2_QJL: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                float buf[32] = {};
+                std::memcpy(buf, src + base, cnt * sizeof(float));
+                htp_ext_kv_block_2bit_qjl blk;
+                htp_ext_kv_quant_2bit_qjl_block(buf, (uint32_t) b, &blk);
+                std::memcpy(dst + b * sizeof(blk), &blk, sizeof(blk));
+            }
+            return needed;
+        }
+
         default:
             return 0;
     }
@@ -399,9 +436,66 @@ bool htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elem
             return true;
         }
 
+        case HTP_EXT_COMP_KV2_TURBO: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                htp_ext_kv_block_2bit blk;
+                std::memcpy(&blk, src + b * sizeof(blk), sizeof(blk));
+                float tmp[32];
+                htp_ext_kv_dequant_2bit_block(&blk, tmp, true);
+                std::memcpy(dst + base, tmp, cnt * sizeof(float));
+            }
+            return true;
+        }
+
+        case HTP_EXT_COMP_KV2_QJL: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                htp_ext_kv_block_2bit_qjl qblk;
+                std::memcpy(&qblk, src + b * sizeof(qblk), sizeof(qblk));
+                htp_ext_kv_block_2bit base_blk;
+                base_blk.rms_f16 = qblk.rms_f16;
+                std::memcpy(base_blk.qs, qblk.qs, sizeof(base_blk.qs));
+                float tmp[32];
+                htp_ext_kv_dequant_2bit_block(&base_blk, tmp, true);
+                std::memcpy(dst + base, tmp, cnt * sizeof(float));
+            }
+            return true;
+        }
+
         default:
             return false;
     }
+}
+
+bool htp_ext_kv_qjl_dot_f32(
+    const float * q,
+    const uint8_t * wire_k,
+    size_t wire_bytes,
+    size_t n_elems,
+    uint32_t seed_base,
+    float * out_dot) {
+    const size_t needed = htp_ext_compressed_nbytes(n_elems, HTP_EXT_COMP_KV2_QJL);
+    if (!q || !wire_k || !out_dot || wire_bytes < needed) {
+        return false;
+    }
+    const size_t n_blocks = (n_elems + 31u) / 32u;
+    double total = 0.0;
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const size_t base = b * 32u;
+        const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+        float q_blk[32] = {};
+        std::memcpy(q_blk, q + base, cnt * sizeof(float));
+        htp_ext_kv_block_2bit_qjl blk;
+        std::memcpy(&blk, wire_k + b * sizeof(blk), sizeof(blk));
+        total += (double) htp_ext_kv_dot_2bit_qjl_block(q_blk, &blk, seed_base ^ (uint32_t) b);
+    }
+    *out_dot = (float) total;
+    return true;
 }
 
 static constexpr uint64_t HTP_EXT_SIM_BASE_ADDR = 0x100000000ULL;
@@ -549,10 +643,12 @@ bool htp_ext_loopback_device::wait_ticket(uint64_t ticket) {
 
 static double comp_ratio(htp_ext_comp_mode mode) {
     switch (mode) {
-        case HTP_EXT_COMP_F16:  return 0.5;
-        case HTP_EXT_COMP_Q8_0: return 34.0 / 128.0;
+        case HTP_EXT_COMP_F16:       return 0.5;
+        case HTP_EXT_COMP_Q8_0:      return 34.0 / 128.0;
+        case HTP_EXT_COMP_KV2_TURBO: return (double) sizeof(htp_ext_kv_block_2bit) / 128.0;
+        case HTP_EXT_COMP_KV2_QJL:   return (double) sizeof(htp_ext_kv_block_2bit_qjl) / 128.0;
         case HTP_EXT_COMP_NONE:
-        default:                return 1.0;
+        default:                     return 1.0;
     }
 }
 
