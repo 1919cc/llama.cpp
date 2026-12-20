@@ -1769,15 +1769,14 @@ int op_dsv4_hc_comb(struct htp_ops_context * octx) {
         return HTP_STATUS_INTERNAL_ERR;
     }
     if (base_v.type == HTP_TYPE_F16) {
-        const __fp16 * bp = (const __fp16 *) spad;
-        for (int i = 0; i < 16; ++i) {
-            dctx.base_comb[i] = (float) bp[i];
-        }
+        const HVX_Vector v_f32 = Q6_V_lo_W(hvx_vec_f16_to_f32(*(const HVX_UVector *) spad));
+        hvx_vec_store_u(dctx.base_comb, sizeof(dctx.base_comb), v_f32);
     } else {
         memcpy(dctx.base_comb, spad, sizeof(dctx.base_comb));
     }
     if (scale_v.type == HTP_TYPE_F16) {
-        dctx.scale_comb = (float) *(const __fp16 *) (spad + 128);
+        const HVX_Vector v_f32 = Q6_V_lo_W(hvx_vec_f16_to_f32(*(const HVX_UVector *) (spad + 128)));
+        dctx.scale_comb = hvx_vec_get_f32(v_f32);
     } else {
         memcpy(&dctx.scale_comb, spad + 128, sizeof(float));
     }
