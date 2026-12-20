@@ -291,8 +291,92 @@ static __attribute__((noinline)) void ssm_scan_prefill_step4(
     }
 }
 
+// Single-row step for scalar-A (n_a == 1): keeps Vqf32 accumulator and avoids exp() constants in hot loop.
+static __attribute__((noinline)) void ssm_scan_step1_scalar_a(
+    const float * state_in,
+    float * state_out,
+    const float * restrict B,
+    const float * restrict C,
+    float dA_scalar,
+    HVX_Vector vx0,
+    uint32_t d_state,
+    float * restrict y
+) {
+    HVX_Vector       acc       = Q6_V_vzero();
+    const HVX_Vector vdA_splat = hvx_vec_splat_f32(dA_scalar);
+
+    uint32_t i = 0;
+    for (; i + VLEN_FP32 <= d_state; i += VLEN_FP32) {
+        HVX_Vector b  = hvx_vmem(B + i);
+        HVX_Vector c  = hvx_vmem(C + i);
+        HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(state_in + i), vdA_splat),
+            Q6_Vqf32_vmpy_VsfVsf(b, vx0)));
+        hvx_vmem(state_out + i) = s0;
+        acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(s0, c));
+    }
+
+    if (i < d_state) {
+        const HVX_VectorPred mask = Q6_Q_vsetq_R((d_state - i) * sizeof(float));
+        const HVX_Vector     zero = Q6_V_vzero();
+        HVX_Vector b  = Q6_V_vmux_QVV(mask, hvx_vmem(B + i), zero);
+        HVX_Vector c  = Q6_V_vmux_QVV(mask, hvx_vmem(C + i), zero);
+        HVX_Vector p0 = Q6_V_vmux_QVV(mask, hvx_vmem(state_in + i), zero);
+        HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(p0, vdA_splat),
+            Q6_Vqf32_vmpy_VsfVsf(b, vx0)));
+        hvx_vmem(state_out + i) = s0;
+        acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(s0, c));
+    }
+
+    hvx_vec_store_u(y, sizeof(float), hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(acc)));
+}
+
+static __attribute__((noinline)) void ssm_scan_step1_vec_a(
+    const float * state_in,
+    float * state_out,
+    const float * restrict B,
+    const float * restrict C,
+    const float * restrict A_row,
+    float dt_softplus,
+    HVX_Vector vx0,
+    uint32_t d_state,
+    float * restrict y
+) {
+    HVX_Vector       acc = Q6_V_vzero();
+    const HVX_Vector vdt = hvx_vec_splat_f32(dt_softplus);
+
+    uint32_t i = 0;
+    for (; i + VLEN_FP32 <= d_state; i += VLEN_FP32) {
+        HVX_Vector vdA = hvx_vec_exp_f32(hvx_vec_mul_f32_f32(hvx_vmem(A_row + i), vdt));
+        HVX_Vector b   = hvx_vmem(B + i);
+        HVX_Vector c   = hvx_vmem(C + i);
+        HVX_Vector s0  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(state_in + i), vdA),
+            Q6_Vqf32_vmpy_VsfVsf(b, vx0)));
+        hvx_vmem(state_out + i) = s0;
+        acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(s0, c));
+    }
+
+    if (i < d_state) {
+        const HVX_VectorPred mask = Q6_Q_vsetq_R((d_state - i) * sizeof(float));
+        const HVX_Vector     zero = Q6_V_vzero();
+        HVX_Vector vdA = hvx_vec_exp_f32(hvx_vec_mul_f32_f32(Q6_V_vmux_QVV(mask, hvx_vmem(A_row + i), zero), vdt));
+        HVX_Vector b   = Q6_V_vmux_QVV(mask, hvx_vmem(B + i), zero);
+        HVX_Vector c   = Q6_V_vmux_QVV(mask, hvx_vmem(C + i), zero);
+        HVX_Vector p0  = Q6_V_vmux_QVV(mask, hvx_vmem(state_in + i), zero);
+        HVX_Vector s0  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(p0, vdA),
+            Q6_Vqf32_vmpy_VsfVsf(b, vx0)));
+        hvx_vmem(state_out + i) = s0;
+        acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(s0, c));
+    }
+
+    hvx_vec_store_u(y, sizeof(float), hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(acc)));
+}
+
 // Single-row step for tail rows (nrows % 4 != 0), unaligned d_state, or vector-A (n_a == d_state).
-static void ssm_scan_step1(
+static inline void ssm_scan_step1(
     const float * state_in,
     float * state_out,
     const float * restrict B,
@@ -305,35 +389,11 @@ static void ssm_scan_step1(
     uint32_t d_state,
     float * restrict y
 ) {
-    HVX_Vector acc        = Q6_V_vzero();
-    HVX_Vector vdt        = hvx_vec_splat_f32(dt_softplus);
-    HVX_Vector vdA_splat  = hvx_vec_splat_f32(dA_scalar);
-
-    uint32_t i = 0;
-    for (; i + VLEN_FP32 <= d_state; i += VLEN_FP32) {
-        HVX_Vector vdA = n_a == 1 ? vdA_splat : hvx_vec_exp_f32(hvx_vec_mul_f32_f32(hvx_vmem(A_row + i), vdt));
-        HVX_Vector b   = hvx_vmem(B + i);
-        HVX_Vector c   = hvx_vmem(C + i);
-        HVX_Vector s0  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vmem(state_in + i), vdA), hvx_vec_mul_f32_f32(b, vx0));
-        hvx_vmem(state_out + i) = s0;
-        acc = hvx_vec_add_f32_f32(acc, hvx_vec_mul_f32_f32(s0, c));
+    if (n_a == 1) {
+        ssm_scan_step1_scalar_a(state_in, state_out, B, C, dA_scalar, vx0, d_state, y);
+    } else {
+        ssm_scan_step1_vec_a(state_in, state_out, B, C, A_row, dt_softplus, vx0, d_state, y);
     }
-
-    if (i < d_state) {
-        const HVX_VectorPred mask = Q6_Q_vsetq_R((d_state - i) * sizeof(float));
-        const HVX_Vector     zero = Q6_V_vzero();
-        HVX_Vector vdA = n_a == 1
-            ? vdA_splat
-            : hvx_vec_exp_f32(hvx_vec_mul_f32_f32(Q6_V_vmux_QVV(mask, hvx_vmem(A_row + i), zero), vdt));
-        HVX_Vector b  = Q6_V_vmux_QVV(mask, hvx_vmem(B + i), zero);
-        HVX_Vector c  = Q6_V_vmux_QVV(mask, hvx_vmem(C + i), zero);
-        HVX_Vector p0 = Q6_V_vmux_QVV(mask, hvx_vmem(state_in + i), zero);
-        HVX_Vector s0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p0, vdA), hvx_vec_mul_f32_f32(b, vx0));
-        hvx_vmem(state_out + i) = s0;
-        acc = hvx_vec_add_f32_f32(acc, hvx_vec_mul_f32_f32(s0, c));
-    }
-
-    hvx_vec_store_u(y, sizeof(float), hvx_vec_reduce_sum_f32(acc));
 }
 
 static inline void ssm_scan_decode_push_inputs(
@@ -740,14 +800,21 @@ static inline HVX_Vector ssm_scan_vec_iota_i32(void) {
     return Q6_Vw_vsub_VwVw(v, one);
 }
 
-static inline HVX_Vector ssm_scan_prefix_sum_f32(HVX_Vector v, HVX_Vector carry_in) {
-    const HVX_Vector zero = Q6_V_vzero();
-    v = hvx_vec_add_f32_f32(v, Q6_V_vlalign_VVR(v, zero,  4));
-    v = hvx_vec_add_f32_f32(v, Q6_V_vlalign_VVR(v, zero,  8));
-    v = hvx_vec_add_f32_f32(v, Q6_V_vlalign_VVR(v, zero, 16));
-    v = hvx_vec_add_f32_f32(v, Q6_V_vlalign_VVR(v, zero, 32));
-    v = hvx_vec_add_f32_f32(v, Q6_V_vlalign_VVR(v, zero, 64));
-    return hvx_vec_add_f32_f32(v, carry_in);
+static inline void ssm_scan_local_scan2_f32(HVX_Vector * a, HVX_Vector * b, HVX_Vector zero) {
+    HVX_Vector v0 = *a;
+    HVX_Vector v1 = *b;
+    v0 = hvx_vec_add_f32_f32(v0, Q6_V_vlalign_VVR(v0, zero,  4));
+    v1 = hvx_vec_add_f32_f32(v1, Q6_V_vlalign_VVR(v1, zero,  4));
+    v0 = hvx_vec_add_f32_f32(v0, Q6_V_vlalign_VVR(v0, zero,  8));
+    v1 = hvx_vec_add_f32_f32(v1, Q6_V_vlalign_VVR(v1, zero,  8));
+    v0 = hvx_vec_add_f32_f32(v0, Q6_V_vlalign_VVR(v0, zero, 16));
+    v1 = hvx_vec_add_f32_f32(v1, Q6_V_vlalign_VVR(v1, zero, 16));
+    v0 = hvx_vec_add_f32_f32(v0, Q6_V_vlalign_VVR(v0, zero, 32));
+    v1 = hvx_vec_add_f32_f32(v1, Q6_V_vlalign_VVR(v1, zero, 32));
+    v0 = hvx_vec_add_f32_f32(v0, Q6_V_vlalign_VVR(v0, zero, 64));
+    v1 = hvx_vec_add_f32_f32(v1, Q6_V_vlalign_VVR(v1, zero, 64));
+    *a = v0;
+    *b = v1;
 }
 
 static inline HVX_Vector ssm_scan_splat_last_f32(HVX_Vector v) {
@@ -808,11 +875,13 @@ static __attribute__((noinline)) void ssm_scan_hmx_prep_decay(
     hvx_vmem(p_vtcm + 0U)  = v_sp0;
     hvx_vmem(p_vtcm + 32U) = v_sp1;
 
-    const HVX_Vector v_a   = hvx_vec_repl_f32(hvx_vmem(A_work));
-    const HVX_Vector v_g0  = hvx_vec_mul_f32_f32(v_sp0, v_a);
-    const HVX_Vector v_g1  = hvx_vec_mul_f32_f32(v_sp1, v_a);
-    const HVX_Vector v_p0  = ssm_scan_prefix_sum_f32(v_g0, vzero);
-    const HVX_Vector v_p1  = ssm_scan_prefix_sum_f32(v_g1, ssm_scan_splat_last_f32(v_p0));
+    const HVX_Vector v_a  = hvx_vec_repl_f32(hvx_vmem(A_work));
+    const HVX_Vector v_g0 = hvx_vec_mul_f32_f32(v_sp0, v_a);
+    const HVX_Vector v_g1 = hvx_vec_mul_f32_f32(v_sp1, v_a);
+    HVX_Vector       v_p0 = v_g0;
+    HVX_Vector       v_p1 = v_g1;
+    ssm_scan_local_scan2_f32(&v_p0, &v_p1, vzero);
+    v_p1                  = hvx_vec_add_f32_f32(v_p1, ssm_scan_splat_last_f32(v_p0));
     const HVX_Vector v_p63 = ssm_scan_splat_last_f32(v_p1);
 
     hvx_vmem(p_vtcm + 64U)  = v_g0;
@@ -822,6 +891,7 @@ static __attribute__((noinline)) void ssm_scan_hmx_prep_decay(
     hvx_vmem(p_vtcm + 192U) = hvx_vec_sub_f32_f32(v_p63, v_p0);
     hvx_vmem(p_vtcm + 224U) = hvx_vec_sub_f32_f32(v_p63, v_p1);
 
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0; i < 6U; ++i) {
         hvx_vmem(p_vtcm + 64U + (size_t) i * 32U) = ssm_scan_hmx_exp_clamped(hvx_vmem(p_vtcm + 64U + (size_t) i * 32U));
     }
