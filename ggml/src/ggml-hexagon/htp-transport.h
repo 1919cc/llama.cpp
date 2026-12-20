@@ -116,14 +116,17 @@ private:
 };
 
 enum htp_p2p_wire_format {
-    HTP_P2P_WIRE_F32  = 0,
-    HTP_P2P_WIRE_F16  = 1,
-    HTP_P2P_WIRE_Q8_0 = 2,
+    HTP_P2P_WIRE_F32       = 0,
+    HTP_P2P_WIRE_F16       = 1,
+    HTP_P2P_WIRE_Q8_0      = 2,
+    HTP_P2P_WIRE_KV2_TURBO = 3, // FWHT32 + 2-bit Lloyd-Max (12.8x vs F32)
+    HTP_P2P_WIRE_KV2_QJL   = 4, // FWHT32 + 2-bit + 1-bit Fast-QJL sketch (8.0x vs F32)
 };
 
 struct htp_p2p_fabric_stats {
     uint64_t n_p2p_copies         = 0;
     uint64_t n_allreduce_calls    = 0;
+    uint64_t n_alltoall_calls     = 0;
     uint64_t n_fault_aborts       = 0;
     uint64_t logical_bytes        = 0;
     uint64_t wire_bytes           = 0;
@@ -141,11 +144,29 @@ public:
     // Direct peer-to-peer VRAM copy between two discrete NPU ranks.
     bool p2p_copy(uint32_t src_rank, uint64_t src_vram, uint32_t dst_rank, uint64_t dst_vram, size_t nbytes);
 
-    // Ring AllReduce (sum) across all ranks with optional F16 / Q8_0 wire compression.
+    // Compressed F32 peer-to-peer VRAM copy (F16 / Q8_0 / KV2_TURBO / KV2_QJL).
+    // Fails closed without mutating dst VRAM if either endpoint has an AER fault or down link.
+    bool p2p_copy_f32_compressed(
+        uint32_t            src_rank,
+        uint64_t            src_vram,
+        uint32_t            dst_rank,
+        uint64_t            dst_vram,
+        size_t              n_floats,
+        htp_p2p_wire_format wire_fmt);
+
+    // Ring AllReduce (sum) across all ranks with optional F16 / Q8_0 / KV2_TURBO / KV2_QJL wire compression.
     // Fails closed without mutating device VRAM if any rank has an AER fault or down link.
     bool ring_allreduce_sum(
         const std::vector<uint64_t> & vram_addrs,
         size_t                        n_floats,
+        htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
+
+    // MoE expert-parallel All-to-All across all ranks; off-rank hops use wire_fmt, self-shards stay lossless.
+    // Fails closed without mutating device VRAM if any rank has an AER fault or down link.
+    bool alltoall_f32(
+        const std::vector<uint64_t> & src_vram_addrs,
+        const std::vector<uint64_t> & dst_vram_addrs,
+        size_t                        elems_per_peer,
         htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
 
 private:

@@ -180,79 +180,33 @@ uint64_t htp_mhi_transport_session::record_p2p_completion(size_t wire_bytes, dou
 
 namespace {
 
-static uint16_t p2p_f32_to_f16(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    const int32_t  exp  = (int32_t) ((u >> 23) & 0xffu) - 127 + 15;
-    uint32_t       mant = u & 0x007fffffu;
-    if (exp <= 0) {
-        return (uint16_t) sign;
+static htp_ext_comp_mode p2p_to_ext_comp(htp_p2p_wire_format fmt) {
+    switch (fmt) {
+        case HTP_P2P_WIRE_F16:       return HTP_EXT_COMP_F16;
+        case HTP_P2P_WIRE_Q8_0:      return HTP_EXT_COMP_Q8_0;
+        case HTP_P2P_WIRE_KV2_TURBO: return HTP_EXT_COMP_KV2_TURBO;
+        case HTP_P2P_WIRE_KV2_QJL:   return HTP_EXT_COMP_KV2_QJL;
+        case HTP_P2P_WIRE_F32:
+        default:                     return HTP_EXT_COMP_NONE;
     }
-    if (exp >= 31) {
-        return (uint16_t) (sign | 0x7c00u);
-    }
-    return (uint16_t) (sign | ((uint32_t) exp << 10) | (mant >> 13));
-}
-
-static float p2p_f16_to_f32(uint16_t h) {
-    const uint32_t sign = ((uint32_t) (h & 0x8000u)) << 16;
-    const uint32_t exp  = (h >> 10) & 0x1fu;
-    const uint32_t mant = h & 0x03ffu;
-    uint32_t       u    = sign;
-    if (exp == 0) {
-        u = sign;
-    } else if (exp == 31) {
-        u = sign | 0x7f800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &u, sizeof(out));
-    return out;
 }
 
 static size_t p2p_wire_bytes_for_floats(size_t n_floats, htp_p2p_wire_format fmt) {
-    switch (fmt) {
-        case HTP_P2P_WIRE_F16:
-            return n_floats * sizeof(uint16_t);
-        case HTP_P2P_WIRE_Q8_0: {
-            const size_t n_blocks = (n_floats + 31u) / 32u;
-            return n_blocks * (sizeof(uint16_t) + 32u); // 34 B per 32 weights
-        }
-        case HTP_P2P_WIRE_F32:
-        default:
-            return n_floats * sizeof(float);
-    }
+    return htp_ext_compressed_nbytes(n_floats, p2p_to_ext_comp(fmt));
 }
 
-static void p2p_wire_roundtrip(std::vector<float> & buf, htp_p2p_wire_format fmt) {
-    if (fmt == HTP_P2P_WIRE_F32) {
-        return;
+static bool p2p_wire_roundtrip(std::vector<float> & buf, htp_p2p_wire_format fmt) {
+    if (fmt == HTP_P2P_WIRE_F32 || buf.empty()) {
+        return true;
     }
-    if (fmt == HTP_P2P_WIRE_F16) {
-        for (float & v : buf) {
-            v = p2p_f16_to_f32(p2p_f32_to_f16(v));
-        }
-        return;
+    const htp_ext_comp_mode mode = p2p_to_ext_comp(fmt);
+    const size_t wire_n = htp_ext_compressed_nbytes(buf.size(), mode);
+    std::vector<uint8_t> wire(wire_n);
+    const size_t written = htp_ext_compress_f32(buf.data(), buf.size(), mode, wire.data(), wire.size());
+    if (written == 0) {
+        return false;
     }
-    // Symmetric per-32 Q8_0 wire quantization (matching HTP_P2P_WIRE_Q8_0)
-    const size_t n = buf.size();
-    for (size_t base = 0; base < n; base += 32u) {
-        const size_t cnt = std::min<size_t>(32u, n - base);
-        float amax = 0.0f;
-        for (size_t i = 0; i < cnt; ++i) {
-            amax = std::max(amax, std::fabs(buf[base + i]));
-        }
-        const float d     = amax / 127.0f;
-        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
-        const float d_f16 = p2p_f16_to_f32(p2p_f32_to_f16(d));
-        for (size_t i = 0; i < cnt; ++i) {
-            int q = (int) std::lrintf(buf[base + i] * inv_d);
-            q = std::max(-127, std::min(127, q));
-            buf[base + i] = (float) q * d_f16;
-        }
-    }
+    return htp_ext_decompress_f32(wire.data(), written, buf.size(), mode, buf.data());
 }
 
 } // namespace
@@ -308,6 +262,61 @@ bool htp_mhi_p2p_fabric::p2p_copy(
     return true;
 }
 
+bool htp_mhi_p2p_fabric::p2p_copy_f32_compressed(
+        uint32_t            src_rank,
+        uint64_t            src_vram,
+        uint32_t            dst_rank,
+        uint64_t            dst_vram,
+        size_t              n_floats,
+        htp_p2p_wire_format wire_fmt) {
+    if (src_rank >= sessions_.size() || dst_rank >= sessions_.size() || n_floats == 0 || src_vram == 0 || dst_vram == 0) {
+        return false;
+    }
+    htp_mhi_transport_session * src_s = sessions_[src_rank];
+    htp_mhi_transport_session * dst_s = sessions_[dst_rank];
+    if (src_s == nullptr || dst_s == nullptr || src_s->loopback_device() == nullptr || dst_s->loopback_device() == nullptr) {
+        stats_.n_fault_aborts++;
+        return false;
+    }
+    if (src_s->link_state() != HTP_LINK_UP || dst_s->link_state() != HTP_LINK_UP) {
+        stats_.n_fault_aborts++;
+        return false;
+    }
+
+    const size_t nbytes = n_floats * sizeof(float);
+    std::vector<float> tmp(n_floats, 0.0f);
+    const uint64_t t_rd = src_s->loopback_device()->submit_d2h_raw(tmp.data(), src_vram, nbytes);
+    if (t_rd == 0 || !src_s->loopback_device()->wait_ticket(t_rd)) {
+        stats_.n_fault_aborts++;
+        return false;
+    }
+    if (!p2p_wire_roundtrip(tmp, wire_fmt)) {
+        stats_.n_fault_aborts++;
+        return false;
+    }
+    const uint64_t t_wr = dst_s->loopback_device()->submit_h2d_raw(dst_vram, tmp.data(), nbytes);
+    if (t_wr == 0 || !dst_s->loopback_device()->wait_ticket(t_wr)) {
+        stats_.n_fault_aborts++;
+        return false;
+    }
+
+    const size_t wire_n = p2p_wire_bytes_for_floats(n_floats, wire_fmt);
+    const double bw     = std::max(1.0, std::min(src_s->endpoint().caps.link_bw_gbps, dst_s->endpoint().caps.link_bw_gbps));
+    const double rtt    = std::max(src_s->endpoint().caps.link_rtt_us, dst_s->endpoint().caps.link_rtt_us);
+    const double us     = rtt + ((double) wire_n / (bw * 1e9)) * 1e6;
+
+    src_s->record_p2p_completion(wire_n, us, 0);
+    if (dst_rank != src_rank) {
+        dst_s->record_p2p_completion(wire_n, us, 0);
+    }
+
+    stats_.n_p2p_copies++;
+    stats_.logical_bytes        += nbytes;
+    stats_.wire_bytes           += wire_n;
+    stats_.total_est_latency_us += us;
+    return true;
+}
+
 bool htp_mhi_p2p_fabric::ring_allreduce_sum(
         const std::vector<uint64_t> & vram_addrs,
         size_t                        n_floats,
@@ -358,7 +367,10 @@ bool htp_mhi_p2p_fabric::ring_allreduce_sum(
             const size_t beg = chunk_off[send_chunk];
             const size_t end = chunk_off[send_chunk + 1];
             tx[r].assign(rank_bufs[r].begin() + (ptrdiff_t) beg, rank_bufs[r].begin() + (ptrdiff_t) end);
-            p2p_wire_roundtrip(tx[r], wire_fmt);
+            if (!p2p_wire_roundtrip(tx[r], wire_fmt)) {
+                stats_.n_fault_aborts++;
+                return false;
+            }
         }
         for (size_t r = 0; r < n_ranks; ++r) {
             const size_t dst_rank   = (r + 1) % n_ranks;
@@ -378,7 +390,10 @@ bool htp_mhi_p2p_fabric::ring_allreduce_sum(
             const size_t beg = chunk_off[send_chunk];
             const size_t end = chunk_off[send_chunk + 1];
             tx[r].assign(rank_bufs[r].begin() + (ptrdiff_t) beg, rank_bufs[r].begin() + (ptrdiff_t) end);
-            p2p_wire_roundtrip(tx[r], wire_fmt);
+            if (!p2p_wire_roundtrip(tx[r], wire_fmt)) {
+                stats_.n_fault_aborts++;
+                return false;
+            }
         }
         for (size_t r = 0; r < n_ranks; ++r) {
             const size_t dst_rank   = (r + 1) % n_ranks;
@@ -413,5 +428,87 @@ bool htp_mhi_p2p_fabric::ring_allreduce_sum(
     stats_.logical_bytes        += logical_per_rank * n_ranks;
     stats_.wire_bytes           += wire_per_rank * n_ranks;
     stats_.total_est_latency_us += ring_lat_us;
+    return true;
+}
+
+bool htp_mhi_p2p_fabric::alltoall_f32(
+        const std::vector<uint64_t> & src_vram_addrs,
+        const std::vector<uint64_t> & dst_vram_addrs,
+        size_t                        elems_per_peer,
+        htp_p2p_wire_format           wire_fmt) {
+    const size_t n_ranks = sessions_.size();
+    if (n_ranks < 2 || src_vram_addrs.size() != n_ranks || dst_vram_addrs.size() != n_ranks || elems_per_peer == 0) {
+        return false;
+    }
+
+    double min_bw_gbps = 1e9;
+    double max_rtt_us  = 0.0;
+    for (size_t r = 0; r < n_ranks; ++r) {
+        if (sessions_[r] == nullptr || sessions_[r]->loopback_device() == nullptr ||
+                src_vram_addrs[r] == 0 || dst_vram_addrs[r] == 0) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+        if (sessions_[r]->link_state() != HTP_LINK_UP) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+        min_bw_gbps = std::min(min_bw_gbps, std::max(1.0, sessions_[r]->endpoint().caps.link_bw_gbps));
+        max_rtt_us  = std::max(max_rtt_us, sessions_[r]->endpoint().caps.link_rtt_us);
+    }
+
+    const size_t total_elems = n_ranks * elems_per_peer;
+    const size_t total_bytes = total_elems * sizeof(float);
+    std::vector<std::vector<float>> src_bufs(n_ranks, std::vector<float>(total_elems, 0.0f));
+    std::vector<std::vector<float>> dst_bufs(n_ranks, std::vector<float>(total_elems, 0.0f));
+
+    for (size_t r = 0; r < n_ranks; ++r) {
+        auto * dev = sessions_[r]->loopback_device();
+        const uint64_t t = dev->submit_d2h_raw(src_bufs[r].data(), src_vram_addrs[r], total_bytes);
+        if (t == 0 || !dev->wait_ticket(t)) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+    }
+
+    std::vector<float> shard(elems_per_peer, 0.0f);
+    for (size_t src_r = 0; src_r < n_ranks; ++src_r) {
+        for (size_t dst_r = 0; dst_r < n_ranks; ++dst_r) {
+            const float * in_ptr  = src_bufs[src_r].data() + dst_r * elems_per_peer;
+            float *       out_ptr = dst_bufs[dst_r].data() + src_r * elems_per_peer;
+            if (dst_r == src_r) {
+                std::memcpy(out_ptr, in_ptr, elems_per_peer * sizeof(float));
+            } else {
+                std::memcpy(shard.data(), in_ptr, elems_per_peer * sizeof(float));
+                if (!p2p_wire_roundtrip(shard, wire_fmt)) {
+                    stats_.n_fault_aborts++;
+                    return false;
+                }
+                std::memcpy(out_ptr, shard.data(), elems_per_peer * sizeof(float));
+            }
+        }
+    }
+
+    for (size_t r = 0; r < n_ranks; ++r) {
+        auto * dev = sessions_[r]->loopback_device();
+        const uint64_t t = dev->submit_h2d_raw(dst_vram_addrs[r], dst_bufs[r].data(), total_bytes);
+        if (t == 0 || !dev->wait_ticket(t)) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+    }
+
+    const size_t logical_per_rank = (n_ranks - 1u) * elems_per_peer * sizeof(float);
+    const size_t wire_per_rank    = (n_ranks - 1u) * p2p_wire_bytes_for_floats(elems_per_peer, wire_fmt);
+    const double lat_us           = max_rtt_us + ((double) wire_per_rank / (min_bw_gbps * 1e9)) * 1e6;
+
+    for (size_t r = 0; r < n_ranks; ++r) {
+        sessions_[r]->record_p2p_completion(wire_per_rank, lat_us, 0);
+    }
+
+    stats_.n_alltoall_calls++;
+    stats_.logical_bytes        += logical_per_rank * n_ranks;
+    stats_.wire_bytes           += wire_per_rank * n_ranks;
+    stats_.total_est_latency_us += lat_us;
     return true;
 }

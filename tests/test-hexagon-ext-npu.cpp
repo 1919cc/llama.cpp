@@ -947,6 +947,210 @@ static int test_fast_qjl_unbiased_attention_scoring() {
     return 0;
 }
 
+static double vec_cosine_sim(const std::vector<float> & a, const std::vector<float> & b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += (double) a[i] * (double) b[i];
+        na  += (double) a[i] * (double) a[i];
+        nb  += (double) b[i] * (double) b[i];
+    }
+    return dot / (std::sqrt(na * nb) + 1e-12);
+}
+
+static int test_p2p_fabric_turboquant_qjl_wire_compression() {
+    auto eps = htp_transport_enumerate("ai200:4");
+    CHECK(eps.size() == 4);
+
+    std::vector<std::unique_ptr<htp_ext_loopback_device>> devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sess;
+    std::vector<htp_mhi_transport_session *> ptrs;
+    for (size_t r = 0; r < 4; ++r) {
+        devs.push_back(std::make_unique<htp_ext_loopback_device>(eps[r].caps, 4u * 1024u * 1024u));
+        sess.push_back(std::make_unique<htp_mhi_transport_session>(eps[r], devs.back().get()));
+        ptrs.push_back(sess.back().get());
+    }
+    htp_mhi_p2p_fabric fabric(ptrs);
+
+    constexpr size_t N = 512;
+    const size_t nbytes = N * sizeof(float);
+    std::vector<float> src(N), dst(N, 0.0f);
+    uint32_t rng = 0x2468ace1u;
+    for (size_t i = 0; i < N; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float u = (float) (int32_t) rng / 2147483648.0f;
+        src[i] = u * (((i % 32) == 7) ? 6.0f : 1.0f);
+    }
+
+    const uint64_t a0 = devs[0]->alloc_device(nbytes, 128, HTP_EXT_MEM_KV_CACHE);
+    const uint64_t a1 = devs[1]->alloc_device(nbytes, 128, HTP_EXT_MEM_KV_CACHE);
+    CHECK(a0 != 0 && a1 != 0);
+    CHECK(devs[0]->wait_ticket(devs[0]->submit_h2d_raw(a0, src.data(), nbytes)));
+
+    // TurboQuant 2-bit P2P copy: 12.8x wire reduction vs F32 (10 B / 32 floats)
+    CHECK(fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_KV2_TURBO));
+    CHECK(devs[1]->wait_ticket(devs[1]->submit_d2h_raw(dst.data(), a1, nbytes)));
+    CHECK(vec_cosine_sim(src, dst) > 0.90);
+    CHECK(fabric.stats().logical_bytes == nbytes);
+    CHECK(fabric.stats().wire_bytes == (N / 32u) * 10u);
+
+    // Fast-QJL P2P copy: 8.0x wire reduction vs F32 (16 B / 32 floats)
+    const uint64_t prev_wire = fabric.stats().wire_bytes;
+    CHECK(fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_KV2_QJL));
+    CHECK(devs[1]->wait_ticket(devs[1]->submit_d2h_raw(dst.data(), a1, nbytes)));
+    CHECK(vec_cosine_sim(src, dst) > 0.90);
+    CHECK(fabric.stats().wire_bytes - prev_wire == (N / 32u) * 16u);
+
+    // Fail-closed on AER fault: dst VRAM must remain untouched
+    std::vector<float> sentinel(N, -42.0f), after_fault(N, 0.0f);
+    CHECK(devs[1]->wait_ticket(devs[1]->submit_h2d_raw(a1, sentinel.data(), nbytes)));
+    sess[1]->inject_aer_fault();
+    CHECK(!fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_KV2_TURBO));
+    CHECK(fabric.stats().n_fault_aborts == 1);
+    CHECK(devs[1]->wait_ticket(devs[1]->submit_d2h_raw(after_fault.data(), a1, nbytes)));
+    for (size_t i = 0; i < N; ++i) {
+        CHECK(after_fault[i] == -42.0f);
+    }
+    CHECK(sess[1]->recover_link());
+
+    // 4-rank ring AllReduce with TurboQuant 2-bit wire compression
+    std::vector<uint64_t> addrs(4, 0);
+    std::vector<float> expected(N, 0.0f);
+    for (size_t r = 0; r < 4; ++r) {
+        addrs[r] = devs[r]->alloc_device(nbytes, 128, HTP_EXT_MEM_SCRATCH);
+        std::vector<float> init(N);
+        for (size_t i = 0; i < N; ++i) {
+            init[i] = (float) (r + 1) * 0.25f * src[i];
+            expected[i] += init[i];
+        }
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(addrs[r], init.data(), nbytes)));
+    }
+    const uint64_t wire_before_ar = fabric.stats().wire_bytes;
+    CHECK(fabric.ring_allreduce_sum(addrs, N, HTP_P2P_WIRE_KV2_TURBO));
+    const uint64_t ar_wire = fabric.stats().wire_bytes - wire_before_ar;
+    CHECK(ar_wire == 4u * ((2u * 3u * ((N / 32u) * 10u)) / 4u));
+    for (size_t r = 0; r < 4; ++r) {
+        std::vector<float> out(N, 0.0f);
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_d2h_raw(out.data(), addrs[r], nbytes)));
+        CHECK(vec_cosine_sim(expected, out) > 0.85);
+    }
+    return 0;
+}
+
+static int test_p2p_fabric_moe_alltoall_compressed() {
+    auto eps = htp_transport_enumerate("ai250:4");
+    CHECK(eps.size() == 4);
+
+    std::vector<std::unique_ptr<htp_ext_loopback_device>> devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sess;
+    std::vector<htp_mhi_transport_session *> ptrs;
+    for (size_t r = 0; r < 4; ++r) {
+        devs.push_back(std::make_unique<htp_ext_loopback_device>(eps[r].caps, 4u * 1024u * 1024u));
+        sess.push_back(std::make_unique<htp_mhi_transport_session>(eps[r], devs.back().get()));
+        ptrs.push_back(sess.back().get());
+    }
+    htp_mhi_p2p_fabric fabric(ptrs);
+
+    constexpr size_t ELEMS_PER_PEER = 128;
+    constexpr size_t TOTAL_ELEMS    = 4u * ELEMS_PER_PEER;
+    constexpr size_t TOTAL_BYTES    = TOTAL_ELEMS * sizeof(float);
+
+    std::vector<uint64_t> src_addrs(4), dst_addrs(4);
+    std::vector<std::vector<float>> src_host(4, std::vector<float>(TOTAL_ELEMS));
+    uint32_t rng = 0x9e3779b9u;
+    for (size_t r = 0; r < 4; ++r) {
+        src_addrs[r] = devs[r]->alloc_device(TOTAL_BYTES, 128, HTP_EXT_MEM_SCRATCH);
+        dst_addrs[r] = devs[r]->alloc_device(TOTAL_BYTES, 128, HTP_EXT_MEM_SCRATCH);
+        CHECK(src_addrs[r] != 0 && dst_addrs[r] != 0);
+        for (size_t dst_r = 0; dst_r < 4; ++dst_r) {
+            for (size_t i = 0; i < ELEMS_PER_PEER; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                const float u = (float) (int32_t) rng / 2147483648.0f;
+                src_host[r][dst_r * ELEMS_PER_PEER + i] = (float) (r + dst_r + 1) * 0.3f * u;
+            }
+        }
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(src_addrs[r], src_host[r].data(), TOTAL_BYTES)));
+    }
+
+    // 1. Exact F32 All-to-All
+    CHECK(fabric.alltoall_f32(src_addrs, dst_addrs, ELEMS_PER_PEER, HTP_P2P_WIRE_F32));
+    CHECK(fabric.stats().n_alltoall_calls == 1);
+    for (size_t dst_r = 0; dst_r < 4; ++dst_r) {
+        std::vector<float> got(TOTAL_ELEMS, 0.0f);
+        CHECK(devs[dst_r]->wait_ticket(devs[dst_r]->submit_d2h_raw(got.data(), dst_addrs[dst_r], TOTAL_BYTES)));
+        for (size_t src_r = 0; src_r < 4; ++src_r) {
+            for (size_t i = 0; i < ELEMS_PER_PEER; ++i) {
+                CHECK(got[src_r * ELEMS_PER_PEER + i] == src_host[src_r][dst_r * ELEMS_PER_PEER + i]);
+            }
+        }
+        htp_mhi_cq_entry cqe{};
+        CHECK(sess[dst_r]->poll_cq(&cqe, 1) == 1);
+        CHECK(cqe.channel == HTP_MHI_CH_P2P_COLLECTIVE && cqe.status == 0);
+        CHECK(cqe.bytes_transferred == 3u * ELEMS_PER_PEER * sizeof(float));
+    }
+
+    // 2. Q8_0 compressed All-to-All (3.76x wire savings, lossless self-shard)
+    const uint64_t wire_before_q8 = fabric.stats().wire_bytes;
+    CHECK(fabric.alltoall_f32(src_addrs, dst_addrs, ELEMS_PER_PEER, HTP_P2P_WIRE_Q8_0));
+    const uint64_t q8_expected_wire = 4u * 3u * ((ELEMS_PER_PEER / 32u) * 34u);
+    CHECK(fabric.stats().wire_bytes - wire_before_q8 == q8_expected_wire);
+    for (size_t dst_r = 0; dst_r < 4; ++dst_r) {
+        std::vector<float> got(TOTAL_ELEMS, 0.0f);
+        CHECK(devs[dst_r]->wait_ticket(devs[dst_r]->submit_d2h_raw(got.data(), dst_addrs[dst_r], TOTAL_BYTES)));
+        for (size_t src_r = 0; src_r < 4; ++src_r) {
+            for (size_t i = 0; i < ELEMS_PER_PEER; ++i) {
+                const float ref = src_host[src_r][dst_r * ELEMS_PER_PEER + i];
+                const float val = got[src_r * ELEMS_PER_PEER + i];
+                if (src_r == dst_r) {
+                    CHECK(val == ref);
+                } else {
+                    CHECK(std::fabs(val - ref) < 0.05f);
+                }
+            }
+        }
+        CHECK(sess[dst_r]->drain_cq() == 1);
+    }
+
+    // 3. TurboQuant 2-bit compressed All-to-All (12.8x wire savings, lossless self-shard)
+    const uint64_t wire_before_tq = fabric.stats().wire_bytes;
+    CHECK(fabric.alltoall_f32(src_addrs, dst_addrs, ELEMS_PER_PEER, HTP_P2P_WIRE_KV2_TURBO));
+    const uint64_t tq_expected_wire = 4u * 3u * ((ELEMS_PER_PEER / 32u) * 10u);
+    CHECK(fabric.stats().wire_bytes - wire_before_tq == tq_expected_wire);
+    for (size_t dst_r = 0; dst_r < 4; ++dst_r) {
+        std::vector<float> got(TOTAL_ELEMS, 0.0f);
+        CHECK(devs[dst_r]->wait_ticket(devs[dst_r]->submit_d2h_raw(got.data(), dst_addrs[dst_r], TOTAL_BYTES)));
+        for (size_t src_r = 0; src_r < 4; ++src_r) {
+            std::vector<float> ref_s(src_host[src_r].begin() + (ptrdiff_t) (dst_r * ELEMS_PER_PEER),
+                                     src_host[src_r].begin() + (ptrdiff_t) ((dst_r + 1u) * ELEMS_PER_PEER));
+            std::vector<float> got_s(got.begin() + (ptrdiff_t) (src_r * ELEMS_PER_PEER),
+                                     got.begin() + (ptrdiff_t) ((src_r + 1u) * ELEMS_PER_PEER));
+            if (src_r == dst_r) {
+                CHECK(got_s == ref_s);
+            } else {
+                CHECK(vec_cosine_sim(ref_s, got_s) > 0.90);
+            }
+        }
+        CHECK(sess[dst_r]->drain_cq() == 1);
+    }
+
+    // 4. Fail-closed on AER fault: no rank dst VRAM mutated until link recovers
+    std::vector<float> sentinel(TOTAL_ELEMS, -99.0f);
+    for (size_t r = 0; r < 4; ++r) {
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(dst_addrs[r], sentinel.data(), TOTAL_BYTES)));
+    }
+    sess[2]->inject_aer_fault();
+    CHECK(!fabric.alltoall_f32(src_addrs, dst_addrs, ELEMS_PER_PEER, HTP_P2P_WIRE_KV2_TURBO));
+    CHECK(fabric.stats().n_fault_aborts == 1);
+    for (size_t r = 0; r < 4; ++r) {
+        std::vector<float> chk(TOTAL_ELEMS, 0.0f);
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_d2h_raw(chk.data(), dst_addrs[r], TOTAL_BYTES)));
+        CHECK(chk == sentinel);
+    }
+    CHECK(sess[2]->recover_link());
+    CHECK(fabric.alltoall_f32(src_addrs, dst_addrs, ELEMS_PER_PEER, HTP_P2P_WIRE_KV2_QJL));
+    CHECK(fabric.stats().n_alltoall_calls == 4);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -968,6 +1172,8 @@ int main() {
     if (test_p2p_fabric_aer_ring_fault_isolation() != 0) return 1;
     if (test_turboquant_2bit_kv_handoff_and_loopback() != 0) return 1;
     if (test_fast_qjl_unbiased_attention_scoring() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 20 SUITES PASSED\n");
+    if (test_p2p_fabric_turboquant_qjl_wire_compression() != 0) return 1;
+    if (test_p2p_fabric_moe_alltoall_compressed() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 22 SUITES PASSED\n");
     return 0;
 }
