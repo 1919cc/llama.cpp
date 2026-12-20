@@ -370,8 +370,7 @@ static __attribute__((noinline)) void hvx_glu_swiglu_f16_inplace(
     const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
 
 #if __HVX_ARCH__ >= 81
-    // 1-vec loop allows LLVM software pipelining on v81+
-    #pragma clang loop unroll(disable)
+    _Pragma("unroll(4)")
     for (uint32_t i = 0u; i < nvec; ++i) {
         const HVX_Vector z   = vz[i];
         const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(z);
