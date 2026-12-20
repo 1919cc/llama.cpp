@@ -122,14 +122,12 @@ static void get_rows_thread_sametype(const htp_thread_t * th, unsigned int nth, 
 
 
 static inline HVX_Vector get_rows_clamp_f16_finite(HVX_Vector v) {
-    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
-    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
-    const HVX_Vector inf     = hvx_vec_splat_f32(INFINITY);
-    const HVX_VectorPred finite = Q6_Q_vcmp_gt_VsfVsf(inf, hvx_vec_abs_f32(v));
-    const HVX_VectorPred high = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(v, max_f16));
-    const HVX_VectorPred low  = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(min_f16, v));
-    v = Q6_V_vmux_QVV(high, max_f16, v);
-    return Q6_V_vmux_QVV(low, min_f16, v);
+    const HVX_Vector max_f16  = hvx_vec_splat_f32(65504.0f);
+    const HVX_Vector min_f16  = hvx_vec_splat_f32(-65504.0f);
+    const HVX_Vector v_inf_s1 = Q6_V_vsplat_R((int32_t) 0xFF000000u);
+    const HVX_Vector clamped  = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v));
+    const HVX_VectorPred fin  = Q6_Q_vcmp_gt_VuwVuw(v_inf_s1, Q6_Vw_vasl_VwR(v, 1));
+    return Q6_V_vmux_QVV(fin, clamped, v);
 }
 
 static __attribute__((noinline)) void get_rows_flat_f32_to_f16(
@@ -157,7 +155,7 @@ static __attribute__((noinline)) void get_rows_flat_f32_to_f16(
     }
 }
 
-static inline void get_rows_pack_f32_to_f16_inplace(
+static __attribute__((noinline)) void get_rows_pack_f32_to_f16_inplace(
     void * spad_ptr,
     uint32_t n
 ) {
