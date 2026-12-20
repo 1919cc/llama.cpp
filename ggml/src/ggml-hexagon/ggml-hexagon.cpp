@@ -785,6 +785,18 @@ static void ggml_hexagon_copy_parallel(void * dst, const void * src, size_t size
     }
 }
 
+static bool ggml_hexagon_bf16_fits_f16(const void * data, size_t size) {
+    const uint16_t * p = (const uint16_t *) data;
+    const size_t n = size / sizeof(uint16_t);
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t a = p[i] & 0x7FFFu;
+        if (a > 0x477Fu && a < 0x7F80u) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                    ggml_tensor *         tensor,
                                                    const void *          data,
@@ -820,7 +832,8 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
     // which saves the raw copy and the repack of the first graph. ggml_hexagon_graph_repack() turns it back if no
     // MUL_MAT reads it.
     if (offset == 0 && size == ggml_nbytes(tensor) &&
-        ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_hexagon_tensor_can_tile(tensor)) {
+        ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_hexagon_tensor_can_tile(tensor) &&
+        (tensor->type != GGML_TYPE_BF16 || ggml_hexagon_bf16_fits_f16(data, size))) {
         htp_repack_tensor_tiled(tensor, data, size);
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
         return;
@@ -2821,6 +2834,9 @@ static bool ggml_hexagon_tensor_needs_repack(const ggml_tensor * tensor) {
 static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess,
                                        std::unique_ptr<uint8_t[]> & scratch, size_t & scratch_size) {
     const size_t size = ggml_nbytes(tensor);
+    if (tensor->type == GGML_TYPE_BF16 && !ggml_hexagon_bf16_fits_f16(tensor->data, size)) {
+        return;
+    }
     HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), size);
     if (scratch_size < size) {
         scratch.reset(new uint8_t[size]);

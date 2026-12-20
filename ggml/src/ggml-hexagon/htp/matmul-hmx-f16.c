@@ -394,6 +394,53 @@ static inline bool hmx_f16_scales_in_dequant(int weight_type, const float * vtcm
     return (uint32_t) Q6_R_vextract_VR(vmax, 0) <= lim_u32;
 }
 
+// Compute a power-of-2 exponent shift for wide-range BF16 weights (> 16.0) so FP16 HMX tiles
+// and accumulators never overflow; returns false when weights already fit safely.
+static __attribute__((noinline)) bool hmx_f16_bf16_chunk_scale(
+        const uint16_t * raw, size_t n_elems, float * inv_scale_out, float * out_scale_out) {
+    const HVX_Vector    v_abs_mask = Q6_Vh_vsplat_R(0x7FFF);
+    const HVX_Vector    v_inf      = Q6_Vh_vsplat_R(0x7F80);
+    const HVX_Vector    zero       = Q6_V_vzero();
+    const HVX_UVector * vp         = (const HVX_UVector *) raw;
+    const size_t        nvec       = n_elems >> 6;
+    const size_t        rem        = n_elems & 63u;
+
+    HVX_Vector vmax = zero;
+    #pragma clang loop unroll(disable)
+    for (size_t k = 0; k < nvec; ++k) {
+        const HVX_Vector a = Q6_V_vand_VV(vp[k], v_abs_mask);
+        const HVX_Vector f = Q6_V_vand_QV(Q6_Q_vcmp_gt_VhVh(v_inf, a), a);
+        vmax = Q6_Vh_vmax_VhVh(vmax, f);
+    }
+    if (rem) {
+        const HVX_Vector a = Q6_V_vand_VV(vp[nvec], v_abs_mask);
+        const HVX_Vector f = Q6_V_vand_QV(Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhVh(v_inf, a), Q6_Q_vsetq2_R(rem * 2u)), a);
+        vmax = Q6_Vh_vmax_VhVh(vmax, f);
+    }
+    vmax = Q6_Vh_vmax_VhVh(vmax, Q6_V_vror_VR(vmax, 64));
+    vmax = Q6_Vh_vmax_VhVh(vmax, Q6_V_vror_VR(vmax, 32));
+    vmax = Q6_Vh_vmax_VhVh(vmax, Q6_V_vror_VR(vmax, 16));
+    vmax = Q6_Vh_vmax_VhVh(vmax, Q6_V_vror_VR(vmax, 8));
+    vmax = Q6_Vh_vmax_VhVh(vmax, Q6_V_vror_VR(vmax, 4));
+    vmax = Q6_Vh_vmax_VhVh(vmax, Q6_V_vror_VR(vmax, 2));
+
+    const uint32_t max_u16 = (uint32_t) Q6_R_vextract_VR(vmax, 0) & 0xFFFFu;
+    if (max_u16 <= 0x4180u) {
+        return false;
+    }
+    int e_shift = (int) (max_u16 >> 7) - 127 - 4;
+    if (e_shift < 1) {
+        e_shift = 1;
+    } else if (e_shift > 120) {
+        e_shift = 120;
+    }
+    const uint32_t inv_bits = (uint32_t) (127 - e_shift) << 23;
+    const uint32_t out_bits = (uint32_t) (127 + e_shift) << 23;
+    memcpy(inv_scale_out, &inv_bits, sizeof(float));
+    memcpy(out_scale_out, &out_bits, sizeof(float));
+    return true;
+}
+
 typedef struct {
     __fp16 *                vtcm_dst;
     const void *            weight_src_ddr;
@@ -894,11 +941,18 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_pipe(hmx_f16_mm_2d_rt_t * rt
     const bool                 has_2d_bias       = rt->has_2d_bias;
     const bool                 scale_in_dequant  = rt->scale_in_dequant;
     const bool                 scale_in_epilogue = rt->scale_in_epilogue;
+    const uint32_t             scale_c_mask      = scale_per_channel ? ~0u : 0u;
+    const bool                 check_bf16_scale  = (p->weight_type == HTP_TYPE_BF16 && !is_tiled && !scale_in_dequant && !scale_in_epilogue);
     tiled_dequant_task_fn_t    dequant_worker_fn = rt->deq_p.dequant_worker_fn;
 
     if (n_chunk_cnt == 0) {
         return;
     }
+
+    float bf16_inv_scale = 1.0f;
+    float bf16_out_scale[2] = { 1.0f, 1.0f };
+    bool  bf16_rescaled[2]  = { false, false };
+    float bf16_scale_vec[32] __attribute__((aligned(128)));
 
     hmx_f16_matmul_task_t task_slots[2];
     void * vtcm_raw_bufs[4] = {
@@ -961,10 +1015,12 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_pipe(hmx_f16_mm_2d_rt_t * rt
         rt->out_p.n_rows = (int) n_rows;
 
         void * raw0 = (void *) dma_queue_pop(weight_dma).dst;
+        bf16_rescaled[0] = check_bf16_scale && hmx_f16_bf16_chunk_scale((const uint16_t *) raw0, n_cols0 * (size_t) p->k, &bf16_inv_scale, &bf16_out_scale[0]);
         rt->deq_p.vtcm_dst       = (__fp16 *) vtcm_weight_bufs[0];
         rt->deq_p.weight_src_ddr = raw0;
         rt->deq_p.n_cols         = (int) n_cols0;
-        rt->deq_p.w_scale        = scale_in_dequant ? rt->vtcm_scale : NULL;
+        rt->deq_p.w_scale        = bf16_rescaled[0] ? &bf16_inv_scale
+                                 : (scale_in_dequant ? rt->vtcm_scale : NULL);
         hmx_f16_dequant_weight_chunk(octx, &rt->deq_p);
 
         hmx_f16_matmul_task_init(&task_slots[0], vtcm_output_bufs[0],
@@ -1001,10 +1057,12 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_pipe(hmx_f16_mm_2d_rt_t * rt
             const size_t n_cols_p = hex_smin((size_t) n - nc_prev, n_chunk_n_cols);
 
             void * curr_raw = (void *) dma_queue_pop(weight_dma).dst;
+            bf16_rescaled[cur] = check_bf16_scale && hmx_f16_bf16_chunk_scale((const uint16_t *) curr_raw, n_cols * (size_t) p->k, &bf16_inv_scale, &bf16_out_scale[cur]);
             rt->deq_p.vtcm_dst       = (__fp16 *) vtcm_weight_bufs[i & 3];
             rt->deq_p.weight_src_ddr = curr_raw;
             rt->deq_p.n_cols         = (int) n_cols;
-            rt->deq_p.w_scale        = scale_in_dequant ? (rt->vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
+            rt->deq_p.w_scale        = bf16_rescaled[cur] ? &bf16_inv_scale
+                                     : (scale_in_dequant ? (rt->vtcm_scale + (scale_per_channel ? nc : 0)) : NULL);
             hmx_f16_dequant_weight_chunk(octx, &rt->deq_p);
 
             hmx_queue_pop(ctx->hmx_queue);
@@ -1026,7 +1084,14 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_pipe(hmx_f16_mm_2d_rt_t * rt
                 rt->out_p.vtcm_src = vtcm_output_bufs[prev];
                 rt->out_p.n_cols   = (int) n_cols_p;
                 rt->out_p.dst_cols = chunk_dst_cols;
-                rt->out_p.w_scale  = scale_in_epilogue ? (rt->vtcm_scale + (scale_per_channel ? nc_prev : 0)) : NULL;
+                if (bf16_rescaled[prev]) {
+                    *(HVX_Vector *) bf16_scale_vec = hvx_vec_splat_f32(bf16_out_scale[prev]);
+                    rt->out_p.w_scale        = bf16_scale_vec;
+                    rt->out_p.w_scale_c_mask = 0u;
+                } else {
+                    rt->out_p.w_scale        = scale_in_epilogue ? (rt->vtcm_scale + (scale_per_channel ? nc_prev : 0)) : NULL;
+                    rt->out_p.w_scale_c_mask = scale_c_mask;
+                }
                 hmx_f16_transfer_output(octx, &rt->out_p);
             }
 
@@ -1074,7 +1139,14 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_pipe(hmx_f16_mm_2d_rt_t * rt
                 rt->out_p.vtcm_src = vtcm_output_bufs[last];
                 rt->out_p.n_cols   = (int) n_cols_last;
                 rt->out_p.dst_cols = chunk_dst_cols;
-                rt->out_p.w_scale  = scale_in_epilogue ? (rt->vtcm_scale + (scale_per_channel ? nc_last : 0)) : NULL;
+                if (bf16_rescaled[last]) {
+                    *(HVX_Vector *) bf16_scale_vec = hvx_vec_splat_f32(bf16_out_scale[last]);
+                    rt->out_p.w_scale        = bf16_scale_vec;
+                    rt->out_p.w_scale_c_mask = 0u;
+                } else {
+                    rt->out_p.w_scale        = scale_in_epilogue ? (rt->vtcm_scale + (scale_per_channel ? nc_last : 0)) : NULL;
+                    rt->out_p.w_scale_c_mask = scale_c_mask;
+                }
                 hmx_f16_transfer_output(octx, &rt->out_p);
             }
 
@@ -1120,7 +1192,13 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_seq(hmx_f16_mm_2d_rt_t * rt)
     const bool                 has_bias          = rt->has_bias;
     const bool                 scale_in_dequant  = rt->scale_in_dequant;
     const bool                 scale_in_epilogue = rt->scale_in_epilogue;
+    const uint32_t             scale_c_mask      = scale_per_channel ? ~0u : 0u;
+    const bool                 check_bf16_scale  = (p->weight_type == HTP_TYPE_BF16 && !is_tiled && !scale_in_dequant && !scale_in_epilogue);
     tiled_dequant_task_fn_t    dequant_worker_fn = rt->deq_p.dequant_worker_fn;
+
+    float bf16_inv_scale = 1.0f;
+    float bf16_out_scale = 1.0f;
+    float bf16_scale_vec[32] __attribute__((aligned(128)));
 
     hmx_f16_matmul_task_t task;
     void * vtcm_raw_bufs[2]    = { rt->vtcm_weight_raw[0], dequant_worker_fn ? (void *) rt->vtcm_weight_raw[0] : rt->vtcm_scratch0 };
@@ -1167,10 +1245,12 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_seq(hmx_f16_mm_2d_rt_t * rt)
                 dma_queue_pop(weight_dma);
             }
 
+            const bool bf16_rescaled = check_bf16_scale && hmx_f16_bf16_chunk_scale((const uint16_t *) curr_raw, n_cols * (size_t) p->k, &bf16_inv_scale, &bf16_out_scale);
             rt->deq_p.vtcm_dst       = (__fp16 *) vtcm_weight_bufs[i % 2];
             rt->deq_p.weight_src_ddr = curr_raw;
             rt->deq_p.n_cols         = (int) n_cols;
-            rt->deq_p.w_scale        = scale_in_dequant ? (rt->vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
+            rt->deq_p.w_scale        = bf16_rescaled ? &bf16_inv_scale
+                                     : (scale_in_dequant ? (rt->vtcm_scale + (scale_per_channel ? nc : 0)) : NULL);
             hmx_f16_dequant_weight_chunk(octx, &rt->deq_p);
 
             const size_t nc_next = nc + n_chunk_n_cols;
@@ -1191,7 +1271,14 @@ static __attribute__((noinline)) void hmx_f16_mm_2d_seq(hmx_f16_mm_2d_rt_t * rt)
                 rt->out_p.bias     = has_bias ? ((const uint8_t *) rt->vtcm_bias + (mr * bias_stride + nc) * bias_elem_size) : NULL;
                 rt->out_p.n_cols   = (int) n_cols;
                 rt->out_p.dst_cols = chunk_dst_cols;
-                rt->out_p.w_scale  = scale_in_epilogue ? (rt->vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
+                if (bf16_rescaled) {
+                    *(HVX_Vector *) bf16_scale_vec = hvx_vec_splat_f32(bf16_out_scale);
+                    rt->out_p.w_scale        = bf16_scale_vec;
+                    rt->out_p.w_scale_c_mask = 0u;
+                } else {
+                    rt->out_p.w_scale        = scale_in_epilogue ? (rt->vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
+                    rt->out_p.w_scale_c_mask = scale_c_mask;
+                }
                 hmx_f16_transfer_output(octx, &rt->out_p);
             }
             const int    vcols_o = hex_smin((int) n_cols, chunk_dst_cols);
@@ -2866,10 +2953,19 @@ int hmx_f16_mm_id_2d(
                 }
             }
 
+            float bf16_inv_scale = 1.0f;
+            float bf16_out_scale = 1.0f;
+            float bf16_scale_vec[32] __attribute__((aligned(128)));
+            bool  bf16_rescaled = false;
+            if (weight_type == HTP_TYPE_BF16 && !is_tiled && !has_scale) {
+                bf16_rescaled = hmx_f16_bf16_chunk_scale((const uint16_t *) curr_raw, n_cols * (size_t) k, &bf16_inv_scale, &bf16_out_scale);
+            }
+
             deq_p.vtcm_dst       = (__fp16 *) vtcm_weight_bufs[i % 2];
             deq_p.weight_src_ddr = curr_raw;
             deq_p.n_cols         = (int) n_cols;
-            deq_p.w_scale        = scale_in_dequant ? (vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
+            deq_p.w_scale        = bf16_rescaled ? &bf16_inv_scale
+                                 : (scale_in_dequant ? (vtcm_scale + (scale_per_channel ? nc : 0)) : NULL);
             hmx_f16_dequant_weight_chunk(octx, &deq_p);
 
             const size_t nc_next = nc + n_chunk_n_cols;
@@ -2887,7 +2983,14 @@ int hmx_f16_mm_id_2d(
 
             out_p.n_cols   = (int) n_cols;
             out_p.dst_cols = (int) n_cols;
-            out_p.w_scale  = scale_in_epilogue ? (vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
+            if (bf16_rescaled) {
+                *(HVX_Vector *) bf16_scale_vec = hvx_vec_splat_f32(bf16_out_scale);
+                out_p.w_scale        = bf16_scale_vec;
+                out_p.w_scale_c_mask = 0u;
+            } else {
+                out_p.w_scale        = scale_in_epilogue ? (vtcm_scale + (scale_per_channel ? nc : 0)) : NULL;
+                out_p.w_scale_c_mask = scale_c_mask;
+            }
             hmx_f16_transfer_output(octx, &out_p);
 
             if (overlap_w_next) {
