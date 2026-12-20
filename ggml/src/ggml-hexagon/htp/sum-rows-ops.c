@@ -1013,10 +1013,8 @@ static void __attribute__((noinline)) hvx_argmax_block_f16_u16(
 
     const uint16_t hbits = (uint16_t) (Q6_R_vextract_VR(vmax, 0) & 0xffffu);
     const uint16_t lidx  = (uint16_t) (Q6_R_vextract_VR(vidx, 0) & 0xffffu);
-    __fp16         hv;
-    memcpy(&hv, &hbits, sizeof(__fp16));
-    const float   c_val = (float) hv;
-    const int32_t c_idx = (int32_t) (base_idx + lidx);
+    const float    c_val = hvx_f16_bits_to_f32(hbits);
+    const int32_t  c_idx = (int32_t) (base_idx + lidx);
 
     if (c_val > *best_val) {
         *best_val = c_val;

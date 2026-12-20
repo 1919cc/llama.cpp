@@ -84,6 +84,32 @@ static inline _Float16 hvx_vec_get_f16(HVX_Vector v) {
     return u.f;
 }
 
+static inline float hvx_f16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = ((uint32_t) h & 0x8000u) << 16;
+    const uint32_t exp  = ((uint32_t) h >> 10) & 0x1fu;
+    const uint32_t mant = (uint32_t) h & 0x03ffu;
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            const uint32_t shift = (uint32_t) __builtin_clz(mant) - 21u;
+            bits = sign | ((113u - shift) << 23) | (((mant << shift) & 0x03ffu) << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    union { uint32_t i; float f; } u = { .i = bits };
+    return u.f;
+}
+
+static inline float hvx_f16_to_f32(_Float16 v) {
+    union { __fp16 f; uint16_t i; } u = { .f = v };
+    return hvx_f16_bits_to_f32(u.i);
+}
+
 static inline HVX_Vector hvx_vec_abs_f16(HVX_Vector v) {
     // abs by clearing the fp16 sign bit
     HVX_Vector mask = Q6_Vh_vsplat_R(0x7fff);

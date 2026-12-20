@@ -49,10 +49,10 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f16(HVX_Vector vec1_hf, HVX
 }
 
 #if __HVX_ARCH__ < 79
-#define HVX_DIV_SCALAR_F16_SPLAT(val) const HVX_Vector val_vec = hvx_vec_splat_f16(1.0f / (val))
+#define HVX_DIV_SCALAR_F16_SPLAT(val) const HVX_Vector val_vec = hvx_vec_splat_f16(1.0f / hvx_f16_to_f32(val))
 #define HVX_DIV_SCALAR_F16_OP(v)      hvx_div_mul_f16_const_using_f16((v), val_vec)
 #else
-#define HVX_DIV_SCALAR_F16_SPLAT(val) const HVX_Vector val_vec = hvx_vec_splat_f32(1.0f / ((float) (val)))
+#define HVX_DIV_SCALAR_F16_SPLAT(val) const HVX_Vector val_vec = hvx_vec_splat_f32(1.0f / hvx_f16_to_f32(val))
 #define HVX_DIV_SCALAR_F16_OP(v)      hvx_div_mul_f16_const_using_f32((v), val_vec, hf_one)
 #endif
 
