@@ -78,6 +78,63 @@ static inline HVX_Vector hvx_prefix_scan_f32(HVX_Vector v, HVX_Vector carry_in) 
     return v;
 }
 
+// independent 2-way local prefix scan to hide HVX vadd latency before carry propagation
+static inline void hvx_local_scan2_f32(HVX_Vector * a, HVX_Vector * b, HVX_Vector zero) {
+    HVX_Vector v0 = *a;
+    HVX_Vector v1 = *b;
+
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero,  4));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero,  4));
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero,  8));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero,  8));
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero, 16));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero, 16));
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero, 32));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero, 32));
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero, 64));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero, 64));
+
+    *a = v0;
+    *b = v1;
+}
+
+static inline void hvx_local_scan4_f32(HVX_Vector * a, HVX_Vector * b, HVX_Vector * c, HVX_Vector * d, HVX_Vector zero) {
+    HVX_Vector v0 = *a;
+    HVX_Vector v1 = *b;
+    HVX_Vector v2 = *c;
+    HVX_Vector v3 = *d;
+
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero,  4));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero,  4));
+    v2 = hvx_cumsum_vadd(v2, Q6_V_vlalign_VVR(v2, zero,  4));
+    v3 = hvx_cumsum_vadd(v3, Q6_V_vlalign_VVR(v3, zero,  4));
+
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero,  8));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero,  8));
+    v2 = hvx_cumsum_vadd(v2, Q6_V_vlalign_VVR(v2, zero,  8));
+    v3 = hvx_cumsum_vadd(v3, Q6_V_vlalign_VVR(v3, zero,  8));
+
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero, 16));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero, 16));
+    v2 = hvx_cumsum_vadd(v2, Q6_V_vlalign_VVR(v2, zero, 16));
+    v3 = hvx_cumsum_vadd(v3, Q6_V_vlalign_VVR(v3, zero, 16));
+
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero, 32));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero, 32));
+    v2 = hvx_cumsum_vadd(v2, Q6_V_vlalign_VVR(v2, zero, 32));
+    v3 = hvx_cumsum_vadd(v3, Q6_V_vlalign_VVR(v3, zero, 32));
+
+    v0 = hvx_cumsum_vadd(v0, Q6_V_vlalign_VVR(v0, zero, 64));
+    v1 = hvx_cumsum_vadd(v1, Q6_V_vlalign_VVR(v1, zero, 64));
+    v2 = hvx_cumsum_vadd(v2, Q6_V_vlalign_VVR(v2, zero, 64));
+    v3 = hvx_cumsum_vadd(v3, Q6_V_vlalign_VVR(v3, zero, 64));
+
+    *a = v0;
+    *b = v1;
+    *c = v2;
+    *d = v3;
+}
+
 static inline HVX_Vector hvx_splat_last_f32(HVX_Vector v) {
     return hvx_vec_repl4(Q6_V_vror_VR(v, 124));
 }
@@ -98,9 +155,22 @@ static void __attribute__((noinline)) cumsum_compute_f32_f32(void * ctx, const s
     const uint32_t nvec = n >> 5;
     const uint32_t nloe = n & (VLEN_FP32 - 1);
 
-    HVX_Vector carry = (task->off == 0) ? Q6_V_vsplat_R(0) : Q6_V_vsplat_R(s->carry_bits);
+    const HVX_Vector zero  = Q6_V_vsplat_R(0);
+    HVX_Vector       carry = (task->off == 0) ? zero : Q6_V_vsplat_R(s->carry_bits);
 
-    for (uint32_t i = 0; i < nvec; i++) {
+    uint32_t i = 0;
+    for (; i + 2 <= nvec; i += 2) {
+        HVX_Vector s0 = *((const HVX_Vector *) (src + (i + 0) * VLEN_FP32));
+        HVX_Vector s1 = *((const HVX_Vector *) (src + (i + 1) * VLEN_FP32));
+        hvx_local_scan2_f32(&s0, &s1, zero);
+        const HVX_Vector l0 = hvx_splat_last_f32(s0);
+        const HVX_Vector l1 = hvx_splat_last_f32(s1);
+        *((HVX_Vector *) (dst + (i + 0) * VLEN_FP32)) = hvx_cumsum_vadd(s0, carry);
+        const HVX_Vector c1 = hvx_cumsum_vadd(l0, carry);
+        *((HVX_Vector *) (dst + (i + 1) * VLEN_FP32)) = hvx_cumsum_vadd(s1, c1);
+        carry = hvx_cumsum_vadd(l1, c1);
+    }
+    for (; i < nvec; i++) {
         HVX_Vector v = *((const HVX_Vector *) (src + i * VLEN_FP32));
         v = hvx_prefix_scan_f32(v, carry);
         *((HVX_Vector *) (dst + i * VLEN_FP32)) = v;
@@ -126,15 +196,50 @@ static void __attribute__((noinline)) cumsum_compute_f16_f16(void * ctx, const s
     const uint32_t nvec = n >> 6;
     const uint32_t nloe = n & (VLEN_FP16 - 1);
 
-    HVX_Vector carry = (task->off == 0) ? Q6_V_vsplat_R(0) : Q6_V_vsplat_R(s->carry_bits);
+    const HVX_Vector zero    = Q6_V_vsplat_R(0);
+    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+    HVX_Vector       carry   = (task->off == 0) ? zero : Q6_V_vsplat_R(s->carry_bits);
 
-    for (uint32_t i = 0; i < nvec; i++) {
-        const HVX_VectorPair p  = hvx_vec_f16_to_f32(vsrc[i]);
-        const HVX_Vector     v0 = hvx_prefix_scan_f32(Q6_V_lo_W(p), carry);
-        carry = hvx_splat_last_f32(v0);
-        const HVX_Vector     v1 = hvx_prefix_scan_f32(Q6_V_hi_W(p), carry);
-        carry = hvx_splat_last_f32(v1);
-        vdst[i] = hvx_vec_f32_to_f16(hvx_cumsum_clamp_f16(v0), hvx_cumsum_clamp_f16(v1));
+    uint32_t i = 0;
+    for (; i + 2 <= nvec; i += 2) {
+        const HVX_VectorPair p0 = hvx_vec_f16_to_f32(vsrc[i]);
+        const HVX_VectorPair p1 = hvx_vec_f16_to_f32(vsrc[i + 1]);
+        HVX_Vector s0 = Q6_V_lo_W(p0);
+        HVX_Vector s1 = Q6_V_hi_W(p0);
+        HVX_Vector s2 = Q6_V_lo_W(p1);
+        HVX_Vector s3 = Q6_V_hi_W(p1);
+        hvx_local_scan4_f32(&s0, &s1, &s2, &s3, zero);
+        const HVX_Vector l0 = hvx_splat_last_f32(s0);
+        const HVX_Vector l1 = hvx_splat_last_f32(s1);
+        const HVX_Vector l2 = hvx_splat_last_f32(s2);
+        const HVX_Vector l3 = hvx_splat_last_f32(s3);
+        const HVX_Vector c1 = hvx_cumsum_vadd(l0, carry);
+        const HVX_Vector c2 = hvx_cumsum_vadd(l1, c1);
+        const HVX_Vector c3 = hvx_cumsum_vadd(l2, c2);
+        const HVX_Vector o0 = hvx_cumsum_vadd(s0, carry);
+        const HVX_Vector o1 = hvx_cumsum_vadd(s1, c1);
+        const HVX_Vector o2 = hvx_cumsum_vadd(s2, c2);
+        const HVX_Vector o3 = hvx_cumsum_vadd(s3, c3);
+        carry = hvx_cumsum_vadd(l3, c3);
+        vdst[i]     = hvx_vec_f32_to_f16(Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o0)),
+                                         Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o1)));
+        vdst[i + 1] = hvx_vec_f32_to_f16(Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o2)),
+                                         Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o3)));
+    }
+    for (; i < nvec; i++) {
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
+        HVX_Vector s0 = Q6_V_lo_W(p);
+        HVX_Vector s1 = Q6_V_hi_W(p);
+        hvx_local_scan2_f32(&s0, &s1, zero);
+        const HVX_Vector l0 = hvx_splat_last_f32(s0);
+        const HVX_Vector l1 = hvx_splat_last_f32(s1);
+        const HVX_Vector c1 = hvx_cumsum_vadd(l0, carry);
+        const HVX_Vector o0 = hvx_cumsum_vadd(s0, carry);
+        const HVX_Vector o1 = hvx_cumsum_vadd(s1, c1);
+        carry = hvx_cumsum_vadd(l1, c1);
+        vdst[i] = hvx_vec_f32_to_f16(Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o0)),
+                                     Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o1)));
     }
 
     if (nloe) {
@@ -159,16 +264,42 @@ static void __attribute__((noinline)) cumsum_compute_f16_f32(void * ctx, const s
     const uint32_t nvec = n >> 6;
     const uint32_t nloe = n & (VLEN_FP16 - 1);
 
-    HVX_Vector carry = (task->off == 0) ? Q6_V_vsplat_R(0) : Q6_V_vsplat_R(s->carry_bits);
+    const HVX_Vector zero  = Q6_V_vsplat_R(0);
+    HVX_Vector       carry = (task->off == 0) ? zero : Q6_V_vsplat_R(s->carry_bits);
 
-    for (uint32_t i = 0; i < nvec; i++) {
-        const HVX_VectorPair p  = hvx_vec_f16_to_f32(vsrc[i]);
-        const HVX_Vector     v0 = hvx_prefix_scan_f32(Q6_V_lo_W(p), carry);
-        carry = hvx_splat_last_f32(v0);
-        const HVX_Vector     v1 = hvx_prefix_scan_f32(Q6_V_hi_W(p), carry);
-        carry = hvx_splat_last_f32(v1);
-        vdst[2 * i]     = v0;
-        vdst[2 * i + 1] = v1;
+    uint32_t i = 0;
+    for (; i + 2 <= nvec; i += 2) {
+        const HVX_VectorPair p0 = hvx_vec_f16_to_f32(vsrc[i]);
+        const HVX_VectorPair p1 = hvx_vec_f16_to_f32(vsrc[i + 1]);
+        HVX_Vector s0 = Q6_V_lo_W(p0);
+        HVX_Vector s1 = Q6_V_hi_W(p0);
+        HVX_Vector s2 = Q6_V_lo_W(p1);
+        HVX_Vector s3 = Q6_V_hi_W(p1);
+        hvx_local_scan4_f32(&s0, &s1, &s2, &s3, zero);
+        const HVX_Vector l0 = hvx_splat_last_f32(s0);
+        const HVX_Vector l1 = hvx_splat_last_f32(s1);
+        const HVX_Vector l2 = hvx_splat_last_f32(s2);
+        const HVX_Vector l3 = hvx_splat_last_f32(s3);
+        const HVX_Vector c1 = hvx_cumsum_vadd(l0, carry);
+        const HVX_Vector c2 = hvx_cumsum_vadd(l1, c1);
+        const HVX_Vector c3 = hvx_cumsum_vadd(l2, c2);
+        vdst[2 * i + 0] = hvx_cumsum_vadd(s0, carry);
+        vdst[2 * i + 1] = hvx_cumsum_vadd(s1, c1);
+        vdst[2 * i + 2] = hvx_cumsum_vadd(s2, c2);
+        vdst[2 * i + 3] = hvx_cumsum_vadd(s3, c3);
+        carry = hvx_cumsum_vadd(l3, c3);
+    }
+    for (; i < nvec; i++) {
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
+        HVX_Vector s0 = Q6_V_lo_W(p);
+        HVX_Vector s1 = Q6_V_hi_W(p);
+        hvx_local_scan2_f32(&s0, &s1, zero);
+        const HVX_Vector l0 = hvx_splat_last_f32(s0);
+        const HVX_Vector l1 = hvx_splat_last_f32(s1);
+        const HVX_Vector c1 = hvx_cumsum_vadd(l0, carry);
+        vdst[2 * i]     = hvx_cumsum_vadd(s0, carry);
+        vdst[2 * i + 1] = hvx_cumsum_vadd(s1, c1);
+        carry = hvx_cumsum_vadd(l1, c1);
     }
 
     if (nloe) {
@@ -197,14 +328,23 @@ static void __attribute__((noinline)) cumsum_compute_f32_f16(void * ctx, const s
     const uint32_t nvec = n >> 6;
     const uint32_t nloe = n & (VLEN_FP16 - 1);
 
-    HVX_Vector carry = (task->off == 0) ? Q6_V_vsplat_R(0) : Q6_V_vsplat_R(s->carry_bits);
+    const HVX_Vector zero    = Q6_V_vsplat_R(0);
+    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+    HVX_Vector       carry   = (task->off == 0) ? zero : Q6_V_vsplat_R(s->carry_bits);
 
     for (uint32_t i = 0; i < nvec; i++) {
-        const HVX_Vector v0 = hvx_prefix_scan_f32(vsrc[2 * i], carry);
-        carry = hvx_splat_last_f32(v0);
-        const HVX_Vector v1 = hvx_prefix_scan_f32(vsrc[2 * i + 1], carry);
-        carry = hvx_splat_last_f32(v1);
-        vdst[i] = hvx_vec_f32_to_f16(hvx_cumsum_clamp_f16(v0), hvx_cumsum_clamp_f16(v1));
+        HVX_Vector s0 = vsrc[2 * i];
+        HVX_Vector s1 = vsrc[2 * i + 1];
+        hvx_local_scan2_f32(&s0, &s1, zero);
+        const HVX_Vector l0 = hvx_splat_last_f32(s0);
+        const HVX_Vector l1 = hvx_splat_last_f32(s1);
+        const HVX_Vector c1 = hvx_cumsum_vadd(l0, carry);
+        const HVX_Vector o0 = hvx_cumsum_vadd(s0, carry);
+        const HVX_Vector o1 = hvx_cumsum_vadd(s1, c1);
+        carry = hvx_cumsum_vadd(l1, c1);
+        vdst[i] = hvx_vec_f32_to_f16(Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o0)),
+                                     Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, o1)));
     }
 
     if (nloe) {
