@@ -5,7 +5,7 @@
 
 // Approximates ln(x) element-wise for positive float vectors.
 // Branchless range reduction to m in [2/3, 4/3) gives symmetric f = m - 1 in [-1/3, 1/3),
-// evaluated with an Estrin degree-9 minimax polynomial (max abs err < 1e-8).
+// evaluated with a Horner degree-9 minimax polynomial (max abs err < 1e-8).
 static inline HVX_Vector hvx_vec_log_f32(HVX_Vector x) {
     const HVX_Vector off   = Q6_V_vsplat_R(0x3F2AAAAB); // 2/3
     const HVX_Vector mmask = Q6_V_vsplat_R(0x007FFFFF);
@@ -16,16 +16,16 @@ static inline HVX_Vector hvx_vec_log_f32(HVX_Vector x) {
     HVX_Vector e_flt = Q6_Vsf_equals_Vw(Q6_Vw_vasr_VwR(x_adj, 23));
     HVX_Vector m     = Q6_Vw_vadd_VwVw(Q6_V_vand_VV(x_adj, mmask), off);
     HVX_Vector f     = hvx_vec_sub_f32_f32(m, v_one);
-    HVX_Vector f2    = hvx_vec_mul_f32_f32(f, f);
-    HVX_Vector f4    = hvx_vec_mul_f32_f32(f2, f2);
 
-    HVX_Vector p23 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_vsplat_R(0x3EAAAA39), f), Q6_V_vsplat_R(0xBEFFFFD8));
-    HVX_Vector p45 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_vsplat_R(0x3E4D025B), f), Q6_V_vsplat_R(0xBE800E74));
-    HVX_Vector p67 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_vsplat_R(0x3E0E003C), f), Q6_V_vsplat_R(0xBE27940C));
-    HVX_Vector p89 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_vsplat_R(0x3E1556E7), f), Q6_V_vsplat_R(0xBE200DDC));
-    HVX_Vector q0  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p45, f2), p23);
-    HVX_Vector q1  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p89, f2), p67);
-    HVX_Vector p   = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(q1, f4), q0), f2), f);
+    HVX_Vector p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_vsplat_R(0x3E1556E7), f), Q6_V_vsplat_R(0xBE200DDC));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0x3E0E003C));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0xBE27940C));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0x3E4D025B));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0xBE800E74));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0x3EAAAA39));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), Q6_V_vsplat_R(0xBEFFFFD8));
+    p = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(p, f), v_one);
+    p = hvx_vec_mul_f32_f32(p, f);
 
     return hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(e_flt, ln2), p);
 }
@@ -54,7 +54,7 @@ static inline void hvx_log_f32_aa(uint8_t * restrict dst, const uint8_t * restri
 
     uint32_t i = 0;
 
-    _Pragma("unroll(4)")
+    _Pragma("unroll(2)")
     for (; i < nvec; i++) {
         vdst[i] = hvx_vec_log_f32(vsrc[i]);
     }
@@ -77,7 +77,7 @@ static inline void hvx_log_f16_aa(uint8_t * restrict dst, const uint8_t * restri
 
     uint32_t i = 0;
 
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (; i < nvec; i++) {
         HVX_VectorPair p = hvx_vec_f16_to_f32_shuff(vsrc[i]);
         HVX_Vector r0 = hvx_vec_log_f32(Q6_V_lo_W(p));
