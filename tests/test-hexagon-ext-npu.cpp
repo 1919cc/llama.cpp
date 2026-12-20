@@ -693,6 +693,134 @@ static int test_mhi_transport_aer_fault_recovery() {
     return 0;
 }
 
+static int test_p2p_fabric_copy_and_ring_allreduce() {
+    const auto eps = htp_transport_enumerate("ai250:4");
+    CHECK(eps.size() == 4);
+
+    std::vector<std::unique_ptr<htp_ext_loopback_device>>   devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sess_owners;
+    std::vector<htp_mhi_transport_session *>                sess_ptrs;
+    std::vector<uint64_t>                                   addrs(4, 0);
+
+    const size_t n_floats = 256;
+    const size_t nbytes   = n_floats * sizeof(float);
+    for (size_t r = 0; r < 4; ++r) {
+        devs.emplace_back(new htp_ext_loopback_device(eps[r].caps));
+        sess_owners.emplace_back(new htp_mhi_transport_session(eps[r], devs.back().get()));
+        sess_ptrs.push_back(sess_owners.back().get());
+        addrs[r] = devs.back()->alloc_device(nbytes);
+        CHECK(addrs[r] >= (1ull << 32));
+    }
+
+    htp_mhi_p2p_fabric fabric(sess_ptrs);
+    CHECK(fabric.world_size() == 4);
+
+    // 1. Direct P2P VRAM copy rank 0 -> rank 3
+    std::vector<float> p2p_src(n_floats);
+    std::vector<float> p2p_dst(n_floats, 0.0f);
+    for (size_t i = 0; i < n_floats; ++i) p2p_src[i] = (float) i * 0.25f - 10.0f;
+    CHECK(devs[0]->wait_ticket(devs[0]->submit_h2d_raw(addrs[0], p2p_src.data(), nbytes)));
+    CHECK(fabric.p2p_copy(0, addrs[0], 3, addrs[3], nbytes));
+    CHECK(devs[3]->wait_ticket(devs[3]->submit_d2h_raw(p2p_dst.data(), addrs[3], nbytes)));
+    CHECK(std::memcmp(p2p_src.data(), p2p_dst.data(), nbytes) == 0);
+    CHECK(fabric.stats().n_p2p_copies == 1);
+
+    // 2. Ring AllReduce across F32, F16, and Q8_0 wire formats
+    const htp_p2p_wire_format fmts[3] = { HTP_P2P_WIRE_F32, HTP_P2P_WIRE_F16, HTP_P2P_WIRE_Q8_0 };
+    const float               tols[3] = { 1e-5f, 2e-2f, 5e-2f };
+    for (int f = 0; f < 3; ++f) {
+        std::vector<float> expected(n_floats, 0.0f);
+        for (size_t r = 0; r < 4; ++r) {
+            std::vector<float> init(n_floats);
+            for (size_t i = 0; i < n_floats; ++i) {
+                init[i] = std::sin((float) (i * 7 + r * 31) * 0.03f) * (1.0f + 0.1f * (float) r);
+                expected[i] += init[i];
+            }
+            CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(addrs[r], init.data(), nbytes)));
+        }
+
+        const uint64_t prev_log  = fabric.stats().logical_bytes;
+        const uint64_t prev_wire = fabric.stats().wire_bytes;
+        CHECK(fabric.ring_allreduce_sum(addrs, n_floats, fmts[f]));
+        const uint64_t d_log  = fabric.stats().logical_bytes - prev_log;
+        const uint64_t d_wire = fabric.stats().wire_bytes - prev_wire;
+        if (fmts[f] == HTP_P2P_WIRE_F16) {
+            CHECK(d_log == d_wire * 2u);
+        } else if (fmts[f] == HTP_P2P_WIRE_Q8_0) {
+            CHECK(d_log * 10u > d_wire * 35u); // > 3.5x wire reduction
+        }
+
+        for (size_t r = 0; r < 4; ++r) {
+            std::vector<float> got(n_floats, 0.0f);
+            CHECK(devs[r]->wait_ticket(devs[r]->submit_d2h_raw(got.data(), addrs[r], nbytes)));
+            for (size_t i = 0; i < n_floats; ++i) {
+                CHECK(std::fabs(got[i] - expected[i]) <= tols[f]);
+            }
+        }
+    }
+
+    // Verify HTP_MHI_CH_P2P_COLLECTIVE CQ entries arrived on every rank
+    for (size_t r = 0; r < 4; ++r) {
+        htp_mhi_cq_entry cqes[8];
+        const size_t n_cqe = sess_ptrs[r]->poll_cq(cqes, 8);
+        CHECK(n_cqe >= 3);
+        for (size_t k = 0; k < n_cqe; ++k) {
+            CHECK(cqes[k].channel == HTP_MHI_CH_P2P_COLLECTIVE && cqes[k].status == 0);
+        }
+        devs[r]->free_device(addrs[r]);
+    }
+    return 0;
+}
+
+static int test_p2p_fabric_aer_ring_fault_isolation() {
+    const auto eps = htp_transport_enumerate("ai250:4");
+    CHECK(eps.size() == 4);
+
+    std::vector<std::unique_ptr<htp_ext_loopback_device>>   devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sess_owners;
+    std::vector<htp_mhi_transport_session *>                sess_ptrs;
+    std::vector<uint64_t>                                   addrs(4, 0);
+
+    const size_t n_floats = 64;
+    const size_t nbytes   = n_floats * sizeof(float);
+    for (size_t r = 0; r < 4; ++r) {
+        devs.emplace_back(new htp_ext_loopback_device(eps[r].caps));
+        sess_owners.emplace_back(new htp_mhi_transport_session(eps[r], devs.back().get()));
+        sess_ptrs.push_back(sess_owners.back().get());
+        addrs[r] = devs.back()->alloc_device(nbytes);
+        std::vector<float> init(n_floats, (float) (r + 1));
+        CHECK(devs.back()->wait_ticket(devs.back()->submit_h2d_raw(addrs[r], init.data(), nbytes)));
+    }
+
+    htp_mhi_p2p_fabric fabric(sess_ptrs);
+
+    // Inject PCIe AER link fault on rank 2: both P2P copy and ring AllReduce must fail closed
+    sess_ptrs[2]->inject_aer_fault();
+    CHECK(!fabric.p2p_copy(0, addrs[0], 2, addrs[2], nbytes));
+    CHECK(!fabric.ring_allreduce_sum(addrs, n_floats, HTP_P2P_WIRE_Q8_0));
+    CHECK(fabric.stats().n_fault_aborts == 2);
+
+    // Verify rank 0 VRAM was untouched by aborted collective
+    std::vector<float> check_r0(n_floats, 0.0f);
+    CHECK(devs[0]->wait_ticket(devs[0]->submit_d2h_raw(check_r0.data(), addrs[0], nbytes)));
+    for (size_t i = 0; i < n_floats; ++i) {
+        CHECK(std::fabs(check_r0[i] - 1.0f) < 1e-6f);
+    }
+
+    // Recover rank 2 and confirm clean post-recovery ring sum (1 + 2 + 3 + 4 = 10.0)
+    CHECK(sess_ptrs[2]->recover_link());
+    CHECK(fabric.ring_allreduce_sum(addrs, n_floats, HTP_P2P_WIRE_F32));
+    for (size_t r = 0; r < 4; ++r) {
+        std::vector<float> got(n_floats, 0.0f);
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_d2h_raw(got.data(), addrs[r], nbytes)));
+        for (size_t i = 0; i < n_floats; ++i) {
+            CHECK(std::fabs(got[i] - 10.0f) < 1e-5f);
+        }
+        devs[r]->free_device(addrs[r]);
+    }
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -710,6 +838,8 @@ int main() {
     if (test_thermal_power_governor() != 0) return 1;
     if (test_mhi_transport_sg_dma_and_opbatch() != 0) return 1;
     if (test_mhi_transport_aer_fault_recovery() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 16 SUITES PASSED\n");
+    if (test_p2p_fabric_copy_and_ring_allreduce() != 0) return 1;
+    if (test_p2p_fabric_aer_ring_fault_isolation() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 18 SUITES PASSED\n");
     return 0;
 }

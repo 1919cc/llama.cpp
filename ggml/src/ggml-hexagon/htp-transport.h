@@ -82,10 +82,11 @@ public:
         const htp_transport_endpoint & ep,
         htp_ext_loopback_device *      loopback_dev);
 
-    const htp_transport_endpoint &  endpoint()   const { return ep_; }
-    htp_link_state                  link_state() const { return link_state_; }
-    size_t                          cq_pending() const { return cq_.size(); }
-    const htp_mhi_transport_stats & stats()      const { return stats_; }
+    const htp_transport_endpoint &  endpoint()        const { return ep_; }
+    htp_link_state                  link_state()      const { return link_state_; }
+    size_t                          cq_pending()      const { return cq_.size(); }
+    const htp_mhi_transport_stats & stats()           const { return stats_; }
+    htp_ext_loopback_device *       loopback_device() const { return dev_; }
 
     // Submit a scatter-gather DMA transfer (H2D when is_h2d=true, else D2H).
     // Returns > 0 sequence id on success, 0 on fail-closed rejection (AER fault, full CQ, invalid args).
@@ -93,6 +94,9 @@ public:
 
     // Submit a coalesced mega-OPBATCH command over the MHI control/opbatch channel.
     uint64_t submit_opbatch_msg(uint32_t n_ops, uint64_t est_dsp_us);
+
+    // Post a peer-to-peer collective completion entry on HTP_MHI_CH_P2P_COLLECTIVE.
+    uint64_t record_p2p_completion(size_t wire_bytes, double est_latency_us, int32_t status = 0);
 
     // Poll up to max_entries completion queue entries.
     size_t poll_cq(htp_mhi_cq_entry * out, size_t max_entries);
@@ -109,4 +113,42 @@ private:
     uint64_t                     next_seq_   = 1;
     std::deque<htp_mhi_cq_entry> cq_;
     htp_mhi_transport_stats      stats_;
+};
+
+enum htp_p2p_wire_format {
+    HTP_P2P_WIRE_F32  = 0,
+    HTP_P2P_WIRE_F16  = 1,
+    HTP_P2P_WIRE_Q8_0 = 2,
+};
+
+struct htp_p2p_fabric_stats {
+    uint64_t n_p2p_copies         = 0;
+    uint64_t n_allreduce_calls    = 0;
+    uint64_t n_fault_aborts       = 0;
+    uint64_t logical_bytes        = 0;
+    uint64_t wire_bytes           = 0;
+    double   total_est_latency_us = 0.0;
+};
+
+// Multi-device PCIe P2P collective fabric over HTP_MHI_CH_P2P_COLLECTIVE.
+class htp_mhi_p2p_fabric {
+public:
+    explicit htp_mhi_p2p_fabric(std::vector<htp_mhi_transport_session *> sessions);
+
+    size_t                       world_size() const { return sessions_.size(); }
+    const htp_p2p_fabric_stats & stats()      const { return stats_; }
+
+    // Direct peer-to-peer VRAM copy between two discrete NPU ranks.
+    bool p2p_copy(uint32_t src_rank, uint64_t src_vram, uint32_t dst_rank, uint64_t dst_vram, size_t nbytes);
+
+    // Ring AllReduce (sum) across all ranks with optional F16 / Q8_0 wire compression.
+    // Fails closed without mutating device VRAM if any rank has an AER fault or down link.
+    bool ring_allreduce_sum(
+        const std::vector<uint64_t> & vram_addrs,
+        size_t                        n_floats,
+        htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
+
+private:
+    std::vector<htp_mhi_transport_session *> sessions_;
+    htp_p2p_fabric_stats                     stats_;
 };
