@@ -8,23 +8,31 @@
 #include "hvx-base.h"
 #include "hvx-floor.h"
 
-#define EXP_COEFF_5 (0x39506967)  // 0.000198757 = 1/(7!)
-#define EXP_COEFF_4 (0x3AB743CE)  // 0.0013982   = 1/(6!)
-#define EXP_COEFF_3 (0x3C088908)  // 0.00833345  = 1/(5!)
-#define EXP_COEFF_2 (0x3D2AA9C1)  // 0.416658    = 1/(4!)
-#define EXP_COEFF_1 (0x3E2AAAAA)  // 0.16666667  = 1/(3!)
-#define EXP_COEFF_0 (0x3F000000)  // 0.5         = 1/(2!)
-#define EXP_LOGN2   (0x3F317218)  // ln(2)   = 0.6931471805
-#define EXP_LOG2E   (0x3FB8AA3B)  // log2(e) = 1/ln(2) = 1.4426950408
-#define EXP_LOG2E_F 1.44269504f
-#define EXP_ONE     (0x3f800000)  // 1.0
-#define EXP_RANGE_R (0x42B17218)  // ln(FLT_MAX) approx = 88.7228
-#define EXP_RANGE_L (0xC2B00000)  // -88.0 (approx log(FLT_MIN))
+#define EXP_COEFF_5    (0x39506967)  // 0.000198757 = 1/(7!)
+#define EXP_COEFF_4    (0x3AB743CE)  // 0.0013982   = 1/(6!)
+#define EXP_COEFF_3    (0x3C088908)  // 0.00833345  = 1/(5!)
+#define EXP_COEFF_2    (0x3D2AA9C1)  // 0.0416658   = 1/(4!)
+#define EXP_COEFF_1    (0x3E2AAAAA)  // 0.16666667  = 1/(3!)
+#define EXP_COEFF_0    (0x3F000000)  // 0.5         = 1/(2!)
+#define EXP_C_COEFF_4  (0x3AB51222)  // minimax deg-6 on [-ln(2)/2, ln(2)/2]
+#define EXP_C_COEFF_3  (0x3C091D07)
+#define EXP_C_COEFF_2  (0x3D2AAC79)
+#define EXP_C_COEFF_1  (0x3E2AAA49)
+#define EXP_C_COEFF_0  (0x3EFFFFFE)
+#define EXP_LOGN2      (0x3F317218)  // ln(2)   = 0.6931471805
+#define EXP_LOGN2_HI   (0x3F317200)  // 0.693145751953125 (exact for |k| <= 128)
+#define EXP_LOGN2_LO   (0x35BFBE8E)  // 1.42860676533e-6
+#define EXP_LOG2E      (0x3FB8AA3B)  // log2(e) = 1/ln(2) = 1.4426950408
+#define EXP_LOG2E_F    1.44269504f
+#define EXP_ONE        (0x3f800000)  // 1.0
+#define EXP_RANGE_R    (0x42B17218)  // ln(FLT_MAX) approx = 88.7228
+#define EXP_RANGE_L    (0xC2B00000)  // -88.0 (approx log(FLT_MIN))
 
 static inline HVX_Vector hvx_vec_exp_f32(HVX_Vector in_vec) {
 #if __HVX_ARCH__ >= 79
     const HVX_Vector log2e   = Q6_V_vsplat_R(EXP_LOG2E);
-    const HVX_Vector logn2   = Q6_V_vsplat_R(EXP_LOGN2);
+    const HVX_Vector logn2_h = Q6_V_vsplat_R(EXP_LOGN2_HI);
+    const HVX_Vector logn2_l = Q6_V_vsplat_R(EXP_LOGN2_LO);
     const HVX_Vector magic   = Q6_V_vsplat_R(0x4B400000); // 3 * 2^22 for IEEE round-to-nearest
     const HVX_Vector zero_v  = Q6_V_vzero();
     const HVX_Vector range_r = Q6_V_vsplat_R(EXP_RANGE_R);
@@ -38,14 +46,15 @@ static inline HVX_Vector hvx_vec_exp_f32(HVX_Vector in_vec) {
     HVX_Vector f_v = Q6_Vsf_vsub_VsfVsf(n_mag, magic);
     HVX_Vector k_v = Q6_Vw_vsub_VwVw(n_mag, magic);
 
-    HVX_Vector x_v = Q6_Vsf_vsub_VsfVsf(in_vec, Q6_Vsf_vmpy_VsfVsf(f_v, logn2));
+    // Cody-Waite 2-part range reduction keeps x_v accurate across [-88, 88].
+    HVX_Vector x_v = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vsub_VsfVsf(in_vec, Q6_Vsf_vmpy_VsfVsf(f_v, logn2_h)),
+                                        Q6_Vsf_vmpy_VsfVsf(f_v, logn2_l));
     HVX_Vector z_v = Q6_Vsf_vmpy_VsfVsf(x_v, x_v);
 
-    // Centered x in [-ln(2)/2, ln(2)/2] reaches < 1 ULP with degree-6 Taylor.
-    HVX_Vector y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_vsplat_R(EXP_COEFF_4), x_v), Q6_V_vsplat_R(EXP_COEFF_3));
-    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_2));
-    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_1));
-    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_COEFF_0));
+    HVX_Vector y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_vsplat_R(EXP_C_COEFF_4), x_v), Q6_V_vsplat_R(EXP_C_COEFF_3));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_C_COEFF_2));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_C_COEFF_1));
+    y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, x_v), Q6_V_vsplat_R(EXP_C_COEFF_0));
     y_v = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(y_v, z_v), x_v);
     y_v = Q6_Vsf_vadd_VsfVsf(y_v, Q6_V_vsplat_R(EXP_ONE));
 
