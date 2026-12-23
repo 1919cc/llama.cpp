@@ -1,8 +1,48 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#include <cmath>
 #include <limits>
 #include <stdexcept>
+
+// Precomputes loop sinusoidal embeddings on host so device graphs avoid ARANGE/COS/SIN splits.
+struct llm_graph_input_dory2_cond : public llm_graph_input_i {
+    uint32_t n_cond;
+    uint32_t n_loops;
+    uint32_t max_loops;
+    ggml_tensor * t_cond = nullptr;
+
+    llm_graph_input_dory2_cond(uint32_t n_cond, uint32_t n_loops, uint32_t max_loops) :
+        n_cond(n_cond), n_loops(n_loops), max_loops(max_loops) {}
+
+    void set_input(const llama_ubatch *) override {
+        const uint32_t half   = n_cond / 2;
+        const uint32_t stride = 2 * n_cond;
+        const float    budget = float(std::min(n_loops, max_loops)) / max_loops;
+        std::vector<float> freq(half);
+        for (uint32_t i = 0; i < half; ++i) {
+            freq[i] = expf(float(i) * (-logf(100.0f) / float(half)));
+        }
+        std::vector<float> buf((size_t) stride * n_loops);
+        for (uint32_t k = 0; k < n_loops; ++k) {
+            const float progress = float(k + 1) / float(n_loops);
+            float * dst = buf.data() + (size_t) k * stride;
+            for (uint32_t i = 0; i < half; ++i) {
+                const float ap = 100.0f * progress * freq[i];
+                const float ab = 100.0f * budget   * freq[i];
+                dst[0 * half + i] = cosf(ap);
+                dst[1 * half + i] = sinf(ap);
+                dst[2 * half + i] = cosf(ab);
+                dst[3 * half + i] = sinf(ab);
+            }
+        }
+        ggml_backend_tensor_set(t_cond, buf.data(), 0, buf.size() * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params &) override {
+        return true;
+    }
+};
 
 void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_INPUT_LAYER_COUNT, n_input);
@@ -164,14 +204,9 @@ ggml_tensor * llama_model_dory2::graph::build_linear(const linear & layer, ggml_
     return ggml_add(ctx0, build_lora_mm(layer.weight, cur), layer.bias);
 }
 
-ggml_tensor * llama_model_dory2::graph::build_condition(float progress, float budget) {
-    const int half = model.n_cond / 2;
-    auto * freq = ggml_exp(ctx0, ggml_scale(ctx0, ggml_arange(ctx0, 0, half, 1), -logf(100.0f)/half));
-    const auto embed = [&](float value) {
-        auto * args = ggml_scale(ctx0, freq, 100.0f*value);
-        return ggml_concat(ctx0, ggml_cos(ctx0, args), ggml_sin(ctx0, args), 0);
-    };
-    auto * cur = ggml_concat(ctx0, embed(progress), embed(budget), 0);
+ggml_tensor * llama_model_dory2::graph::build_condition(ggml_tensor * cond_in, uint32_t k) {
+    const int64_t stride = 2 * (int64_t) model.n_cond;
+    auto * cur = ggml_view_1d(ctx0, cond_in, stride, (size_t) k * stride * sizeof(float));
     cur = build_linear(model.cond_up, cur);
     return build_linear(model.cond_down, ggml_silu(ctx0, cur));
 }
@@ -181,10 +216,15 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
     auto * cur = build_inp_embd(model.tok_embd);
     auto * out_ids = build_inp_out_ids();
     auto * inp = build_inp_mem_hybrid();
-    const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
+    auto inp_cond = std::make_unique<llm_graph_input_dory2_cond>(model.n_cond, model.n_loops, model.max_loops);
+    inp_cond->t_cond = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 2 * model.n_cond, model.n_loops);
+    ggml_set_input(inp_cond->t_cond);
+    ggml_set_name(inp_cond->t_cond, "dory2_cond_embd");
+    auto * cond_in = inp_cond->t_cond;
+    res->add_input(std::move(inp_cond));
     std::vector<ggml_tensor *> conditions;
     for (uint32_t k = 0; k < model.n_loops; ++k) {
-        conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
+        conditions.push_back(build_condition(cond_in, k));
     }
     auto * alpha = ggml_softplus(ctx0, model.state_alpha);
     int il = 0;

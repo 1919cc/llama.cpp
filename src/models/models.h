@@ -208,7 +208,7 @@ struct llama_model_dory2 : public llama_model_base {
 
         graph(const llama_model_dory2 & model, const llm_graph_params & params);
         ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);
-        ggml_tensor * build_condition(float progress, float budget);
+        ggml_tensor * build_condition(ggml_tensor * cond_in, uint32_t k);
         ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
     };
