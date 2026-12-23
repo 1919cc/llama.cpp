@@ -78,7 +78,8 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         const int64_t conv_dim   = key_dim * 2 + value_dim;
 
         layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", il), { n_embd }, flags);
-        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), { n_embd }, flags);
+        const int last_ffn_flags = (il == n_layer - 1) ? (flags | TENSOR_NOT_REQUIRED) : flags;
+        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), { n_embd }, last_ffn_flags);
 
         if (!hparams.is_recr(il)) {
             // Attention layers
@@ -109,14 +110,16 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
             layer.ssm_out        = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", il), { value_dim, n_embd }, flags);
         }
 
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, flags);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, flags);
-        if (hparams.n_ff_block > 0) {
-            const int64_t n_ff_block = hparams.n_ff_block;
-            GGML_ASSERT(n_ff % n_ff_block == 0);
-            layer.ffn_down_blk = create_tensor(tn(LLM_TENSOR_FFN_DOWN_BLK, "weight", il), {n_ff_block, n_embd, n_ff / n_ff_block}, flags);
-        } else {
-            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {n_ff, n_embd}, flags);
+        if (layer.attn_post_norm != nullptr) {
+            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, flags);
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, flags);
+            if (hparams.n_ff_block > 0) {
+                const int64_t n_ff_block = hparams.n_ff_block;
+                GGML_ASSERT(n_ff % n_ff_block == 0);
+                layer.ffn_down_blk = create_tensor(tn(LLM_TENSOR_FFN_DOWN_BLK, "weight", il), {n_ff_block, n_embd, n_ff / n_ff_block}, flags);
+            } else {
+                layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {n_ff, n_embd}, flags);
+            }
         }
     };
 
@@ -226,20 +229,19 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         cur = ggml_add(ctx0, cur, inpSA);
         cb(cur, "attn_residual", il);
 
-        // Save the tensor before post-attention norm for residual connection
-        ggml_tensor * ffn_residual = cur;
+        // AttentionOnlyDecoderLayer (e.g. VideoJev) omits post_attention_layernorm and MLP on the last block
+        if (model.layers[il].attn_post_norm != nullptr) {
+            ggml_tensor * ffn_residual = cur;
 
-        // Post-attention norm
-        ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
-        cb(attn_post_norm, "attn_post_norm", il);
+            ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+            cb(attn_post_norm, "attn_post_norm", il);
 
-        // Dense FFN layer - without residual connection
-        cur = build_layer_ffn(attn_post_norm, il);
-        cb(cur, "ffn_out", il);
+            cur = build_layer_ffn(attn_post_norm, il);
+            cb(cur, "ffn_out", il);
 
-        // Residual connection for FFN - add to the tensor from before post_attention_layernorm
-        cur = ggml_add(ctx0, cur, ffn_residual);
-        cb(cur, "post_ffn", il);
+            cur = ggml_add(ctx0, cur, ffn_residual);
+            cb(cur, "post_ffn", il);
+        }
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
