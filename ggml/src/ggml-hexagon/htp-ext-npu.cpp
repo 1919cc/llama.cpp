@@ -1816,7 +1816,7 @@ htp_ext_psr_router::htp_ext_psr_router(const htp_ext_psr_config & cfg)
     : cfg_(cfg) {
     uint32_t cap = cfg_.cache_capacity;
     if (cfg_.expert_bytes > 0 && cfg_.soc_vmem_budget_bytes > 0) {
-        const uint64_t safe_cap = (std::min)(cfg_.soc_vmem_budget_bytes, 3865470566ULL);
+        const uint64_t safe_cap = (std::min)(cfg_.soc_vmem_budget_bytes, (uint64_t) UINT64_C(3865470566));
         const uint64_t max_fit  = safe_cap / cfg_.expert_bytes;
         if (max_fit < (uint64_t) cap) {
             cap = (uint32_t) max_fit;
