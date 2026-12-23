@@ -538,6 +538,7 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
 
     ctx->power_mode    = power_mode;
     ctx->clk_mem_bound = false;
+    ctx->clk_capped    = false;
     return AEE_SUCCESS;
 }
 
@@ -576,51 +577,60 @@ static void power_down(struct htp_context * ctx) {
     }
 }
 
-static void set_mem_bound_clocks(struct htp_context * ctx, bool mem_bound) {
+static void set_batch_clocks(struct htp_context * ctx, bool mem_bound, bool cap_compute) {
     const struct htp_power_profile * pwr = &htp_power_profiles[ctx->power_mode];
     const struct htp_clocks        * mbc = &htp_mem_bound_clocks[ctx->power_mode];
+    const struct htp_power_profile * cap = &htp_power_profiles[HTP_POWER_MODE_CAPPED];
 
-    if (mbc->core == 0 || ctx->clk_mem_bound == mem_bound) {
+    const bool use_cap = cap_compute && !mem_bound &&
+                         (ctx->power_mode == HTP_POWER_MODE_BURST || ctx->power_mode == HTP_POWER_MODE_ADAPTIVE ||
+                          ctx->power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE || ctx->power_mode == HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE);
+    const bool use_mb  = mem_bound && (mbc->core != 0);
+
+    if (ctx->clk_mem_bound == use_mb && ctx->clk_capped == use_cap) {
         return;
     }
-    ctx->clk_mem_bound = mem_bound;
+    ctx->clk_mem_bound = use_mb;
+    ctx->clk_capped    = use_cap;
+
+    const uint32_t core_min = use_cap ? cap->core_min_corner    : (use_mb ? mbc->core : pwr->core_min_corner);
+    const uint32_t core_max = use_cap ? cap->core_max_corner    : (use_mb ? mbc->core : pwr->core_max_corner);
+    const uint32_t core_tgt = use_cap ? cap->core_target_corner : (use_mb ? mbc->core : pwr->core_target_corner);
+    const uint32_t bus_min  = use_cap ? cap->bus_min_corner     : (use_mb ? mbc->bus  : pwr->bus_min_corner);
+    const uint32_t bus_max  = use_cap ? cap->bus_max_corner     : (use_mb ? mbc->bus  : pwr->bus_max_corner);
+    const uint32_t bus_tgt  = use_cap ? cap->bus_target_corner  : (use_mb ? mbc->bus  : pwr->bus_target_corner);
+    const uint32_t hmx_min  = use_cap ? cap->hmx_min_corner     : (use_mb ? mbc->hmx  : pwr->hmx_min_corner);
+    const uint32_t hmx_max  = use_cap ? cap->hmx_max_corner     : (use_mb ? mbc->hmx  : pwr->hmx_max_corner);
+    const uint32_t hmx_tgt  = use_cap ? cap->hmx_target_corner  : (use_mb ? mbc->hmx  : pwr->hmx_target_corner);
 
     HAP_power_request_t request;
     int err;
 
-    const uint32_t core = mem_bound ? mbc->core : pwr->core_target_corner;
     memset(&request, 0, sizeof(request));
     request.type                              = HAP_power_set_DCVS_v3;
     request.dcvs_v3.set_core_params           = TRUE;
-    request.dcvs_v3.core_params.min_corner    = core;
-    request.dcvs_v3.core_params.max_corner    = core;
-    request.dcvs_v3.core_params.target_corner = core;
-    if (mbc->bus != pwr->bus_target_corner) {
-        const uint32_t bus = mem_bound ? mbc->bus : pwr->bus_target_corner;
-        request.dcvs_v3.set_bus_params            = TRUE;
-        request.dcvs_v3.bus_params.min_corner     = bus;
-        request.dcvs_v3.bus_params.max_corner     = bus;
-        request.dcvs_v3.bus_params.target_corner  = bus;
+    request.dcvs_v3.core_params.min_corner    = core_min;
+    request.dcvs_v3.core_params.max_corner    = core_max;
+    request.dcvs_v3.core_params.target_corner = core_tgt;
+    request.dcvs_v3.set_bus_params            = TRUE;
+    request.dcvs_v3.bus_params.min_corner     = bus_min;
+    request.dcvs_v3.bus_params.max_corner     = bus_max;
+    request.dcvs_v3.bus_params.target_corner  = bus_tgt;
 #if (__HEXAGON_ARCH__ >= 79)
-        HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
-        HAP_set_ddr_perf_mode(&request, 1);
+    HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+    HAP_set_ddr_perf_mode(&request, use_cap ? 0 : (ctx->power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE ? 1 : 0));
 #endif
-    }
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to set the core and bus clocks : 0x%08x", (unsigned) err);
     }
 
 #if __HVX_ARCH__ >= 75
-    if (mbc->hmx == pwr->hmx_target_corner) {
-        return;
-    }
-    const uint32_t hmx = mem_bound ? mbc->hmx : pwr->hmx_target_corner;
     memset(&request, 0, sizeof(request));
     request.type                 = HAP_power_set_HMX_v2;
     request.hmx_v2.set_clock     = TRUE;
-    request.hmx_v2.target_corner = hmx;
-    request.hmx_v2.min_corner    = hmx;
-    request.hmx_v2.max_corner    = hmx;
+    request.hmx_v2.target_corner = hmx_tgt;
+    request.hmx_v2.min_corner    = hmx_min;
+    request.hmx_v2.max_corner    = hmx_max;
     request.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to set the HMX clock : 0x%08x", (unsigned) err);
@@ -1471,7 +1481,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %u t-size %u o-size %u", (unsigned long long) req->seq,
             n_bufs, n_tens, n_ops, req->n_traces, dbuf->size, b_size, t_size, o_size);
 
-    set_mem_bound_clocks(ctx, (req->flags & HTP_OPBATCH_MEM_BOUND) != 0);
+    set_batch_clocks(ctx, (req->flags & HTP_OPBATCH_MEM_BOUND) != 0, (req->flags & HTP_OPBATCH_CAPPED) != 0);
 
     // Setup descriptor pointers
     ctx->shm.fd   = dbuf->fd;

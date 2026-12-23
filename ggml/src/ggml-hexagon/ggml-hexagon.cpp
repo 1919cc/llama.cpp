@@ -34,6 +34,7 @@
 #    include <windows.h>
 #    include <sal.h>
 #else
+#    include <fcntl.h>
 #    include <semaphore.h>
 #    include <unistd.h>
 #    if defined(__linux__)
@@ -170,6 +171,8 @@ int    opt_opqueue   = 8;    // max number of pending batches
 int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = -1;   // -1 = predictive sleep-then-poll, 0 = block, 1 = spin, >1 = hybrid ms
 int    opt_host_uclamp = 1;  // hint host dispatch thread uclamp_min on Linux/Android so wakeups avoid low-freq cores
+int    opt_auto_cap_prefill = 0; // cap compute clocks when cumulative prefill tokens >= N (0 = off)
+int    opt_clk_fd    = -1;   // optional live DSP clock telemetry file (GGML_HEXAGON_CLK_FILE)
 int    opt_opfusion  = 1;    // enable/disable op fusion
 int    opt_oplower   = 1;    // lower internal F32 ops to F16 (0: off, 1: on)
 int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
@@ -365,6 +368,8 @@ struct ggml_hexagon_session {
     size_t                                     cached_n_nodes  = 0;
     uint64_t                                   cached_use_count = 0;
     bool                                       mem_bound = false; // hint for HTP_POWER_MODE_ADAPTIVE
+    bool                                       cap_compute = false; // long-prefill capped clock hint
+    int64_t                                    prefill_tokens_acc = 0;
     uint64_t                                   ema_decode_us = 0;
     uint64_t                                   ema_prefill_us = 0;
     bool                                       host_uclamp_applied = false;
@@ -2006,6 +2011,26 @@ struct ggml_hexagon_opqueue {
         uint8_t * m_ptr = (uint8_t*) dbuf.ptr;
         uint8_t * p_ptr = m_ptr + (b_size + t_size + o_size);
 
+#ifndef _WIN32
+        if (opt_clk_fd >= 0 && rsp.usecs > 0) {
+            uint64_t batch_cycles = rsp.cycles_stop - rsp.cycles_start;
+            double batch_mhz = (double) batch_cycles / (double) rsp.usecs;
+            struct timespec ts {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            double t_ms = (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec / 1e6;
+            char line[128];
+            int n = snprintf(line, sizeof(line), "%.2f %llu %u %u %llu %.1f %d",
+                             t_ms, (unsigned long long) rsp.seq, rsp.n_ops, rsp.usecs,
+                             (unsigned long long) batch_cycles, batch_mhz, shm_buf->sess->mem_bound ? 1 : 0);
+            if (n > 0) {
+                if (n >= (int) sizeof(line) - 1) n = (int) sizeof(line) - 2;
+                memset(line + n, ' ', sizeof(line) - 1 - (size_t) n);
+                line[sizeof(line) - 1] = '\n';
+                (void) pwrite(opt_clk_fd, line, sizeof(line), 0);
+            }
+        }
+#endif
+
         if (rsp.n_ops > 0 && opt_profile) {
             auto & ops = op_cache[slot];
             GGML_ASSERT(rsp.n_ops <= ops.size());
@@ -2216,7 +2241,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     const uint64_t seq = ++this->batch_req_seq;
 
-    req.flags = this->mem_bound ? HTP_OPBATCH_MEM_BOUND : 0;
+    req.flags = (this->mem_bound ? HTP_OPBATCH_MEM_BOUND : 0) | (this->cap_compute ? HTP_OPBATCH_CAPPED : 0);
 
     op_batch->update_mdev_group(this->mdev.idx);
 
@@ -3119,6 +3144,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     // Graphs without weight matmuls (scheduler splits) keep the hint of the graph before them.
     if (it->second.n_tokens > 0) {
         sess->mem_bound = it->second.n_tokens == 1;
+        if (sess->mem_bound) {
+            sess->prefill_tokens_acc = 0;
+            sess->cap_compute = false;
+        } else {
+            sess->prefill_tokens_acc += it->second.n_tokens;
+            sess->cap_compute = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
+        }
     }
 
     // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
@@ -4175,6 +4207,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
     const char * str_offload  = getenv("GGML_HEXAGON_OFFLOAD");
     const char * str_uclamp   = getenv("GGML_HEXAGON_HOST_UCLAMP");
+    const char * str_auto_cap = getenv("GGML_HEXAGON_AUTO_CAP_PREFILL");
+    const char * str_clk_file = getenv("GGML_HEXAGON_CLK_FILE");
 
     // Init Arch first since it affects other defaults
     int hw_arch = 0;
@@ -4222,6 +4256,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
     opt_oppoll    = str_oppoll   ? atoi(str_oppoll)                       : (htpdrv_has_read_noblock() ? -1 : 0);
     opt_host_uclamp = str_uclamp ? atoi(str_uclamp)                       : opt_host_uclamp;
+    opt_auto_cap_prefill = str_auto_cap ? atoi(str_auto_cap)              : opt_auto_cap_prefill;
+#ifndef _WIN32
+    if (str_clk_file && str_clk_file[0] != '\0') {
+        opt_clk_fd = open(str_clk_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    }
+#endif
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
     opt_oplower   = str_oplower  ? (atoi(str_oplower) != 0 ? 1 : 0)       : opt_oplower;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;

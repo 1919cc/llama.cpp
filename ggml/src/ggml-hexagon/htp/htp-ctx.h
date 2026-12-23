@@ -89,7 +89,8 @@ struct htp_context {
     bool                   hmx_enabled;
     bool                   etm;
     uint32_t               power_mode;
-    bool                   clk_mem_bound;  // current clock vote, see set_mem_bound_clocks()
+    bool                   clk_mem_bound;  // current clock vote, see set_batch_clocks()
+    bool                   clk_capped;     // long-prefill capped clock override, see set_batch_clocks()
     uint32_t               profiler;
 
     uint8_t *              vtcm_base;

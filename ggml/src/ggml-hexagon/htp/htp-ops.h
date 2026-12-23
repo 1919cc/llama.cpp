@@ -302,6 +302,7 @@ struct htp_prof_desc {
 
 // htp_opbatch_req.flags
 #define HTP_OPBATCH_MEM_BOUND (1u << 0) // limited by memory bandwidth, not by compute (e.g. single-token decode)
+#define HTP_OPBATCH_CAPPED    (1u << 1) // cap compute clocks to capped profile (e.g. long prefill thermal guard)
 
 struct htp_opbatch_req {
     uint64_t seq;         // Sequence number
