@@ -582,15 +582,17 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
     if (gdn_out->type != GGML_TYPE_F32 || cpy_src->type != GGML_TYPE_F32 || cpy_dst->type != GGML_TYPE_F32) return false;
     if ((gdn_out->flags & GGML_TENSOR_FLAG_OUTPUT) || (cpy_node->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
 
+    const ggml_tensor * q = prev.node->src[0];
     const ggml_tensor * v = prev.node->src[2];
 
+    const int64_t S_k       = q->ne[0];
     const int64_t S_v       = v->ne[0];
     const int64_t H         = v->ne[1];
     const int64_t n_tokens  = v->ne[2];
     const int64_t n_seqs    = v->ne[3];
     const int64_t K         = ggml_get_op_params_i32(prev.node, 0);
     const size_t  tail_off  = (size_t) S_v * H * n_tokens * n_seqs * sizeof(float);
-    const int64_t D         = S_v * S_v * H;
+    const int64_t D         = S_k * S_v * H;
     const int64_t n_written = std::min<int64_t>(n_tokens, K);
 
     if (cpy_src->op != GGML_OP_VIEW || !htp_same_tensor_data(cpy_src->view_src, gdn_out) ||

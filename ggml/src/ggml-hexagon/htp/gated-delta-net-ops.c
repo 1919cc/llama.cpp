@@ -35,6 +35,7 @@ typedef void (*gdn_step_fn_t)(
     const float * restrict beta_t,
     HVX_Vector * restrict vtcm_scratch,
     float scale,
+    uint32_t S_k,
     uint32_t S_v,
     const void * restrict k_next,
     bool has_memory
@@ -1128,6 +1129,7 @@ static __attribute__((noinline)) void gdn_step_kda_f32(
     const float * restrict beta_t,
     HVX_Vector * restrict vtcm_scratch,
     float scale,
+    uint32_t S_k,
     uint32_t S_v,
     const void * restrict k_next,
     bool has_memory
@@ -1135,8 +1137,8 @@ static __attribute__((noinline)) void gdn_step_kda_f32(
     (void) k_next;
     (void) has_memory;
     const uint32_t epv  = 128 / sizeof(float);
-    const uint32_t nvec = S_v / epv;
-    const uint32_t nloe = S_v % epv;
+    const uint32_t nvec = S_k / epv;
+    const uint32_t nloe = S_k % epv;
 
     HVX_Vector * restrict vq  = vtcm_scratch + 0;
     HVX_Vector * restrict vk  = vtcm_scratch + 4;
@@ -1144,8 +1146,8 @@ static __attribute__((noinline)) void gdn_step_kda_f32(
     float * restrict v_buf    = (float *) (vtcm_scratch + 12);
     float * restrict out_buf  = (float *) (vtcm_scratch + 16);
 
-    gctx->load_q(vq, q_t, S_v);
-    gctx->load_k(vk, k_t, S_v);
+    gctx->load_q(vq, q_t, S_k);
+    gctx->load_k(vk, k_t, S_k);
     gctx->load_v((HVX_Vector *) v_buf, v_t, S_v);
 
     for (uint32_t i = 0; i < nvec; ++i) {
@@ -1161,51 +1163,51 @@ static __attribute__((noinline)) void gdn_step_kda_f32(
 
     uint32_t j = 0;
     for (; j + 8 <= S_v; j += 8) {
-        float * row0 = s_work + (j + 0) * S_v;
-        float * row1 = s_work + (j + 1) * S_v;
-        float * row2 = s_work + (j + 2) * S_v;
-        float * row3 = s_work + (j + 3) * S_v;
-        float * row4 = s_work + (j + 4) * S_v;
-        float * row5 = s_work + (j + 5) * S_v;
-        float * row6 = s_work + (j + 6) * S_v;
-        float * row7 = s_work + (j + 7) * S_v;
+        float * row0 = s_work + (j + 0) * S_k;
+        float * row1 = s_work + (j + 1) * S_k;
+        float * row2 = s_work + (j + 2) * S_k;
+        float * row3 = s_work + (j + 3) * S_k;
+        float * row4 = s_work + (j + 4) * S_k;
+        float * row5 = s_work + (j + 5) * S_k;
+        float * row6 = s_work + (j + 6) * S_k;
+        float * row7 = s_work + (j + 7) * S_k;
 
         HVX_Vector vsums = gdn_mul_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7,
-                                            vg, vk, S_v);
+                                            vg, vk, S_k);
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
         HVX_Vector diff   = hvx_vec_sub_f32_f32(vv_t, vsums);
         HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(diff, gdn_splat_nosink(beta_bits)));
 
         HVX_Vector vattn = gdn_add_scaled_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7,
-                                                   vk, vdelta, vq, S_v);
+                                                   vk, vdelta, vq, S_k);
 
         HVX_Vector res_attn = hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits));
         hvx_vec_store_u(out_buf + j, 8 * sizeof(float), res_attn);
     }
     for (; j + 4 <= S_v; j += 4) {
-        float * row0 = s_work + (j + 0) * S_v;
-        float * row1 = s_work + (j + 1) * S_v;
-        float * row2 = s_work + (j + 2) * S_v;
-        float * row3 = s_work + (j + 3) * S_v;
+        float * row0 = s_work + (j + 0) * S_k;
+        float * row1 = s_work + (j + 1) * S_k;
+        float * row2 = s_work + (j + 2) * S_k;
+        float * row3 = s_work + (j + 3) * S_k;
 
-        HVX_Vector vsums = gdn_mul_dot4_f32(row0, row1, row2, row3, vg, vk, S_v);
+        HVX_Vector vsums = gdn_mul_dot4_f32(row0, row1, row2, row3, vg, vk, S_k);
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
         HVX_Vector diff   = hvx_vec_sub_f32_f32(vv_t, vsums);
         HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(diff, gdn_splat_nosink(beta_bits)));
 
-        HVX_Vector vattn = gdn_add_scaled_dot4_f32(row0, row1, row2, row3, vk, vdelta, vq, S_v);
+        HVX_Vector vattn = gdn_add_scaled_dot4_f32(row0, row1, row2, row3, vk, vdelta, vq, S_k);
 
         HVX_Vector res_attn = hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits));
         hvx_vec_store_u(out_buf + j, 4 * sizeof(float), res_attn);
     }
     for (; j < S_v; ++j) {
-        float * row = s_work + j * S_v;
-        HVX_Vector vsum = gdn_mul_dot_f32(row, vg, vk, S_v);
+        float * row = s_work + j * S_k;
+        HVX_Vector vsum = gdn_mul_dot_f32(row, vg, vk, S_k);
         HVX_Vector vv_t = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
         HVX_Vector vdj  = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsum), gdn_splat_nosink(beta_bits)));
-        HVX_Vector vres = gdn_add_scaled_dot_f32(row, vk, vdj, vq, S_v);
+        HVX_Vector vres = gdn_add_scaled_dot_f32(row, vk, vdj, vq, S_k);
         hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, gdn_splat_nosink(scale_bits)));
     }
 
@@ -1523,6 +1525,7 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
     const float * restrict beta_t,
     HVX_Vector * restrict vtcm_scratch,
     float scale,
+    uint32_t S_k,
     uint32_t S_v,
     const void * restrict k_next,
     bool has_memory
@@ -1534,8 +1537,8 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
     float * restrict out_buf      = (float *) (vtcm_scratch + 16);
     float * restrict mem_buf      = (float *) (vtcm_scratch + 20);
 
-    gctx->load_q(vq, q_t, S_v);
-    gctx->load_k(vk, k_t, S_v);
+    gctx->load_q(vq, q_t, S_k);
+    gctx->load_k(vk, k_t, S_k);
     gctx->load_v((HVX_Vector *) v_buf, v_t, S_v);
 
     // keep scalar bits in GPRs so noinline dot/update calls do not spill HVX splats
@@ -1548,49 +1551,49 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
         if (!k_next) {
             uint32_t j = 0;
             for (; j + 8 <= S_v; j += 8) {
-                float * row0 = s_work + (j + 0) * S_v;
-                float * row1 = s_work + (j + 1) * S_v;
-                float * row2 = s_work + (j + 2) * S_v;
-                float * row3 = s_work + (j + 3) * S_v;
-                float * row4 = s_work + (j + 4) * S_v;
-                float * row5 = s_work + (j + 5) * S_v;
-                float * row6 = s_work + (j + 6) * S_v;
-                float * row7 = s_work + (j + 7) * S_v;
+                float * row0 = s_work + (j + 0) * S_k;
+                float * row1 = s_work + (j + 1) * S_k;
+                float * row2 = s_work + (j + 2) * S_k;
+                float * row3 = s_work + (j + 3) * S_k;
+                float * row4 = s_work + (j + 4) * S_k;
+                float * row5 = s_work + (j + 5) * S_k;
+                float * row6 = s_work + (j + 6) * S_k;
+                float * row7 = s_work + (j + 7) * S_k;
 
-                HVX_Vector vmem   = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
+                HVX_Vector vmem   = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_k);
                 HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
                 HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
                 HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
                 *(HVX_Vector *) mem_buf = Q6_V_vror_VR(vdelta, 4 * sizeof(float));
 
-                HVX_Vector vattn0 = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_v);
+                HVX_Vector vattn0 = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_k);
                 hvx_vec_store_u(out_buf + j + 0, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn0, gdn_splat_nosink(scale_bits)));
 
                 HVX_Vector vdelta1 = *(const HVX_Vector *) mem_buf;
-                HVX_Vector vattn1  = gdn_scale_add_dot4_f32(row4, row5, row6, row7, gdn_splat_nosink(gate_bits), vk, vdelta1, vq, S_v);
+                HVX_Vector vattn1  = gdn_scale_add_dot4_f32(row4, row5, row6, row7, gdn_splat_nosink(gate_bits), vk, vdelta1, vq, S_k);
                 hvx_vec_store_u(out_buf + j + 4, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn1, gdn_splat_nosink(scale_bits)));
             }
             for (; j + 4 <= S_v; j += 4) {
-                float * row0 = s_work + (j + 0) * S_v;
-                float * row1 = s_work + (j + 1) * S_v;
-                float * row2 = s_work + (j + 2) * S_v;
-                float * row3 = s_work + (j + 3) * S_v;
+                float * row0 = s_work + (j + 0) * S_k;
+                float * row1 = s_work + (j + 1) * S_k;
+                float * row2 = s_work + (j + 2) * S_k;
+                float * row3 = s_work + (j + 3) * S_k;
 
-                HVX_Vector vmem   = gdn_dot4_f32(row0, row1, row2, row3, vk, S_v);
+                HVX_Vector vmem   = gdn_dot4_f32(row0, row1, row2, row3, vk, S_k);
                 HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
                 HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
                 HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
 
-                HVX_Vector vattn = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_v);
+                HVX_Vector vattn = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_k);
                 hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits)));
             }
             for (; j < S_v; ++j) {
-                float * row      = s_work + j * S_v;
-                HVX_Vector vmem  = gdn_dot_f32(row, vk, S_v);
+                float * row      = s_work + j * S_k;
+                HVX_Vector vmem  = gdn_dot_f32(row, vk, S_k);
                 HVX_Vector vv_t  = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
                 HVX_Vector vgate = gdn_splat_nosink(gate_bits);
                 HVX_Vector vdj   = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
-                HVX_Vector vres  = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_v);
+                HVX_Vector vres  = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_k);
                 hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, gdn_splat_nosink(scale_bits)));
             }
             gctx->store_out(attn_out, (const HVX_Vector *) out_buf, S_v);
@@ -1599,42 +1602,42 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
 
         uint32_t j = 0;
         for (; j + 8 <= S_v; j += 8) {
-            float * row0 = s_work + (j + 0) * S_v;
-            float * row1 = s_work + (j + 1) * S_v;
-            float * row2 = s_work + (j + 2) * S_v;
-            float * row3 = s_work + (j + 3) * S_v;
-            float * row4 = s_work + (j + 4) * S_v;
-            float * row5 = s_work + (j + 5) * S_v;
-            float * row6 = s_work + (j + 6) * S_v;
-            float * row7 = s_work + (j + 7) * S_v;
+            float * row0 = s_work + (j + 0) * S_k;
+            float * row1 = s_work + (j + 1) * S_k;
+            float * row2 = s_work + (j + 2) * S_k;
+            float * row3 = s_work + (j + 3) * S_k;
+            float * row4 = s_work + (j + 4) * S_k;
+            float * row5 = s_work + (j + 5) * S_k;
+            float * row6 = s_work + (j + 6) * S_k;
+            float * row7 = s_work + (j + 7) * S_k;
 
-            HVX_Vector vmem = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
+            HVX_Vector vmem = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_k);
             hvx_vec_store_u(mem_buf + j, 8 * sizeof(float), vmem);
         }
         for (; j + 4 <= S_v; j += 4) {
-            float * row0 = s_work + (j + 0) * S_v;
-            float * row1 = s_work + (j + 1) * S_v;
-            float * row2 = s_work + (j + 2) * S_v;
-            float * row3 = s_work + (j + 3) * S_v;
+            float * row0 = s_work + (j + 0) * S_k;
+            float * row1 = s_work + (j + 1) * S_k;
+            float * row2 = s_work + (j + 2) * S_k;
+            float * row3 = s_work + (j + 3) * S_k;
 
-            HVX_Vector vmem = gdn_dot4_f32(row0, row1, row2, row3, vk, S_v);
+            HVX_Vector vmem = gdn_dot4_f32(row0, row1, row2, row3, vk, S_k);
             hvx_vec_store_u(mem_buf + j, 4 * sizeof(float), vmem);
         }
         for (; j < S_v; ++j) {
-            HVX_Vector vmem = gdn_dot_f32(s_work + j * S_v, vk, S_v);
+            HVX_Vector vmem = gdn_dot_f32(s_work + j * S_k, vk, S_k);
             hvx_vec_store_u(mem_buf + j, sizeof(float), vmem);
         }
     }
 
     if (k_next) {
-        gctx->load_k(vk_next, k_next, S_v);
+        gctx->load_k(vk_next, k_next, S_k);
 
         uint32_t j = 0;
         for (; j + 4 <= S_v; j += 4) {
-            float * row0 = s_work + (j + 0) * S_v;
-            float * row1 = s_work + (j + 1) * S_v;
-            float * row2 = s_work + (j + 2) * S_v;
-            float * row3 = s_work + (j + 3) * S_v;
+            float * row0 = s_work + (j + 0) * S_k;
+            float * row1 = s_work + (j + 1) * S_k;
+            float * row2 = s_work + (j + 2) * S_k;
+            float * row3 = s_work + (j + 3) * S_k;
 
             HVX_Vector vmem   = hvx_vmemu(mem_buf + j);
             HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
@@ -1642,43 +1645,43 @@ static __attribute__((noinline)) void gdn_step_scalar_f32_generic(
             HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
 
             HVX_VectorPair vp = gdn_scale_add_dual_dot4_f32(row0, row1, row2, row3,
-                                                            vgate, vk, vdelta, vq, vk_next, S_v);
+                                                            vgate, vk, vdelta, vq, vk_next, S_k);
             hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), gdn_splat_nosink(scale_bits)));
             hvx_vec_store_u(mem_buf + j, 4 * sizeof(float), Q6_V_hi_W(vp));
         }
         for (; j < S_v; ++j) {
-            float * row       = s_work + j * S_v;
+            float * row       = s_work + j * S_k;
             HVX_Vector vmem   = hvx_vec_repl_f32(hvx_vmemu(mem_buf + j));
             HVX_Vector vv_t   = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
             HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
             HVX_Vector vdj    = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
-            HVX_VectorPair vp = gdn_scale_add_dual_dot_f32(row, vgate, vk, vdj, vq, vk_next, S_v);
+            HVX_VectorPair vp = gdn_scale_add_dual_dot_f32(row, vgate, vk, vdj, vq, vk_next, S_k);
             hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(Q6_V_lo_W(vp), gdn_splat_nosink(scale_bits)));
             hvx_vec_store_u(mem_buf + j, sizeof(float), Q6_V_hi_W(vp));
         }
     } else {
         uint32_t j = 0;
         for (; j + 4 <= S_v; j += 4) {
-            float * row0 = s_work + (j + 0) * S_v;
-            float * row1 = s_work + (j + 1) * S_v;
-            float * row2 = s_work + (j + 2) * S_v;
-            float * row3 = s_work + (j + 3) * S_v;
+            float * row0 = s_work + (j + 0) * S_k;
+            float * row1 = s_work + (j + 1) * S_k;
+            float * row2 = s_work + (j + 2) * S_k;
+            float * row3 = s_work + (j + 3) * S_k;
 
             HVX_Vector vmem   = hvx_vmemu(mem_buf + j);
             HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
             HVX_Vector vgate  = gdn_splat_nosink(gate_bits);
             HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
 
-            HVX_Vector vattn = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_v);
+            HVX_Vector vattn = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_k);
             hvx_vec_store_u(out_buf + j, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn, gdn_splat_nosink(scale_bits)));
         }
         for (; j < S_v; ++j) {
-            float * row      = s_work + j * S_v;
+            float * row      = s_work + j * S_k;
             HVX_Vector vmem  = hvx_vec_repl_f32(hvx_vmemu(mem_buf + j));
             HVX_Vector vv_t  = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
             HVX_Vector vgate = gdn_splat_nosink(gate_bits);
             HVX_Vector vdj   = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), gdn_splat_nosink(beta_bits)));
-            HVX_Vector vres  = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_v);
+            HVX_Vector vres  = gdn_scale_add_dot_f32(row, vgate, vk, vdj, vq, S_k);
             hvx_vec_store_u(out_buf + j, sizeof(float), hvx_vec_mul_f32_f32(vres, gdn_splat_nosink(scale_bits)));
         }
     }
@@ -1697,13 +1700,14 @@ static __attribute__((noinline)) void gdn_step_scalar_f32(
     const float * restrict beta_t,
     HVX_Vector * restrict vtcm_scratch,
     float scale,
+    uint32_t S_k,
     uint32_t S_v,
     const void * restrict k_next,
     bool has_memory
 ) {
-    // Outline S_v != 128 loops so aligned S_v == 128 decode avoids HVX prologue/epilogue spills.
-    if (S_v != 128 || !hex_is_aligned(s_work, 128)) {
-        gdn_step_scalar_f32_generic(gctx, s_work, attn_out, q_t, k_t, v_t, g_t, beta_t, vtcm_scratch, scale, S_v, k_next, has_memory);
+    // Outline S_k != 128 || S_v != 128 loops so aligned 128x128 decode avoids HVX prologue/epilogue spills.
+    if (S_k != 128 || S_v != 128 || !hex_is_aligned(s_work, 128)) {
+        gdn_step_scalar_f32_generic(gctx, s_work, attn_out, q_t, k_t, v_t, g_t, beta_t, vtcm_scratch, scale, S_k, S_v, k_next, has_memory);
         return;
     }
 
@@ -1826,17 +1830,18 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
     const float * restrict beta_t,
     HVX_Vector * restrict vtcm_scratch,
     bool kda,
+    uint32_t S_k,
     uint32_t S_v
 ) {
     const uint32_t epv  = 128 / sizeof(float);
-    const uint32_t nvec = S_v / epv;
-    const uint32_t nloe = S_v % epv;
+    const uint32_t nvec = S_k / epv;
+    const uint32_t nloe = S_k % epv;
 
     HVX_Vector * restrict vk = vtcm_scratch + 0;
     HVX_Vector * restrict vg = vtcm_scratch + 4;
     float * restrict v_buf   = (float *) (vtcm_scratch + 8);
 
-    gdn_load_vec_f32(vk, k_t, S_v);
+    gdn_load_vec_f32(vk, k_t, S_k);
     gdn_load_vec_f32((HVX_Vector *) v_buf, v_t, S_v);
 
     int32_t gate_bits = 0;
@@ -1855,47 +1860,47 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
 
     uint32_t j = 0;
     for (; j + 8 <= S_v; j += 8) {
-        float * row0 = s_work + (j + 0) * S_v;
-        float * row1 = s_work + (j + 1) * S_v;
-        float * row2 = s_work + (j + 2) * S_v;
-        float * row3 = s_work + (j + 3) * S_v;
-        float * row4 = s_work + (j + 4) * S_v;
-        float * row5 = s_work + (j + 5) * S_v;
-        float * row6 = s_work + (j + 6) * S_v;
-        float * row7 = s_work + (j + 7) * S_v;
+        float * row0 = s_work + (j + 0) * S_k;
+        float * row1 = s_work + (j + 1) * S_k;
+        float * row2 = s_work + (j + 2) * S_k;
+        float * row3 = s_work + (j + 3) * S_k;
+        float * row4 = s_work + (j + 4) * S_k;
+        float * row5 = s_work + (j + 5) * S_k;
+        float * row6 = s_work + (j + 6) * S_k;
+        float * row7 = s_work + (j + 7) * S_k;
 
         HVX_Vector vsums = kda
-            ? gdn_mul_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vg, vk, S_v)
-            : gdn_mul_scalar_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, gdn_splat_nosink(gate_bits), vk, S_v);
+            ? gdn_mul_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vg, vk, S_k)
+            : gdn_mul_scalar_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, gdn_splat_nosink(gate_bits), vk, S_k);
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
         HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsums), gdn_splat_nosink(beta_bits)));
 
-        gdn_add_scaled8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, vdelta, S_v);
+        gdn_add_scaled8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, vdelta, S_k);
     }
     for (; j + 4 <= S_v; j += 4) {
-        float * row0 = s_work + (j + 0) * S_v;
-        float * row1 = s_work + (j + 1) * S_v;
-        float * row2 = s_work + (j + 2) * S_v;
-        float * row3 = s_work + (j + 3) * S_v;
+        float * row0 = s_work + (j + 0) * S_k;
+        float * row1 = s_work + (j + 1) * S_k;
+        float * row2 = s_work + (j + 2) * S_k;
+        float * row3 = s_work + (j + 3) * S_k;
 
         HVX_Vector vsums = kda
-            ? gdn_mul_dot4_f32(row0, row1, row2, row3, vg, vk, S_v)
-            : gdn_mul_scalar_dot4_f32(row0, row1, row2, row3, gdn_splat_nosink(gate_bits), vk, S_v);
+            ? gdn_mul_dot4_f32(row0, row1, row2, row3, vg, vk, S_k)
+            : gdn_mul_scalar_dot4_f32(row0, row1, row2, row3, gdn_splat_nosink(gate_bits), vk, S_k);
 
         HVX_Vector vv_t   = hvx_vmemu(v_buf + j);
         HVX_Vector vdelta = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsums), gdn_splat_nosink(beta_bits)));
 
-        gdn_add_scaled4_f32(row0, row1, row2, row3, vk, vdelta, S_v);
+        gdn_add_scaled4_f32(row0, row1, row2, row3, vk, vdelta, S_k);
     }
     for (; j < S_v; ++j) {
-        float * row = s_work + j * S_v;
+        float * row = s_work + j * S_k;
         HVX_Vector vsum = kda
-            ? gdn_mul_dot_f32(row, vg, vk, S_v)
-            : gdn_mul_scalar_dot_f32(row, gdn_splat_nosink(gate_bits), vk, S_v);
+            ? gdn_mul_dot_f32(row, vg, vk, S_k)
+            : gdn_mul_scalar_dot_f32(row, gdn_splat_nosink(gate_bits), vk, S_k);
         HVX_Vector vv_t = hvx_vec_repl_f32(hvx_vmemu(v_buf + j));
         HVX_Vector vdj  = gdn_ftz_f32_nosink(hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, vsum), gdn_splat_nosink(beta_bits)));
-        gdn_add_scaled_f32(row, vk, vdj, S_v);
+        gdn_add_scaled_f32(row, vk, vdj, S_k);
     }
 }
 
@@ -1915,15 +1920,17 @@ static void gdn_replay_f32(
     uint32_t n_steps,
     uint32_t n_pend,
     bool kda,
+    uint32_t S_k,
     uint32_t S_v
 ) {
     const struct htp_tensor * pend_k  = octx->src[6];
     const struct htp_tensor * pend_v  = octx->src[7];
     const struct htp_tensor * pend_gb = octx->src[8];
 
-    const uint32_t vec_bytes = S_v * sizeof(float);
-    const uint32_t g_elems   = kda ? S_v : 1;
-    const uint32_t g_bytes   = g_elems * sizeof(float);
+    const uint32_t k_bytes = S_k * sizeof(float);
+    const uint32_t v_bytes = S_v * sizeof(float);
+    const uint32_t g_elems = kda ? S_k : 1;
+    const uint32_t g_bytes = g_elems * sizeof(float);
 
     const dma_addr_t pk_base  = pend_k->data  + (size_t) iv3 * pend_k->nb[3]  + (size_t) ik1 * pend_k->nb[1];
     const dma_addr_t pv_base  = pend_v->data  + (size_t) iv3 * pend_v->nb[3]  + (size_t) iv1 * pend_v->nb[1];
@@ -1937,8 +1944,8 @@ static void gdn_replay_f32(
         const dma_addr_t pg_dma = pgb_base + (size_t) t_base * pend_gb->nb[2];
         const dma_addr_t pb_dma = pgb_base + (size_t) (n_pend + t_base) * pend_gb->nb[2];
 
-        dma_queue_push(dma_q, dma_make_data(k_buf, pk_dma), vec_bytes, pend_k->nb[2], vec_bytes, tile_tokens);
-        dma_queue_push(dma_q, dma_make_data(v_buf, pv_dma), vec_bytes, pend_v->nb[2], vec_bytes, tile_tokens);
+        dma_queue_push(dma_q, dma_make_data(k_buf, pk_dma), k_bytes, pend_k->nb[2], k_bytes, tile_tokens);
+        dma_queue_push(dma_q, dma_make_data(v_buf, pv_dma), v_bytes, pend_v->nb[2], v_bytes, tile_tokens);
         dma_queue_push(dma_q, dma_make_data(g_buf, pg_dma), g_bytes, pend_gb->nb[2], g_bytes, tile_tokens);
         dma_queue_push(dma_q, dma_make_data(b_buf, pb_dma), sizeof(float), pend_gb->nb[2], sizeof(float), tile_tokens);
         for (int d = 0; d < 4; ++d) {
@@ -1948,11 +1955,11 @@ static void gdn_replay_f32(
         for (uint32_t t_local = 0; t_local < tile_tokens; ++t_local) {
             gdn_replay_step_f32(
                 s_work,
-                k_buf + (size_t) t_local * S_v,
+                k_buf + (size_t) t_local * S_k,
                 v_buf + (size_t) t_local * S_v,
                 g_buf + (size_t) t_local * g_elems,
                 b_buf + t_local,
-                vtcm_scratch, kda, S_v);
+                vtcm_scratch, kda, S_k, S_v);
         }
     }
 }
@@ -1970,6 +1977,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
     const struct htp_tensor * state = octx->src[5];
     const struct htp_tensor * dst   = octx->dst;
 
+    const uint32_t S_k      = kparams->S_k;
     const uint32_t S_v      = kparams->S_v;
     const uint32_t H        = kparams->H;
     const uint32_t n_tokens = kparams->n_tokens;
@@ -1984,10 +1992,10 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
     const struct htp_tensor * dst_cache = octx->dsts[1];
     const float scale = kparams->scale;
 
-    const uint32_t q_row_bytes    = S_v * ((q->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
-    const uint32_t k_row_bytes    = S_v * ((k->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
+    const uint32_t q_row_bytes    = S_k * ((q->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
+    const uint32_t k_row_bytes    = S_k * ((k->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
     const uint32_t v_row_bytes    = S_v * ((v->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
-    const uint32_t g_row_bytes    = (kparams->kda ? S_v : 1) * sizeof(float);
+    const uint32_t g_row_bytes    = (kparams->kda ? S_k : 1) * sizeof(float);
     const uint32_t out_row_bytes  = S_v * ((dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
     const uint32_t dst_row_stride = H * out_row_bytes;
 
@@ -2039,12 +2047,12 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
         const uint32_t ik3 = fastdiv(iv3, fd_rk3);
         const uint32_t is3 = gdn_read_seq_idx(gctx->ids_data, gctx->ids_type, iv3);
 
-        const dma_addr_t s_in  = state->data + ((size_t) is3 * state_seq_stride + (size_t) iv1 * S_v * S_v) * sizeof(float);
-        const dma_addr_t s_out = state_out_dma_base + ((size_t) iv3 * H + iv1) * S_v * S_v * sizeof(float);
+        const dma_addr_t s_in  = state->data + ((size_t) is3 * state_seq_stride + (size_t) iv1 * S_k * S_v) * sizeof(float);
+        const dma_addr_t s_out = state_out_dma_base + ((size_t) iv3 * H + iv1) * S_k * S_v * sizeof(float);
 
         dma_queue_push(dma_q, dma_make_data(s_work_curr, s_in),
-                       S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), S_v);
+                       S_k * sizeof(float), S_k * sizeof(float),
+                       S_k * sizeof(float), S_v);
         dma_queue_pop(dma_q);
 
         if (replay) {
@@ -2056,13 +2064,13 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                                (float *) k_spad[0], (float *) v_spad[0], (float *) g_spad[0], beta_spad[0],
                                vtcm_scratch, HTP_GDN_TOKEN_TILE,
                                ik1, iv1, iv3, n_steps, gctx->n_pend,
-                               kparams->kda != 0, S_v);
+                               kparams->kda != 0, S_k, S_v);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
             }
             if (keep) {
                 dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
-                               S_v * sizeof(float), S_v * sizeof(float),
-                               S_v * sizeof(float), S_v);
+                               S_k * sizeof(float), S_k * sizeof(float),
+                               S_k * sizeof(float), S_v);
                 dma_queue_pop(dma_q);
             }
         }
@@ -2110,17 +2118,17 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                         v_curr + t_local * v_row_bytes,
                         (const float *) (g_curr + t_local * g_row_bytes),
                         b_curr + t_local,
-                        vtcm_scratch, scale, S_v, k_next, t_local > 0);
+                        vtcm_scratch, scale, S_k, S_v, k_next, t_local > 0);
 
                 if (K > 1) {
                     const uint32_t t = t_base + t_local;
                     const int32_t target_slot = (int32_t) n_tokens - 1 - (int32_t) t;
                     if (target_slot > 0 && target_slot < (int32_t) K) {
                         const dma_addr_t snap_dma = state_out_dma_base +
-                            ((size_t) target_slot * state_size_per_snap + ((size_t) iv3 * H + iv1) * S_v * S_v) * sizeof(float);
+                            ((size_t) target_slot * state_size_per_snap + ((size_t) iv3 * H + iv1) * S_k * S_v) * sizeof(float);
                         dma_queue_push(dma_q, dma_make_data(snap_dma, s_work_curr),
-                                       S_v * sizeof(float), S_v * sizeof(float),
-                                       S_v * sizeof(float), S_v);
+                                       S_k * sizeof(float), S_k * sizeof(float),
+                                       S_k * sizeof(float), S_v);
                         dma_queue_pop(dma_q);
                     }
                 }
@@ -2145,8 +2153,8 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
 
         if (!keep) {
             dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
-                           S_v * sizeof(float), S_v * sizeof(float),
-                           S_v * sizeof(float), S_v);
+                           S_k * sizeof(float), S_k * sizeof(float),
+                           S_k * sizeof(float), S_v);
             dma_queue_pop(dma_q);
         }
     }
@@ -2166,6 +2174,7 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int 
     const struct htp_tensor * state = octx->src[5];
     const struct htp_tensor * dst   = octx->dst;
 
+    const uint32_t S_k      = kparams->S_k;
     const uint32_t S_v      = kparams->S_v;
     const uint32_t H        = kparams->H;
     const uint32_t n_seqs   = kparams->n_seqs;
@@ -2178,10 +2187,10 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int 
     const struct htp_tensor * dst_cache = octx->dsts[1];
     const float scale = kparams->scale;
 
-    const uint32_t q_row_bytes   = S_v * ((q->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
-    const uint32_t k_row_bytes   = S_v * ((k->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
+    const uint32_t q_row_bytes   = S_k * ((q->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
+    const uint32_t k_row_bytes   = S_k * ((k->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
     const uint32_t v_row_bytes   = S_v * ((v->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
-    const uint32_t g_row_bytes   = (kparams->kda ? S_v : 1) * sizeof(float);
+    const uint32_t g_row_bytes   = (kparams->kda ? S_k : 1) * sizeof(float);
     const uint32_t out_row_bytes = S_v * ((dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
 
     dma_queue * dma_q = th->dma_q;
@@ -2230,19 +2239,19 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int 
         const uint32_t pik3 = fastdiv(piv3, fd_rk3);
         const uint32_t pis3 = gdn_read_seq_idx(gctx->ids_data, gctx->ids_type, piv3);
 
-        const dma_addr_t ps_in  = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
-        const dma_addr_t ps_out = state_out_dma_base + ((size_t) piv3 * H + piv1) * S_v * S_v * sizeof(float);
+        const dma_addr_t ps_in  = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_k * S_v) * sizeof(float);
+        const dma_addr_t ps_out = state_out_dma_base + ((size_t) piv3 * H + piv1) * S_k * S_v * sizeof(float);
         const dma_addr_t po_out = dst->data + ((size_t) piv3 * H + piv1) * out_row_bytes;
 
         dma_queue_push(dma_q, dma_make_data(ps_out, s_work[spad_idx]),
-                       S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), 0);
+                       S_k * sizeof(float), S_k * sizeof(float),
+                       S_k * sizeof(float), 0);
         dma_queue_push(dma_q, dma_make_data(po_out, o_spad[spad_idx]),
                        out_row_bytes, out_row_bytes, out_row_bytes, 0);
 
         dma_queue_push(dma_q, dma_make_data(s_work[spad_idx], ps_in),
-                       S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), S_v);
+                       S_k * sizeof(float), S_k * sizeof(float),
+                       S_k * sizeof(float), S_v);
         gdn_dma_push_tile_inputs(dma_q, q_spad[spad_idx], k_spad[spad_idx], v_spad[spad_idx], g_spad[spad_idx], beta_spad[spad_idx],
                                  q, k, v, g, beta, piq3, piq1, pik3, pik1, piv3, piv1,
                                  0, 1, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
@@ -2263,19 +2272,19 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int 
         const uint32_t iv1 = fastmodulo(ir, H, fd_H);
         const uint32_t iv3 = fastdiv(ir, fd_H);
 
-        const dma_addr_t s_out  = state_out_dma_base + ((size_t) iv3 * H + iv1) * S_v * S_v * sizeof(float);
+        const dma_addr_t s_out  = state_out_dma_base + ((size_t) iv3 * H + iv1) * S_k * S_v * sizeof(float);
         const dma_addr_t po_out = dst->data + ((size_t) iv3 * H + iv1) * out_row_bytes;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
         step_fn(gctx, s_work[curr_spad_idx], o_spad[curr_spad_idx],
                 q_spad[curr_spad_idx], k_spad[curr_spad_idx], v_spad[curr_spad_idx],
                 (const float *) g_spad[curr_spad_idx], beta_spad[curr_spad_idx],
-                vtcm_scratch, scale, S_v, NULL, false);
+                vtcm_scratch, scale, S_k, S_v, NULL, false);
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
         dma_queue_push(dma_q, dma_make_data(s_out, s_work[curr_spad_idx]),
-                       S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), S_v);
+                       S_k * sizeof(float), S_k * sizeof(float),
+                       S_k * sizeof(float), S_v);
         dma_queue_push(dma_q, dma_make_data(po_out, o_spad[curr_spad_idx]),
                        out_row_bytes, out_row_bytes, out_row_bytes, 1);
 
@@ -2288,11 +2297,11 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int 
             const uint32_t pik3 = fastdiv(piv3, fd_rk3);
             const uint32_t pis3 = gdn_read_seq_idx(gctx->ids_data, gctx->ids_type, piv3);
 
-            const dma_addr_t ps_in = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
+            const dma_addr_t ps_in = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_k * S_v) * sizeof(float);
 
             dma_queue_push(dma_q, dma_make_data(s_work[spad_idx], ps_in),
-                           S_v * sizeof(float), S_v * sizeof(float),
-                           S_v * sizeof(float), S_v);
+                           S_k * sizeof(float), S_k * sizeof(float),
+                           S_k * sizeof(float), S_v);
             gdn_dma_push_tile_inputs(dma_q, q_spad[spad_idx], k_spad[spad_idx], v_spad[spad_idx], g_spad[spad_idx], beta_spad[spad_idx],
                                      q, k, v, g, beta, piq3, piq1, pik3, pik1, piv3, piv1,
                                      0, 1, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
@@ -3467,7 +3476,7 @@ static void gdn_hvx_prologue_worker(const htp_thread_t * th, unsigned int n, uns
                            head->k_f32[0], head->v_f32[0], head->g_f32[0], head->b_f32[0],
                            head->vtcm_m, chunk_size,
                            head->ik1, head->iv1, head->iv3, n_steps, bctx->n_pend,
-                           kparams->kda != 0, S_v);
+                           kparams->kda != 0, S_v, S_v);
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, 0);
         }
         if (bctx->keep) {
@@ -5027,6 +5036,7 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
+    const uint32_t S_k        = kparams->S_k;
     const uint32_t S_v        = kparams->S_v;
     const uint32_t n_tokens   = kparams->n_tokens;
     const uint32_t total_rows = kparams->total_rows;
@@ -5066,7 +5076,7 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
     gctx.store_out = (dst->type == HTP_TYPE_F16) ? gdn_store_vec_f16 : gdn_store_vec_f32;
     gctx.step_fn   = kparams->kda ? gdn_step_kda_f32 : gdn_step_scalar_f32;
 
-    htp_gdn_vtcm_layout_build(&gctx.layout, S_v, n_hvx);
+    htp_gdn_vtcm_layout_build(&gctx.layout, S_k, S_v, n_hvx);
     gctx.vtcm_base = VTCM_LAYOUT_PTR(uint8_t, octx->ctx->vtcm_base, gctx.layout.off_state);
 
     if (gctx.layout.total_bytes > octx->ctx->vtcm_size) {

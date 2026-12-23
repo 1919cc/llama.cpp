@@ -561,35 +561,36 @@ static bool htp_kparams_solve_gated_delta_net(
         return false;
     }
 
+    const int64_t S_k      = q->ne[0];
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];
     const int64_t n_tokens = v->ne[2];
     const int64_t n_seqs   = v->ne[3];
     const int64_t K        = ggml_get_op_params_i32(op, 0);
 
-    if (S_v <= 0 || S_v > 128 || H <= 0 || n_tokens <= 0 || n_seqs <= 0) {
+    if (S_k <= 0 || S_k > 128 || S_v <= 0 || S_v > 128 || H <= 0 || n_tokens <= 0 || n_seqs <= 0) {
         return false;
     }
-    if (q->ne[0] != S_v || k->ne[0] != S_v || q->ne[1] <= 0 || k->ne[1] <= 0 ||
+    if (k->ne[0] != S_k || q->ne[1] <= 0 || k->ne[1] <= 0 ||
         q->ne[2] != n_tokens || k->ne[2] != n_tokens || q->ne[3] <= 0 || k->ne[3] <= 0 ||
         (n_seqs % q->ne[3]) != 0 || (n_seqs % k->ne[3]) != 0) {
         return false;
     }
-    if ((g->ne[0] != 1 && g->ne[0] != S_v) || beta->ne[0] != 1) {
+    if ((g->ne[0] != 1 && g->ne[0] != S_k) || beta->ne[0] != 1) {
         return false;
     }
     if (ids) {
         if ((ids->type != GGML_TYPE_I32 && ids->type != GGML_TYPE_I64) ||
             !ggml_is_contiguous_rows(ids) ||
             ids->ne[0] < n_seqs || !ggml_is_vector(ids) ||
-            state->ne[0] != S_v * S_v * H || !ggml_is_contiguous_rows(state) ||
+            state->ne[0] != S_k * S_v * H || !ggml_is_contiguous_rows(state) ||
             (state->nb[1] % sizeof(float)) != 0 || !ggml_is_matrix(state)) {
             return false;
         }
-    } else if (state->ne[0] != S_v || state->ne[1] != S_v || state->ne[2] != H || state->ne[3] != n_seqs) {
+    } else if (state->ne[0] != S_k || state->ne[1] != S_v || state->ne[2] != H || state->ne[3] != n_seqs) {
         return false;
     }
-    if (dst->ne[0] != S_v * H || dst->ne[1] != n_tokens * n_seqs + S_v * n_seqs * K ||
+    if (dst->ne[0] != S_v * H || dst->ne[1] != n_tokens * n_seqs + S_k * n_seqs * K ||
         !ggml_is_matrix(dst)) {
         return false;
     }
@@ -618,6 +619,7 @@ static bool htp_kparams_solve_gated_delta_net(
 
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
                              (htp_session_n_hmx(sess) > 0) &&
+                             (S_k == S_v) &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                              (g->ne[0] == 1) &&
@@ -634,7 +636,7 @@ static bool htp_kparams_solve_gated_delta_net(
         kparams->n_heads_batch = (uint16_t) n_heads_batch;
         kparams->vtcm_size     = (uint32_t) hmx_layout.total_bytes;
     } else {
-        htp_gdn_vtcm_layout_build(&hvx_layout, (uint32_t) S_v, n_hvx);
+        htp_gdn_vtcm_layout_build(&hvx_layout, (uint32_t) S_k, (uint32_t) S_v, n_hvx);
         if (hvx_layout.total_bytes > vtcm_size) {
             return false;
         }
@@ -644,16 +646,17 @@ static bool htp_kparams_solve_gated_delta_net(
     }
 
     kparams->n_hvx               = n_hvx;
-    kparams->S_v                 = (uint32_t) S_v;
+    kparams->S_v                 = (uint16_t) S_v;
+    kparams->S_k                 = (uint16_t) S_k;
     kparams->H                   = (uint32_t) H;
     kparams->n_tokens            = (uint32_t) n_tokens;
     kparams->n_seqs              = (uint32_t) n_seqs;
     kparams->K                   = (uint32_t) K;
     kparams->total_rows          = total_rows;
-    kparams->kda                 = (g->ne[0] == S_v) ? 1 : 0;
+    kparams->kda                 = (g->ne[0] == S_k) ? 1 : 0;
     kparams->state_seq_stride    = (uint32_t) ((ids ? state->nb[1] : state->nb[3]) / sizeof(float));
-    kparams->state_size_per_snap = (uint32_t) (S_v * S_v * H * n_seqs);
-    kparams->scale               = 1.0f / sqrtf((float) S_v);
+    kparams->state_size_per_snap = (uint32_t) (S_k * S_v * H * n_seqs);
+    kparams->scale               = 1.0f / sqrtf((float) S_k);
 
     if (H > 0)        kparams->div_H   = init_fastdiv_values((uint32_t) H);
     if (q->ne[1] > 0) kparams->div_q1  = init_fastdiv_values((uint32_t) q->ne[1]);

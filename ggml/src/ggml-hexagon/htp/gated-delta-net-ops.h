@@ -31,7 +31,8 @@ struct htp_gdn_kernel_params {
     uint16_t n_heads_batch;
 
     uint32_t n_hvx;
-    uint32_t S_v;
+    uint16_t S_v;
+    uint16_t S_k;
     uint32_t H;
     uint32_t n_tokens;
     uint32_t n_seqs;
@@ -73,11 +74,13 @@ struct htp_gdn_vtcm_layout {
 
 static inline void htp_gdn_vtcm_layout_build(
     struct htp_gdn_vtcm_layout * L,
+    uint32_t S_k,
     uint32_t S_v,
     uint32_t n_hvx
 ) {
-    const size_t state_bytes  = (size_t) S_v * S_v * sizeof(float);
-    const size_t vec_aligned  = hex_round_up((size_t) S_v * sizeof(float), 128);
+    const size_t   state_bytes = (size_t) S_k * S_v * sizeof(float);
+    const uint32_t S_max       = (S_k > S_v) ? S_k : S_v;
+    const size_t   vec_aligned = hex_round_up((size_t) S_max * sizeof(float), 128);
     L->state_aligned          = hex_round_up(state_bytes, 128);
     L->scratch_bytes          = 24 * 128;
     L->tile_vec_bytes         = HTP_GDN_TOKEN_TILE * vec_aligned;
