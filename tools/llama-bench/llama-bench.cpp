@@ -42,6 +42,8 @@ static uint64_t get_time_ns() {
     return std::chrono::nanoseconds(clock::now().time_since_epoch()).count();
 }
 
+static std::vector<llama_model_kv_override> g_kv_overrides;
+
 static bool tensor_buft_override_equal(const llama_model_tensor_buft_override& a, const llama_model_tensor_buft_override& b) {
     if (a.pattern != b.pattern) {
         // cString comparison that may be null
@@ -991,6 +993,21 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     params.tensor_buft_overrides.push_back(group_tensor_buft_overrides);
                     override_group_span_len = std::strcspn(value, ",");
                 } while (!last_group);
+            } else if (arg == "--override-kv") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                for (const auto & item : string_split<std::string>(argv[i], ',')) {
+                    if (!string_parse_kv_override(item.c_str(), g_kv_overrides)) {
+                        fprintf(stderr, "error: invalid kv override '%s'\n", item.c_str());
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
             } else if (arg == "-r" || arg == "--repetitions") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1224,6 +1241,12 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.no_host       = no_host;
         mparams.use_extra_bufts = repack;
+        if (!g_kv_overrides.empty()) {
+            if (g_kv_overrides.back().key[0] != 0) {
+                g_kv_overrides.push_back(llama_model_kv_override{});
+            }
+            mparams.kv_overrides = g_kv_overrides.data();
+        }
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
