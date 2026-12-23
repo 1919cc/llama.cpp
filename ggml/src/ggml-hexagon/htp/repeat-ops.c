@@ -338,6 +338,95 @@ static void repeat_thread_tiled(const htp_thread_t * th, unsigned int nth, unsig
          row_start, row_end);
 }
 
+struct repeat_dim1_context {
+    dma_addr_t data_src;
+    dma_addr_t data_dst;
+    uint8_t *  vtcm_base;
+    size_t     row_bytes;
+    uint32_t   rep1;
+    uint32_t   n_groups;
+    uint32_t   groups_per_batch;
+    size_t     src_batch_bytes;
+    size_t     dst_batch_bytes;
+    size_t     per_hvx_bytes;
+};
+
+static void repeat_dim1_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct repeat_dim1_context * ctx = (const struct repeat_dim1_context *) data;
+    const uint32_t n_groups   = ctx->n_groups;
+    const uint32_t per_thread = (n_groups + nth - 1) / nth;
+    const uint32_t g_start    = per_thread * ith;
+    const uint32_t g_end      = MIN(g_start + per_thread, n_groups);
+    if (g_start >= g_end) {
+        return;
+    }
+
+    const size_t   row_bytes  = ctx->row_bytes;
+    const uint32_t rep1       = ctx->rep1;
+    const uint32_t batch_cap  = ctx->groups_per_batch;
+    const size_t   dst_grp_b  = row_bytes * rep1;
+
+    uint8_t * th_vtcm  = ctx->vtcm_base + (size_t) ith * ctx->per_hvx_bytes;
+    uint8_t * src_b[2] = { th_vtcm, th_vtcm + ctx->src_batch_bytes };
+    uint8_t * dst_b[2] = { src_b[1] + ctx->src_batch_bytes, src_b[1] + ctx->src_batch_bytes + ctx->dst_batch_bytes };
+
+    dma_queue * dma_q = th->dma_q;
+
+    uint32_t n_batches = (g_end - g_start + batch_cap - 1) / batch_cap;
+    uint32_t g0        = g_start;
+    uint32_t cnt0      = MIN(batch_cap, g_end - g0);
+    dma_queue_push(dma_q, dma_make_data(src_b[0], ctx->data_src + (size_t) g0 * row_bytes),
+                   cnt0 * row_bytes, cnt0 * row_bytes, cnt0 * row_bytes, 1);
+
+    for (uint32_t bi = 0; bi < n_batches; ++bi) {
+        const uint32_t cur  = bi & 1u;
+        const uint32_t nxt  = cur ^ 1u;
+        const uint32_t g    = g_start + bi * batch_cap;
+        const uint32_t cnt  = MIN(batch_cap, g_end - g);
+
+        dma_queue_pop(dma_q);
+        if (bi > 0) {
+            dma_queue_pop(dma_q);
+        }
+
+        if (bi + 1 < n_batches) {
+            const uint32_t gn   = g + batch_cap;
+            const uint32_t cntn = MIN(batch_cap, g_end - gn);
+            dma_queue_push(dma_q, dma_make_data(src_b[nxt], ctx->data_src + (size_t) gn * row_bytes),
+                           cntn * row_bytes, cntn * row_bytes, cntn * row_bytes, 1);
+        }
+
+        const uint8_t * sp = src_b[cur];
+        uint8_t *       dp = dst_b[cur];
+        if ((row_bytes & (VLEN - 1)) == 0) {
+            const uint32_t nvec = (uint32_t) (row_bytes / VLEN);
+            for (uint32_t gi = 0; gi < cnt; ++gi) {
+                const HVX_Vector * sv = (const HVX_Vector *) (sp + (size_t) gi * row_bytes);
+                uint8_t *          dg = dp + (size_t) gi * dst_grp_b;
+                for (uint32_t r = 0; r < rep1; ++r) {
+                    HVX_Vector * dv = (HVX_Vector *) (dg + (size_t) r * row_bytes);
+                    for (uint32_t v = 0; v < nvec; ++v) {
+                        dv[v] = sv[v];
+                    }
+                }
+            }
+        } else {
+            for (uint32_t gi = 0; gi < cnt; ++gi) {
+                const uint8_t * sg = sp + (size_t) gi * row_bytes;
+                uint8_t *       dg = dp + (size_t) gi * dst_grp_b;
+                for (uint32_t r = 0; r < rep1; ++r) {
+                    memcpy(dg + (size_t) r * row_bytes, sg, row_bytes);
+                }
+            }
+        }
+
+        dma_queue_push(dma_q, dma_make_data(ctx->data_dst + (size_t) g * dst_grp_b, dp),
+                       cnt * dst_grp_b, cnt * dst_grp_b, cnt * dst_grp_b, 1);
+    }
+
+    dma_queue_flush(dma_q);
+}
+
 int op_repeat(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
@@ -347,6 +436,54 @@ int op_repeat(struct htp_ops_context * octx) {
 
     const struct htp_repeat_kernel_params * kparams =
         (const struct htp_repeat_kernel_params *) octx->kernel_params;
+
+    // Fast batched DMA path for contiguous dim-1 broadcast (e.g. GQA/GDN head expansion [S, 1, Hk, T] -> [S, r, Hk, T])
+    const size_t row_bytes = (size_t) src0->ne[0] * src_elem_size;
+    if (octx->ctx->mdev.count <= 1 &&
+        src0->type == dst->type &&
+        src0->ne[0] == dst->ne[0] &&
+        src0->ne[1] == 1 && dst->ne[1] > 1 &&
+        src0->ne[2] == dst->ne[2] &&
+        src0->ne[3] == dst->ne[3] &&
+        src0->nb[0] == src_elem_size &&
+        dst->nb[0]  == dst_elem_size &&
+        src0->nb[2] == row_bytes &&
+        dst->nb[1]  == row_bytes &&
+        dst->nb[2]  == row_bytes * dst->ne[1] &&
+        src0->nb[3] == src0->nb[2] * src0->ne[2] &&
+        dst->nb[3]  == dst->nb[2]  * dst->ne[2]) {
+        const uint32_t n_groups = src0->ne[2] * src0->ne[3];
+        if (n_groups > 0 && htp_ops_context_set_n_hvx(octx, MIN(kparams->n_hvx, n_groups))) {
+            const uint32_t n_hvx       = octx->n_hvx;
+            const uint32_t rep1        = dst->ne[1];
+            const size_t   budget_hvx  = (octx->ctx->vtcm_size / n_hvx) & ~(size_t)(VLEN - 1);
+            const size_t   bytes_per_g = row_bytes * (1 + rep1);
+            // Target ~16-32 groups per ping-pong batch within VTCM budget
+            uint32_t gpb = (uint32_t) ((budget_hvx / 2) / bytes_per_g);
+            if (gpb > 32) gpb = 32;
+            if (gpb >= 1) {
+                const size_t src_bb = hex_round_up((size_t) gpb * row_bytes, VLEN);
+                const size_t dst_bb = hex_round_up((size_t) gpb * row_bytes * rep1, VLEN);
+                const size_t phvx   = 2 * (src_bb + dst_bb);
+                if (phvx * n_hvx <= octx->ctx->vtcm_size) {
+                    struct repeat_dim1_context dctx = {
+                        .data_src         = (dma_addr_t) src0->data,
+                        .data_dst         = (dma_addr_t) dst->data,
+                        .vtcm_base        = (uint8_t *) octx->ctx->vtcm_base,
+                        .row_bytes        = row_bytes,
+                        .rep1             = rep1,
+                        .n_groups         = n_groups,
+                        .groups_per_batch = gpb,
+                        .src_batch_bytes  = src_bb,
+                        .dst_batch_bytes  = dst_bb,
+                        .per_hvx_bytes    = phvx,
+                    };
+                    work_queue_run(octx->ctx->hvx_queue, repeat_dim1_thread, &dctx, n_hvx);
+                    return HTP_STATUS_OK;
+                }
+            }
+        }
+    }
 
     const uint32_t total_dst_rows = dst->ne[1] * dst->ne[2] * dst->ne[3];
 
