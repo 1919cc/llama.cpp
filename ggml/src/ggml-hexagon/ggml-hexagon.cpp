@@ -36,6 +36,10 @@
 #else
 #    include <semaphore.h>
 #    include <unistd.h>
+#    if defined(__linux__)
+#        include <sched.h>
+#        include <sys/syscall.h>
+#    endif
 #endif
 
 #pragma clang diagnostic ignored "-Wnested-anon-types"
@@ -164,7 +168,8 @@ static u32vec opt_pmu_evt { 0x3, 0x111, 0x100, 0x105, 0x240, 0x256, 0x7D, 0x8C }
 int    opt_opbatch   = 2048; // max number of ops in a batch
 int    opt_opqueue   = 8;    // max number of pending batches
 int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
-int    opt_oppoll    = 0;    // polling for batch completions
+int    opt_oppoll    = -1;   // -1 = predictive sleep-then-poll, 0 = block, 1 = spin, >1 = hybrid ms
+int    opt_host_uclamp = 1;  // hint host dispatch thread uclamp_min on Linux/Android so wakeups avoid low-freq cores
 int    opt_opfusion  = 1;    // enable/disable op fusion
 int    opt_oplower   = 1;    // lower internal F32 ops to F16 (0: off, 1: on)
 int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
@@ -360,6 +365,9 @@ struct ggml_hexagon_session {
     size_t                                     cached_n_nodes  = 0;
     uint64_t                                   cached_use_count = 0;
     bool                                       mem_bound = false; // hint for HTP_POWER_MODE_ADAPTIVE
+    uint64_t                                   ema_decode_us = 0;
+    uint64_t                                   ema_prefill_us = 0;
+    bool                                       host_uclamp_applied = false;
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -2042,7 +2050,39 @@ void ggml_hexagon_session::flush_async() {
     flush_batch();
 }
 
+#if defined(__linux__) && defined(SYS_sched_setattr)
+struct ggml_hex_sched_attr {
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t  sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime;
+    uint64_t sched_deadline;
+    uint64_t sched_period;
+    uint32_t sched_util_min;
+    uint32_t sched_util_max;
+};
+
+static void ggml_hex_apply_host_uclamp() {
+    if (!opt_host_uclamp) return;
+    struct ggml_hex_sched_attr attr {};
+    attr.size = sizeof(attr);
+    if (syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0) == 0) {
+        attr.sched_flags |= 0x20ULL; // SCHED_FLAG_UTIL_CLAMP_MIN
+        attr.sched_util_min = 640;
+        (void) syscall(SYS_sched_setattr, 0, &attr, 0);
+    }
+}
+#endif
+
 void ggml_hexagon_session::flush_pending(bool all) {
+#if defined(__linux__) && defined(SYS_sched_setattr)
+    if (!this->host_uclamp_applied) {
+        this->host_uclamp_applied = true;
+        ggml_hex_apply_host_uclamp();
+    }
+#endif
     for (auto & sub : this->mdev.sessions) {
         sub->flush_pending(all);
         if (sub->last_error > HTP_STATUS_OK) {
@@ -2059,28 +2099,67 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         const int64_t t_wait_start = ggml_time_us();
-        // opt_oppoll: 0 = block, 1 = poll, >1 = hybrid poll budget in ms
-        const auto poll_deadline = opt_oppoll > 1
-            ? std::chrono::steady_clock::now() + std::chrono::milliseconds(opt_oppoll)
-            : std::chrono::steady_clock::time_point::max();
-
         int err = 0;
-        for (;;) {
-            const uint32_t timeo = (opt_oppoll == 1 || (opt_oppoll > 1 && std::chrono::steady_clock::now() < poll_deadline))
-                ? 0 : DSPQUEUE_TIMEOUT;
 
-            err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
-            if (err != AEE_EEXPIRED && err != AEE_EWOULDBLOCK) {
-                break;
-            }
-            // a lost response must not spin forever
-            if (ggml_time_us() - t_wait_start > 120 * 1000000LL) {
-                GGML_ABORT("ggml-hex: %s no response from DSP for 120 s (seq %u of %u)\n", this->c_name(), (unsigned) this->batch_rsp_seq, (unsigned) this->batch_req_seq);
-            }
-            if (timeo == 0) {
-#if defined(__aarch64__)
-                asm volatile("yield" ::: "memory");
+        if (opt_oppoll < 0) {
+            // sleep for most of predicted DSP duration, then poll ~1 ms early to avoid FastRPC IRQ wakeup latency
+            err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, 0);
+            if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
+                const uint64_t pred_us = this->mem_bound ? this->ema_decode_us : this->ema_prefill_us;
+                if (pred_us > 1500) {
+                    uint64_t margin_us = pred_us / 10;
+                    if (margin_us < 900)  margin_us = 900;
+                    if (margin_us > 2000) margin_us = 2000;
+                    const uint64_t sleep_us = pred_us - margin_us;
+#ifndef _WIN32
+                    struct timespec req_ts;
+                    req_ts.tv_sec  = (time_t) (sleep_us / 1000000ULL);
+                    req_ts.tv_nsec = (long)   ((sleep_us % 1000000ULL) * 1000ULL);
+                    nanosleep(&req_ts, nullptr);
+#else
+                    std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
 #endif
+                }
+                const int64_t poll_end_us = ggml_time_us() + (pred_us > 0 ? 3500LL : 2000LL);
+                for (;;) {
+                    const uint32_t timeo = (ggml_time_us() < poll_end_us) ? 0 : DSPQUEUE_TIMEOUT;
+                    err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+                    if (err != AEE_EEXPIRED && err != AEE_EWOULDBLOCK) {
+                        break;
+                    }
+                    if (ggml_time_us() - t_wait_start > 120 * 1000000LL) {
+                        GGML_ABORT("ggml-hex: %s no response from DSP for 120 s (seq %u of %u)\n", this->c_name(), (unsigned) this->batch_rsp_seq, (unsigned) this->batch_req_seq);
+                    }
+                    if (timeo == 0) {
+#if defined(__aarch64__)
+                        asm volatile("yield" ::: "memory");
+#endif
+                    }
+                }
+            }
+        } else {
+            // opt_oppoll: 0 = block, 1 = poll, >1 = hybrid poll budget in ms
+            const auto poll_deadline = opt_oppoll > 1
+                ? std::chrono::steady_clock::now() + std::chrono::milliseconds(opt_oppoll)
+                : std::chrono::steady_clock::time_point::max();
+
+            for (;;) {
+                const uint32_t timeo = (opt_oppoll == 1 || (opt_oppoll > 1 && std::chrono::steady_clock::now() < poll_deadline))
+                    ? 0 : DSPQUEUE_TIMEOUT;
+
+                err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+                if (err != AEE_EEXPIRED && err != AEE_EWOULDBLOCK) {
+                    break;
+                }
+                // a lost response must not spin forever
+                if (ggml_time_us() - t_wait_start > 120 * 1000000LL) {
+                    GGML_ABORT("ggml-hex: %s no response from DSP for 120 s (seq %u of %u)\n", this->c_name(), (unsigned) this->batch_rsp_seq, (unsigned) this->batch_req_seq);
+                }
+                if (timeo == 0) {
+#if defined(__aarch64__)
+                    asm volatile("yield" ::: "memory");
+#endif
+                }
             }
         }
 
@@ -2091,6 +2170,11 @@ void ggml_hexagon_session::flush_pending(bool all) {
         // Basic sanity checks
         if (rsp_size != sizeof(rsp) || n_dbufs != 1) {
             GGML_ABORT("ggml-hex: %s dspcall : bad response : size %u dspbufs %u\n", this->c_name(), rsp_size, n_dbufs);
+        }
+
+        if (rsp.usecs > 0 && rsp.n_ops >= 8) {
+            uint64_t & ema = this->mem_bound ? this->ema_decode_us : this->ema_prefill_us;
+            ema = ema ? ((ema * 3ULL + (uint64_t) rsp.usecs) >> 2) : (uint64_t) rsp.usecs;
         }
 
         if (rsp.status > HTP_STATUS_OK) {
@@ -4090,6 +4174,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_dma64    = getenv("GGML_HEXAGON_DMA64");
     const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
     const char * str_offload  = getenv("GGML_HEXAGON_OFFLOAD");
+    const char * str_uclamp   = getenv("GGML_HEXAGON_HOST_UCLAMP");
 
     // Init Arch first since it affects other defaults
     int hw_arch = 0;
@@ -4135,7 +4220,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
-    opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : (htpdrv_has_read_noblock() ? 2 : 0);
+    opt_oppoll    = str_oppoll   ? atoi(str_oppoll)                       : (htpdrv_has_read_noblock() ? -1 : 0);
+    opt_host_uclamp = str_uclamp ? atoi(str_uclamp)                       : opt_host_uclamp;
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
     opt_oplower   = str_oplower  ? (atoi(str_oplower) != 0 ? 1 : 0)       : opt_oplower;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
@@ -4182,7 +4268,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         }
     }
     opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
-    opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : ggml_hexagon_mem_available() >= (size_t) 8 << 30;
+    opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : ggml_hexagon_mem_available() >= (size_t) 3 << 30;
 
     // Parse device configuration
     const char * str_devices  = getenv("GGML_HEXAGON_DEVICES");
