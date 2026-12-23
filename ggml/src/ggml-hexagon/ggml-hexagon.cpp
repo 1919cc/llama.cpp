@@ -145,6 +145,14 @@ static const char * htp_power_mode_to_str(int mode) {
     return "unknown";
 }
 
+static bool htp_power_mode_is_low_power(int mode) {
+    return mode == HTP_POWER_MODE_LOW_POWER_SAVER  ||
+           mode == HTP_POWER_MODE_POWER_SAVER      ||
+           mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
+           mode == HTP_POWER_MODE_CAPPED           ||
+           mode == HTP_POWER_MODE_CAPPED_LOW;
+}
+
 size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
@@ -372,6 +380,9 @@ struct ggml_hexagon_session {
     int64_t                                    prefill_tokens_acc = 0;
     uint64_t                                   ema_decode_us = 0;
     uint64_t                                   ema_prefill_us = 0;
+    uint32_t                                   ema_decode_n_ops = 0;
+    uint32_t                                   ema_prefill_n_ops = 0;
+    std::deque<uint32_t>                       pending_batch_n_ops;
     bool                                       host_uclamp_applied = false;
 
     ggml_hexagon_mdev_group                mdev;
@@ -2124,14 +2135,19 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         const int64_t t_wait_start = ggml_time_us();
+        const uint32_t pend_ops = this->pending_batch_n_ops.empty() ? 0 : this->pending_batch_n_ops.front();
         int err = 0;
 
         if (opt_oppoll < 0) {
             // sleep for most of predicted DSP duration, then poll ~1 ms early to avoid FastRPC IRQ wakeup latency
             err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, 0);
             if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
-                const uint64_t pred_us = this->mem_bound ? this->ema_decode_us : this->ema_prefill_us;
-                if (pred_us > 1500) {
+                const uint64_t pred_us  = this->mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
+                const uint32_t ema_nops = this->mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
+                // Only predictive-sleep when this batch size matches the EMA batch size; avoid sleeping on tiny split batches.
+                const bool size_match = (pend_ops >= 32 && ema_nops > 0 &&
+                                         pend_ops * 2 >= ema_nops && pend_ops <= ema_nops * 2);
+                if (size_match && pred_us > 1500) {
                     uint64_t margin_us = pred_us / 10;
                     if (margin_us < 900)  margin_us = 900;
                     if (margin_us > 2000) margin_us = 2000;
@@ -2145,7 +2161,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
                     std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
 #endif
                 }
-                const int64_t poll_end_us = ggml_time_us() + (pred_us > 0 ? 3500LL : 2000LL);
+                const int64_t poll_end_us = ggml_time_us() + ((size_match && pred_us > 0) ? 3500LL : (pend_ops < 32 ? 500LL : 2000LL));
                 for (;;) {
                     const uint32_t timeo = (ggml_time_us() < poll_end_us) ? 0 : DSPQUEUE_TIMEOUT;
                     err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
@@ -2197,9 +2213,20 @@ void ggml_hexagon_session::flush_pending(bool all) {
             GGML_ABORT("ggml-hex: %s dspcall : bad response : size %u dspbufs %u\n", this->c_name(), rsp_size, n_dbufs);
         }
 
-        if (rsp.usecs > 0 && rsp.n_ops >= 8) {
-            uint64_t & ema = this->mem_bound ? this->ema_decode_us : this->ema_prefill_us;
-            ema = ema ? ((ema * 3ULL + (uint64_t) rsp.usecs) >> 2) : (uint64_t) rsp.usecs;
+        if (!this->pending_batch_n_ops.empty()) {
+            this->pending_batch_n_ops.pop_front();
+        }
+
+        if (rsp.usecs > 0 && rsp.n_ops >= 32) {
+            uint64_t & ema      = this->mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
+            uint32_t & ema_nops = this->mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
+            if (ema_nops == 0 || rsp.n_ops * 2 < ema_nops || rsp.n_ops > ema_nops * 2) {
+                ema      = (uint64_t) rsp.usecs;
+                ema_nops = rsp.n_ops;
+            } else {
+                ema      = (ema * 3ULL + (uint64_t) rsp.usecs) >> 2;
+                ema_nops = (ema_nops * 3u + rsp.n_ops) >> 2;
+            }
         }
 
         if (rsp.status > HTP_STATUS_OK) {
@@ -2245,10 +2272,13 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     op_batch->update_mdev_group(this->mdev.idx);
 
+    const uint32_t batch_n_ops = (uint32_t) op_batch->n_ops;
+
     if (!op_queue->push(req, dbuf, op_batch, seq)) {
         flush_pending(false);
         op_queue->push(req, dbuf, op_batch, seq);
     }
+    this->pending_batch_n_ops.push_back(batch_n_ops);
 
     for (auto & sub : this->mdev.sessions) {
         htp_opbatch_req sub_req {};
@@ -2263,6 +2293,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
             sub->flush_pending(false);
             sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq);
         }
+        sub->pending_batch_n_ops.push_back(batch_n_ops);
 
         HEX_VERBOSE("ggml-hex: %s queue-opbatch: %p size %u\n", sub->c_name(), sub_dbuf.ptr, sub_dbuf.size);
 
@@ -4249,13 +4280,25 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
 
     auto RE_ICASE = std::regex_constants::icase;
 
+    if (str_power_mode) {
+        int m = htp_power_mode_from_str(str_power_mode);
+        if (m < 0) {
+            GGML_LOG_WARN("ggml-hex: unknown GGML_HEXAGON_POWER_MODE '%s', falling back to 'burst'\n", str_power_mode);
+        } else {
+            opt_power_mode = m;
+        }
+    }
+
+    const bool low_power_mode = htp_power_mode_is_low_power(opt_power_mode);
+
     opt_opfilter  = str_opfilter ? new std::regex(str_opfilter, RE_ICASE) : NULL;
     opt_verbose   = str_verbose  ? atoi(str_verbose)                      : 0;
     opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
-    opt_oppoll    = str_oppoll   ? atoi(str_oppoll)                       : (htpdrv_has_read_noblock() ? -1 : 0);
-    opt_host_uclamp = str_uclamp ? atoi(str_uclamp)                       : opt_host_uclamp;
+    // Low-power and capped modes avoid host spin-poll and uclamp big-core boost by default to save CPU power.
+    opt_oppoll      = str_oppoll ? atoi(str_oppoll) : ((low_power_mode || !htpdrv_has_read_noblock()) ? 0 : -1);
+    opt_host_uclamp = str_uclamp ? atoi(str_uclamp) : (low_power_mode ? 0 : opt_host_uclamp);
     opt_auto_cap_prefill = str_auto_cap ? atoi(str_auto_cap)              : opt_auto_cap_prefill;
 #ifndef _WIN32
     if (str_clk_file && str_clk_file[0] != '\0') {
@@ -4267,14 +4310,6 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
-    if (str_power_mode) {
-        int m = htp_power_mode_from_str(str_power_mode);
-        if (m < 0) {
-            GGML_LOG_WARN("ggml-hex: unknown GGML_HEXAGON_POWER_MODE '%s', falling back to 'burst'\n", str_power_mode);
-        } else {
-            opt_power_mode = m;
-        }
-    }
     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
