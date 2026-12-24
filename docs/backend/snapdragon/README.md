@@ -375,18 +375,17 @@ Notes:
   - `high_power_saver`
   - `low_balanced`
   - `balanced`
-  - `high_performance`
+  - `high_performance` (full MAX prefill; memory-bound decode at MAX bus + NOM core + HMX power-gating for minimum mJ/token at peak bandwidth)
   - `sustained_high_performance`
-  - `burst` (maximum clocks, disables DCVS; may thermal-throttle on sustained workloads)
-  - `adaptive` (`burst`, but with the core and HMX clocks lowered while decoding one token at a time. The bus stays at its
-    maximum clock, so decode, which is limited by memory bandwidth, uses less energy per token for a small loss of
-    speed. Prompt processing and batches of 2 or more tokens run at full clock)
+  - `burst` (default: full MAX prefill; memory-bound decode at MAX bus + NOM_PLUS core + HMX power-gating)
+  - `adaptive` (full MAX prefill; memory-bound decode at non-overdrive `TURBO_PLUS` bus + SVS2 core + HMX power-gating)
   - `capped` (low fixed clocks for the NPU and the bus, for devices with a small sustained power budget. Decoding one
     token at a time gets a faster bus than prompt processing, because it needs the bandwidth and uses less NPU power.
     The clocks were chosen on SM8975. The mode limits the clocks, not the power in watts, so check the power on other
     devices. Other users of the bus, such as a busy CPU, can still raise its clock)
   - `capped_low` (like `capped`, one step lower)
-  - `default` (currently aliases to `burst`)
+  - `burst_pinned` (legacy pinned maximum core/HMX/bus clocks across all phases for raw ceiling comparison)
+  - `default` (aliases to `burst`)
 
   Unknown values are logged as a warning and fall back to `burst`.
 

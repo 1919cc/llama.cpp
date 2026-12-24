@@ -120,7 +120,8 @@ static const std::pair<const char *, int> htp_power_mode_names[] = {
     { "adaptive",                   HTP_POWER_MODE_ADAPTIVE },
     { "capped",                     HTP_POWER_MODE_CAPPED },
     { "capped_low",                 HTP_POWER_MODE_CAPPED_LOW },
-    { "default",                    HTP_POWER_MODE_BURST }, // flip this to change the default mode
+    { "burst_pinned",               HTP_POWER_MODE_BURST_PINNED },
+    { "default",                    HTP_POWER_MODE_BURST },
 };
 
 static int htp_power_mode_from_str(const char * s) {
@@ -145,13 +146,49 @@ static const char * htp_power_mode_to_str(int mode) {
     return "unknown";
 }
 
-static bool htp_power_mode_is_low_power(int mode) {
-    return mode == HTP_POWER_MODE_LOW_POWER_SAVER  ||
-           mode == HTP_POWER_MODE_POWER_SAVER      ||
-           mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
-           mode == HTP_POWER_MODE_CAPPED           ||
-           mode == HTP_POWER_MODE_CAPPED_LOW;
+static bool htp_power_mode_uses_block_wait(int mode) {
+    return mode != HTP_POWER_MODE_BURST &&
+           mode != HTP_POWER_MODE_HIGH_PERFORMANCE &&
+           mode != HTP_POWER_MODE_BURST_PINNED;
 }
+
+static uint32_t htp_vcorner_from_str(const char * s) {
+    if (!s || !s[0]) return HTP_VCORNER_DEFAULT;
+    static const std::pair<const char *, uint32_t> corners[] = {
+        { "svs2",       HTP_VCORNER_SVS2       },
+        { "svs",        HTP_VCORNER_SVS        },
+        { "svs_plus",   HTP_VCORNER_SVS_PLUS   },
+        { "nom",        HTP_VCORNER_NOM        },
+        { "nom_plus",   HTP_VCORNER_NOM_PLUS   },
+        { "turbo",      HTP_VCORNER_TURBO      },
+        { "turbo_plus", HTP_VCORNER_TURBO_PLUS },
+        { "turbo_l1",   HTP_VCORNER_TURBO_PLUS },
+        { "turbo_l2",   HTP_VCORNER_TURBO_L2   },
+        { "turbo_l3",   HTP_VCORNER_TURBO_L3   },
+        { "turbo_l4",   HTP_VCORNER_TURBO_L4   },
+        { "turbo_l5",   HTP_VCORNER_TURBO_L5   },
+        { "max",        HTP_VCORNER_MAX        },
+    };
+    for (const auto & e : corners) {
+#if defined(_MSC_VER)
+        if (_stricmp(s, e.first) == 0) return e.second;
+#else
+        if (strcasecmp(s, e.first) == 0) return e.second;
+#endif
+    }
+    return HTP_VCORNER_DEFAULT;
+}
+
+static uint32_t opt_decode_core          = HTP_VCORNER_DEFAULT;
+static uint32_t opt_decode_bus           = HTP_VCORNER_DEFAULT;
+static uint32_t opt_prefill_bus          = HTP_VCORNER_DEFAULT;
+static uint32_t opt_decode_prot_bus      = 0; // 0 = profile default, 1 = off, 2 = on
+static uint32_t opt_decode_ddr_perf      = 0; // 0 = profile default, 1 = off, 2 = on
+static uint32_t opt_hmx_gate             = 0; // 0 = profile default, 1 = off, 2 = on
+static uint32_t opt_bus_perf_mode        = 0; // 0 = high, 1 = low, 2 = high_d1, 3 = high_d2
+static uint32_t opt_core_perf_mode       = 0; // 0 = high, 1 = low
+static uint32_t opt_lpm_mode             = 0; // 0 = level1, 1 = level2 (apcr), 2 = enable_all
+static int      opt_mem_bound_max_tokens = 1;
 
 size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
@@ -178,7 +215,7 @@ int    opt_opbatch   = 2048; // max number of ops in a batch
 int    opt_opqueue   = 8;    // max number of pending batches
 int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = -1;   // -1 = predictive sleep-then-poll, 0 = block, 1 = spin, >1 = hybrid ms
-int    opt_host_uclamp = 1;  // hint host dispatch thread uclamp_min on Linux/Android so wakeups avoid low-freq cores
+int    opt_host_uclamp = -1; // -1 = phase-aware (boost on prefill, 0 on decode), 0 = off, 1 = 320, >1 = exact uclamp_min
 int    opt_auto_cap_prefill = 0; // cap compute clocks when cumulative prefill tokens >= N (0 = off)
 int    opt_clk_fd    = -1;   // optional live DSP clock telemetry file (GGML_HEXAGON_CLK_FILE)
 int    opt_opfusion  = 1;    // enable/disable op fusion
@@ -375,15 +412,16 @@ struct ggml_hexagon_session {
     std::unordered_map<uint64_t, cached_graph> cached_graphs;
     size_t                                     cached_n_nodes  = 0;
     uint64_t                                   cached_use_count = 0;
-    bool                                       mem_bound = false; // hint for HTP_POWER_MODE_ADAPTIVE
-    bool                                       cap_compute = false; // long-prefill capped clock hint
+    bool                                       mem_bound = false; // hint for phase-aware decode clocks
+    bool                                       cap_compute = false; // sustained long-prefill thermal guard hint
     int64_t                                    prefill_tokens_acc = 0;
+    int64_t                                    last_prefill_us = 0;
     uint64_t                                   ema_decode_us = 0;
     uint64_t                                   ema_prefill_us = 0;
     uint32_t                                   ema_decode_n_ops = 0;
     uint32_t                                   ema_prefill_n_ops = 0;
     std::deque<uint32_t>                       pending_batch_n_ops;
-    bool                                       host_uclamp_applied = false;
+    int32_t                                    host_uclamp_val = -1;
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -1533,6 +1571,7 @@ struct ggml_hexagon_opbatch {
     size_t       b_vmem_max;
 
     bool         last_op_fusable;
+    bool         has_hmx_op;
 
     void reset() {
         n_bufs = 0;
@@ -1545,6 +1584,7 @@ struct ggml_hexagon_opbatch {
             buf_cache_gen = 1;
         }
         last_op_fusable = false;
+        has_hmx_op      = false;
 
         t_map.clear();
     }
@@ -1779,8 +1819,50 @@ struct ggml_hexagon_opbatch {
         return true;
     }
 
+    static bool opnode_uses_hmx(const htp_opnode & node) {
+        switch (node.opcode) {
+            case HTP_OP_MUL_MAT:
+            case HTP_OP_MUL_MAT_ADD:
+            case HTP_OP_MUL_MAT_ID:
+            case HTP_OP_MUL_MAT_NX:
+            case HTP_OP_MUL_MAT_ID_NX: {
+                const auto * kp = node.kparams<htp_mm_kernel_params>();
+                return htp_mm_kernel_is_hmx_w8a8(kp->kernel_type) || htp_mm_kernel_is_hmx_f16(kp->kernel_type);
+            }
+            case HTP_OP_MUL_MAT_NX_GLU:
+                return true;
+            case HTP_OP_FLASH_ATTN_EXT: {
+                const auto * kp = node.kparams<htp_fa_kernel_params>();
+                return kp->kernel_type == HTP_FA_KERNEL_HMX_F16 || kp->kernel_type == HTP_FA_KERNEL_HMX_W8A8;
+            }
+            case HTP_OP_SSM_SCAN: {
+                const auto * kp = node.kparams<htp_ssm_scan_kernel_params>();
+                return kp->kernel_type == HTP_SSM_SCAN_KERNEL_HMX;
+            }
+            case HTP_OP_GATED_DELTA_NET: {
+                const auto * kp = node.kparams<htp_gdn_kernel_params>();
+                return kp->kernel_type == HTP_GDN_KERNEL_HMX_CHUNKED;
+            }
+            case HTP_OP_LIGHTNING_INDEXER: {
+                const auto * kp = node.kparams<htp_lid_kernel_params>();
+                return kp->kernel_type == HTP_LID_KERNEL_HMX;
+            }
+            case HTP_OP_CONV_2D:
+            case HTP_OP_CONV_3D: {
+                const auto * kp = node.kparams<htp_conv2d_kernel_params>();
+                return kp->kernel_type == HTP_CONV2D_KERNEL_HMX_WINDOW || kp->kernel_type == HTP_CONV2D_KERNEL_HMX_TILED;
+            }
+            default:
+                return false;
+        }
+    }
+
     void sync_op_desc(unsigned int n, const htp_opnode & node) {
         htp_op_desc & o = h_ops[n];
+
+        if (opnode_uses_hmx(node)) {
+            has_hmx_op = true;
+        }
 
         memcpy(o.params,        node.params,        sizeof(o.params));
         memcpy(o.kernel_params, node.kernel_params, sizeof(o.kernel_params));
@@ -2100,25 +2182,43 @@ struct ggml_hex_sched_attr {
     uint32_t sched_util_max;
 };
 
-static void ggml_hex_apply_host_uclamp() {
-    if (!opt_host_uclamp) return;
+static void ggml_hex_apply_host_uclamp(uint32_t util_min) {
     struct ggml_hex_sched_attr attr {};
     attr.size = sizeof(attr);
     if (syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0) == 0) {
         attr.sched_flags |= 0x20ULL; // SCHED_FLAG_UTIL_CLAMP_MIN
-        attr.sched_util_min = 640;
+        attr.sched_util_min = util_min;
         (void) syscall(SYS_sched_setattr, 0, &attr, 0);
     }
 }
 #endif
 
-void ggml_hexagon_session::flush_pending(bool all) {
+static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess) {
 #if defined(__linux__) && defined(SYS_sched_setattr)
-    if (!this->host_uclamp_applied) {
-        this->host_uclamp_applied = true;
-        ggml_hex_apply_host_uclamp();
+    int32_t target = 0;
+    if (opt_host_uclamp < 0) {
+        // Phase-aware: boost host thread only on compute-bound prefill; release on decode to save CPU power
+        target = sess->mem_bound ? 0 : 512;
+    } else if (opt_host_uclamp == 1) {
+        target = 320;
+    } else if (opt_host_uclamp > 1) {
+        target = std::min(opt_host_uclamp, 1024);
     }
+    if (target == 0 && sess->host_uclamp_val <= 0) {
+        sess->host_uclamp_val = 0;
+        return;
+    }
+    if (sess->host_uclamp_val != target) {
+        sess->host_uclamp_val = target;
+        ggml_hex_apply_host_uclamp((uint32_t) target);
+    }
+#else
+    GGML_UNUSED(sess);
 #endif
+}
+
+void ggml_hexagon_session::flush_pending(bool all) {
+    ggml_hex_sync_host_uclamp(this);
     for (auto & sub : this->mdev.sessions) {
         sub->flush_pending(all);
         if (sub->last_error > HTP_STATUS_OK) {
@@ -2139,18 +2239,20 @@ void ggml_hexagon_session::flush_pending(bool all) {
         int err = 0;
 
         if (opt_oppoll < 0) {
-            // sleep for most of predicted DSP duration, then poll ~1 ms early to avoid FastRPC IRQ wakeup latency
+            // Only predictive-sleep-then-poll on short batches (< 15 ms) where IRQ wakeup latency matters;
+            // long decode tokens and prefill block directly to avoid CPU spin power.
             err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, 0);
             if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
                 const uint64_t pred_us  = this->mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
                 const uint32_t ema_nops = this->mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
-                // Only predictive-sleep when this batch size matches the EMA batch size; avoid sleeping on tiny split batches.
                 const bool size_match = (pend_ops >= 32 && ema_nops > 0 &&
                                          pend_ops * 2 >= ema_nops && pend_ops <= ema_nops * 2);
-                if (size_match && pred_us > 1500) {
-                    uint64_t margin_us = pred_us / 10;
-                    if (margin_us < 900)  margin_us = 900;
-                    if (margin_us > 2000) margin_us = 2000;
+                const bool do_pred_poll = (size_match && pred_us > 1500 && pred_us < 15000);
+                int64_t poll_end_us = 0;
+                if (do_pred_poll) {
+                    uint64_t margin_us = pred_us / 32;
+                    if (margin_us < 200) margin_us = 200;
+                    if (margin_us > 400) margin_us = 400;
                     const uint64_t sleep_us = pred_us - margin_us;
 #ifndef _WIN32
                     struct timespec req_ts;
@@ -2160,10 +2262,10 @@ void ggml_hexagon_session::flush_pending(bool all) {
 #else
                     std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
 #endif
+                    poll_end_us = ggml_time_us() + (int64_t) (margin_us + 400);
                 }
-                const int64_t poll_end_us = ggml_time_us() + ((size_match && pred_us > 0) ? 3500LL : (pend_ops < 32 ? 500LL : 2000LL));
                 for (;;) {
-                    const uint32_t timeo = (ggml_time_us() < poll_end_us) ? 0 : DSPQUEUE_TIMEOUT;
+                    const uint32_t timeo = (do_pred_poll && ggml_time_us() < poll_end_us) ? 0 : DSPQUEUE_TIMEOUT;
                     err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
                     if (err != AEE_EEXPIRED && err != AEE_EWOULDBLOCK) {
                         break;
@@ -2268,7 +2370,21 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     const uint64_t seq = ++this->batch_req_seq;
 
-    req.flags = (this->mem_bound ? HTP_OPBATCH_MEM_BOUND : 0) | (this->cap_compute ? HTP_OPBATCH_CAPPED : 0);
+    req.flags = (this->mem_bound ? HTP_OPBATCH_MEM_BOUND : 0) |
+                (this->cap_compute ? HTP_OPBATCH_CAPPED : 0) |
+                (!op_batch->has_hmx_op ? HTP_OPBATCH_NO_HMX : 0);
+
+    const uint32_t ov_core  = this->mem_bound ? opt_decode_core     : HTP_VCORNER_DEFAULT;
+    const uint32_t ov_bus   = this->mem_bound ? opt_decode_bus      : opt_prefill_bus;
+    const uint32_t ov_prot  = this->mem_bound ? opt_decode_prot_bus : 0;
+    const uint32_t ov_ddr   = this->mem_bound ? opt_decode_ddr_perf : 0;
+    const uint32_t ov_bperf = this->mem_bound ? opt_bus_perf_mode   : 0;
+    const uint32_t ov_cperf = this->mem_bound ? opt_core_perf_mode  : 0;
+    const uint32_t packed_ovr = HTP_CLK_OVR_PACK(ov_core, ov_bus, ov_prot, ov_ddr, opt_hmx_gate, ov_bperf, ov_cperf, opt_lpm_mode);
+    if (packed_ovr != 0) {
+        req.flags       |= HTP_OPBATCH_CLK_OVR;
+        req.clk_override = packed_ovr;
+    }
 
     op_batch->update_mdev_group(this->mdev.idx);
 
@@ -2284,7 +2400,8 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
         htp_opbatch_req sub_req {};
         dspqueue_buffer sub_dbuf{};
 
-        sub_req.flags = req.flags;
+        sub_req.flags        = req.flags;
+        sub_req.clk_override = req.clk_override;
 
         sub->batch_req_seq = seq;
         op_batch->update_mdev_group(sub->mdev.idx);
@@ -3170,19 +3287,26 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     }
     it->second.last_use = ++sess->cached_use_count;
 
-    // The weights are read once per graph, so decoding a single token waits for DDR. Larger batches are limited by compute
-    // and keep the full clocks.
-    // Graphs without weight matmuls (scheduler splits) keep the hint of the graph before them.
+    // Single-token (or tiny-batch) graphs are DDR-bandwidth bound; larger batches are compute bound.
+    // Graphs without weight matmuls (scheduler splits) keep the previous hint.
     if (it->second.n_tokens > 0) {
-        sess->mem_bound = it->second.n_tokens == 1;
+        sess->mem_bound = it->second.n_tokens <= opt_mem_bound_max_tokens;
         if (sess->mem_bound) {
             sess->prefill_tokens_acc = 0;
-            sess->cap_compute = false;
+            sess->last_prefill_us    = 0;
+            sess->cap_compute        = false;
         } else {
+            const int64_t now_us = ggml_time_us();
+            // Reset accumulated prefill count across separate prompts separated by an idle gap
+            if (sess->last_prefill_us > 0 && (now_us - sess->last_prefill_us) > 500000LL) {
+                sess->prefill_tokens_acc = 0;
+            }
+            sess->last_prefill_us     = now_us;
             sess->prefill_tokens_acc += it->second.n_tokens;
-            sess->cap_compute = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
+            sess->cap_compute         = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
         }
     }
+    ggml_hex_sync_host_uclamp(sess);
 
     // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
     // Serialized batch caching breaks down on multi-split graphs and complicates buffer lifetime.
@@ -4240,6 +4364,16 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_uclamp   = getenv("GGML_HEXAGON_HOST_UCLAMP");
     const char * str_auto_cap = getenv("GGML_HEXAGON_AUTO_CAP_PREFILL");
     const char * str_clk_file = getenv("GGML_HEXAGON_CLK_FILE");
+    const char * str_dec_core = getenv("GGML_HEXAGON_DECODE_CORE");
+    const char * str_dec_bus  = getenv("GGML_HEXAGON_DECODE_BUS");
+    const char * str_pre_bus  = getenv("GGML_HEXAGON_PREFILL_BUS");
+    const char * str_dec_prot = getenv("GGML_HEXAGON_DECODE_PROT_BUS");
+    const char * str_dec_ddrp = getenv("GGML_HEXAGON_DECODE_DDR_PERF");
+    const char * str_hmx_gate = getenv("GGML_HEXAGON_HMX_GATE");
+    const char * str_bus_perf = getenv("GGML_HEXAGON_BUS_PERF_MODE");
+    const char * str_cor_perf = getenv("GGML_HEXAGON_CORE_PERF_MODE");
+    const char * str_lpm_mode = getenv("GGML_HEXAGON_LPM");
+    const char * str_mb_maxt  = getenv("GGML_HEXAGON_MEM_BOUND_MAX_TOKENS");
 
     // Init Arch first since it affects other defaults
     int hw_arch = 0;
@@ -4289,17 +4423,50 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         }
     }
 
-    const bool low_power_mode = htp_power_mode_is_low_power(opt_power_mode);
+    const bool block_wait_mode = htp_power_mode_uses_block_wait(opt_power_mode);
 
     opt_opfilter  = str_opfilter ? new std::regex(str_opfilter, RE_ICASE) : NULL;
     opt_verbose   = str_verbose  ? atoi(str_verbose)                      : 0;
     opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
-    // Low-power and capped modes avoid host spin-poll and uclamp big-core boost by default to save CPU power.
-    opt_oppoll      = str_oppoll ? atoi(str_oppoll) : ((low_power_mode || !htpdrv_has_read_noblock()) ? 0 : -1);
-    opt_host_uclamp = str_uclamp ? atoi(str_uclamp) : (low_power_mode ? 0 : opt_host_uclamp);
+    // Avoid host spin-poll and big-core uclamp boost in adaptive/balanced/low-power modes to save CPU power.
+    opt_oppoll      = str_oppoll ? atoi(str_oppoll) : ((block_wait_mode || !htpdrv_has_read_noblock()) ? 0 : -1);
+    opt_host_uclamp = str_uclamp ? atoi(str_uclamp) :
+        (opt_power_mode == HTP_POWER_MODE_BURST_PINNED ? 1 :
+         (opt_power_mode == HTP_POWER_MODE_BURST || opt_power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE ||
+          opt_power_mode == HTP_POWER_MODE_ADAPTIVE ? -1 : 0));
     opt_auto_cap_prefill = str_auto_cap ? atoi(str_auto_cap)              : opt_auto_cap_prefill;
+    opt_decode_core = htp_vcorner_from_str(str_dec_core);
+    opt_decode_bus  = htp_vcorner_from_str(str_dec_bus);
+    opt_prefill_bus = htp_vcorner_from_str(str_pre_bus);
+    if (str_dec_prot) opt_decode_prot_bus = (atoi(str_dec_prot) != 0) ? 2u : 1u;
+    if (str_dec_ddrp) opt_decode_ddr_perf = (atoi(str_dec_ddrp) != 0) ? 2u : 1u;
+    if (str_hmx_gate) opt_hmx_gate        = (atoi(str_hmx_gate) != 0) ? 2u : 1u;
+    if (str_bus_perf) {
+#if defined(_MSC_VER)
+        if (_stricmp(str_bus_perf, "low") == 0) opt_bus_perf_mode = 1u;
+        else if (_stricmp(str_bus_perf, "d1") == 0) opt_bus_perf_mode = 2u;
+        else if (_stricmp(str_bus_perf, "d2") == 0) opt_bus_perf_mode = 3u;
+#else
+        if (strcasecmp(str_bus_perf, "low") == 0) opt_bus_perf_mode = 1u;
+        else if (strcasecmp(str_bus_perf, "d1") == 0) opt_bus_perf_mode = 2u;
+        else if (strcasecmp(str_bus_perf, "d2") == 0) opt_bus_perf_mode = 3u;
+#endif
+    }
+    if (str_cor_perf) {
+#if defined(_MSC_VER)
+        if (_stricmp(str_cor_perf, "low") == 0) opt_core_perf_mode = 1u;
+#else
+        if (strcasecmp(str_cor_perf, "low") == 0) opt_core_perf_mode = 1u;
+#endif
+    }
+    if (str_lpm_mode) {
+        int lm = atoi(str_lpm_mode);
+        if (lm == 2) opt_lpm_mode = 1u;
+        else if (lm >= 3 || lm == 0) opt_lpm_mode = (lm == 0) ? 2u : 1u;
+    }
+    if (str_mb_maxt && atoi(str_mb_maxt) >= 1) opt_mem_bound_max_tokens = atoi(str_mb_maxt);
 #ifndef _WIN32
     if (str_clk_file && str_clk_file[0] != '\0') {
         opt_clk_fd = open(str_clk_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

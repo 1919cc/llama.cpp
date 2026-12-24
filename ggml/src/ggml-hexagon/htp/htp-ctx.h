@@ -87,10 +87,24 @@ struct htp_context {
     int                    thread_prio;
 
     bool                   hmx_enabled;
+    bool                   hmx_powered;    // current HMX power state, managed by power_up/down/set_batch_clocks
     bool                   etm;
     uint32_t               power_mode;
-    bool                   clk_mem_bound;  // current clock vote, see set_batch_clocks()
-    bool                   clk_capped;     // long-prefill capped clock override, see set_batch_clocks()
+    uint32_t               clk_core_min;   // last voted DCVS_v3 / HMX corners to avoid redundant HAP calls
+    uint32_t               clk_core_max;
+    uint32_t               clk_core_tgt;
+    uint32_t               clk_bus_min;
+    uint32_t               clk_bus_max;
+    uint32_t               clk_bus_tgt;
+    uint32_t               clk_hmx_min;
+    uint32_t               clk_hmx_max;
+    uint32_t               clk_hmx_tgt;
+    uint32_t               clk_hmx_perf;
+    uint32_t               clk_bus_perf;
+    uint32_t               clk_core_perf;
+    uint8_t                clk_prot_bus;
+    uint8_t                clk_ddr_perf;
+    uint8_t                clk_sleep_dis;
     uint32_t               profiler;
 
     uint8_t *              vtcm_base;

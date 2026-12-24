@@ -372,9 +372,22 @@ static void htp_main_thread(void * context);
 static void htp_packet_callback(dspqueue_t queue, int error, void * context);
 static void htp_error_callback(dspqueue_t queue, int error, void * context);
 
-// BURST, ADAPTIVE and the CAPPED modes pin the corners and disable DCVS. BURST pins all corners to MAX.
-// The other modes leave DCVS enabled. All modes keep the HTP awake while there is work, see power_down().
-// Corner constants are from HAP_power.h (HAP_dcvs_voltage_corner_t / HAP_dcvs_exp_vcorner_t).
+// Verify portable HTP_VCORNER_* IDs in htp-ops.h match HAP_dcvs_voltage_corner_t
+_Static_assert(HTP_VCORNER_SVS2       == HAP_DCVS_VCORNER_SVS2,       "vcorner mismatch");
+_Static_assert(HTP_VCORNER_SVS        == HAP_DCVS_VCORNER_SVS,        "vcorner mismatch");
+_Static_assert(HTP_VCORNER_SVS_PLUS   == HAP_DCVS_VCORNER_SVS_PLUS,   "vcorner mismatch");
+_Static_assert(HTP_VCORNER_NOM        == HAP_DCVS_VCORNER_NOM,        "vcorner mismatch");
+_Static_assert(HTP_VCORNER_NOM_PLUS   == HAP_DCVS_VCORNER_NOM_PLUS,   "vcorner mismatch");
+_Static_assert(HTP_VCORNER_TURBO      == HAP_DCVS_VCORNER_TURBO,      "vcorner mismatch");
+_Static_assert(HTP_VCORNER_TURBO_PLUS == HAP_DCVS_VCORNER_TURBO_PLUS, "vcorner mismatch");
+_Static_assert(HTP_VCORNER_TURBO_L2   == HAP_DCVS_VCORNER_TURBO_L2,   "vcorner mismatch");
+_Static_assert(HTP_VCORNER_TURBO_L3   == HAP_DCVS_VCORNER_TURBO_L3,   "vcorner mismatch");
+_Static_assert(HTP_VCORNER_TURBO_L4   == HAP_DCVS_VCORNER_TURBO_L4,   "vcorner mismatch");
+_Static_assert(HTP_VCORNER_TURBO_L5   == HAP_DCVS_VCORNER_TURBO_L5,   "vcorner mismatch");
+_Static_assert(HTP_VCORNER_MAX        == HAP_DCVS_VCORNER_MAX,        "vcorner mismatch");
+
+// BURST, ADAPTIVE, CAPPED and BURST_PINNED pin corners and disable DCVS.
+// Other modes leave DCVS enabled. All modes decouple compute-bound prefill vs memory-bound decode.
 struct htp_power_profile {
     boolean  dcvs_enable;
     uint32_t bus_min_corner;
@@ -383,30 +396,34 @@ struct htp_power_profile {
     uint32_t core_min_corner;
     uint32_t core_max_corner;
     uint32_t core_target_corner;
-    boolean  sleep_disable;
+    uint8_t  sleep_disable;     // HAP_DCVS_LPM_LEVEL1..3 or ENABLE_ALL
+    uint8_t  protected_bus;     // 1 allows bus corners above TURBO_PLUS
+    uint8_t  ddr_perf;          // 1 enables HAP_set_ddr_perf_mode
     uint32_t hmx_min_corner;    // only used when __HVX_ARCH__ >= 75
     uint32_t hmx_max_corner;
     uint32_t hmx_target_corner;
     uint32_t hmx_perf_mode;
 };
 
-#define HTP_POWER_PROFILE_ENTRY(min_c, max_c, hmx_c) \
+#define HTP_POWER_PROFILE_ENTRY(bus_min, bus_max, core_min, core_max, hmx_c) \
     { \
         .dcvs_enable        = TRUE, \
-        .bus_min_corner     = (min_c), \
-        .bus_max_corner     = (max_c), \
-        .bus_target_corner  = (max_c), \
-        .core_min_corner    = (min_c), \
-        .core_max_corner    = (max_c), \
-        .core_target_corner = (max_c), \
-        .sleep_disable      = TRUE, \
+        .bus_min_corner     = (bus_min), \
+        .bus_max_corner     = (bus_max), \
+        .bus_target_corner  = (bus_max), \
+        .core_min_corner    = (core_min), \
+        .core_max_corner    = (core_max), \
+        .core_target_corner = (core_max), \
+        .sleep_disable      = HAP_DCVS_LPM_LEVEL1, \
+        .protected_bus      = 0, \
+        .ddr_perf           = 0, \
         .hmx_min_corner     = (hmx_c), \
         .hmx_max_corner     = (hmx_c), \
         .hmx_target_corner  = (hmx_c), \
         .hmx_perf_mode      = HAP_CLK_PERF_HIGH, \
     }
 
-#define HTP_POWER_PROFILE_FIXED(bus_c, core_c, hmx_c) \
+#define HTP_POWER_PROFILE_FIXED(bus_c, core_c, hmx_c, prot, dperf) \
     { \
         .dcvs_enable        = FALSE, \
         .bus_min_corner     = (bus_c), \
@@ -415,7 +432,9 @@ struct htp_power_profile {
         .core_min_corner    = (core_c), \
         .core_max_corner    = (core_c), \
         .core_target_corner = (core_c), \
-        .sleep_disable      = TRUE, \
+        .sleep_disable      = HAP_DCVS_LPM_LEVEL1, \
+        .protected_bus      = (prot), \
+        .ddr_perf           = (dperf), \
         .hmx_min_corner     = (hmx_c), \
         .hmx_max_corner     = (hmx_c), \
         .hmx_target_corner  = (hmx_c), \
@@ -424,40 +443,30 @@ struct htp_power_profile {
 
 static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] = {
     [HTP_POWER_MODE_LOW_POWER_SAVER] =
-        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS2, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_EXP_VCORNER_MIN_SVS),
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS2, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_EXP_VCORNER_MIN_SVS),
     [HTP_POWER_MODE_POWER_SAVER] =
-        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
     [HTP_POWER_MODE_HIGH_POWER_SAVER] =
-        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
     [HTP_POWER_MODE_LOW_BALANCED] =
-        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_EXP_VCORNER_NOM),
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_EXP_VCORNER_NOM),
     [HTP_POWER_MODE_BALANCED] =
-        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO, HAP_DCVS_EXP_VCORNER_NOM_L1),
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO, HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO, HAP_DCVS_EXP_VCORNER_NOM_L1),
     [HTP_POWER_MODE_HIGH_PERFORMANCE] =
-        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_TURBO, HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_EXP_VCORNER_TUR_L2),
+        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_MAX, HAP_DCVS_VCORNER_MAX, HAP_DCVS_EXP_VCORNER_MAX, 1, 1),
     [HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE] =
-        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_EXP_VCORNER_TUR_L2),
-    [HTP_POWER_MODE_BURST] = {
-        .dcvs_enable        = FALSE,
-        .bus_min_corner     = HAP_DCVS_VCORNER_MAX,
-        .bus_max_corner     = HAP_DCVS_VCORNER_MAX,
-        .bus_target_corner  = HAP_DCVS_VCORNER_MAX,
-        .core_min_corner    = HAP_DCVS_VCORNER_MAX,
-        .core_max_corner    = HAP_DCVS_VCORNER_MAX,
-        .core_target_corner = HAP_DCVS_VCORNER_MAX,
-        .sleep_disable      = TRUE,
-        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_MAX,
-        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_MAX,
-        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
-        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
-    },
-    // clocks for compute-bound opbatches, see htp_mem_bound_clocks for the others
+        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO, HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_EXP_VCORNER_TUR_L2),
+    // Prefill keeps MAX bus/core/HMX with ddr_perf=1 for peak TTFT and lowest prefill mJ/token
+    [HTP_POWER_MODE_BURST] =
+        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_MAX, HAP_DCVS_VCORNER_MAX, HAP_DCVS_EXP_VCORNER_MAX, 1, 1),
     [HTP_POWER_MODE_ADAPTIVE] =
-        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_MAX, HAP_DCVS_VCORNER_MAX, HAP_DCVS_EXP_VCORNER_MAX),
+        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_MAX, HAP_DCVS_VCORNER_MAX, HAP_DCVS_EXP_VCORNER_MAX, 1, 1),
     [HTP_POWER_MODE_CAPPED] =
-        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_SVS, HAP_DCVS_EXP_VCORNER_SVS),
+        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_SVS, HAP_DCVS_EXP_VCORNER_SVS, 0, 0),
     [HTP_POWER_MODE_CAPPED_LOW] =
-        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_EXP_VCORNER_LOW_SVS),
+        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_EXP_VCORNER_LOW_SVS, 0, 0),
+    [HTP_POWER_MODE_BURST_PINNED] =
+        HTP_POWER_PROFILE_FIXED(HAP_DCVS_VCORNER_MAX, HAP_DCVS_VCORNER_MAX, HAP_DCVS_EXP_VCORNER_MAX, 1, 1),
 };
 
 #undef HTP_POWER_PROFILE_ENTRY
@@ -467,14 +476,35 @@ struct htp_clocks {
     uint32_t bus;
     uint32_t core;
     uint32_t hmx;
+    uint8_t  protected_bus;
+    uint8_t  ddr_perf;
+    uint8_t  hmx_gate; // 1 allows powering off HMX on pure-HVX batches
 };
 
-// Clocks for memory-bound opbatches. Modes without an entry keep the clocks of their profile.
-// These opbatches wait for DDR: a slower core costs little throughput, a slower bus costs it almost one for one.
+// Memory-bound decode clocks: drop core/HMX corners to avoid NSP rail pinning while preserving mode bus target.
+// BURST_PINNED has core == 0 and keeps MAX clocks in all phases.
 static const struct htp_clocks htp_mem_bound_clocks[HTP_POWER_MODE_COUNT] = {
-    [HTP_POWER_MODE_ADAPTIVE]   = { HAP_DCVS_VCORNER_MAX,   HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS_L1  },
-    [HTP_POWER_MODE_CAPPED]     = { HAP_DCVS_VCORNER_TURBO, HAP_DCVS_VCORNER_SVS,      HAP_DCVS_EXP_VCORNER_SVS     },
-    [HTP_POWER_MODE_CAPPED_LOW] = { HAP_DCVS_VCORNER_NOM,   HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_LOW_SVS },
+    [HTP_POWER_MODE_LOW_POWER_SAVER]            = { HAP_DCVS_VCORNER_SVS2,       HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 0, 1 },
+    [HTP_POWER_MODE_POWER_SAVER]                = { HAP_DCVS_VCORNER_SVS_PLUS,   HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 0, 1 },
+    [HTP_POWER_MODE_HIGH_POWER_SAVER]           = { HAP_DCVS_VCORNER_NOM,        HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 0, 1 },
+    [HTP_POWER_MODE_LOW_BALANCED]               = { HAP_DCVS_VCORNER_NOM_PLUS,   HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 0, 1 },
+    [HTP_POWER_MODE_BALANCED]                   = { HAP_DCVS_VCORNER_TURBO,      HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 0, 1 },
+    [HTP_POWER_MODE_HIGH_PERFORMANCE]           = { HAP_DCVS_VCORNER_MAX,        HAP_DCVS_VCORNER_NOM,      HAP_DCVS_EXP_VCORNER_MIN_SVS, 1, 1, 1 },
+    [HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE] = { HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_VCORNER_SVS,      HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 1, 1 },
+    [HTP_POWER_MODE_BURST]                      = { HAP_DCVS_VCORNER_MAX,        HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_EXP_VCORNER_MIN_SVS, 1, 1, 1 },
+    [HTP_POWER_MODE_ADAPTIVE]                   = { HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 1, 1 },
+    [HTP_POWER_MODE_CAPPED]                     = { HAP_DCVS_VCORNER_TURBO,      HAP_DCVS_VCORNER_SVS,      HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 0, 1 },
+    [HTP_POWER_MODE_CAPPED_LOW]                 = { HAP_DCVS_VCORNER_NOM,        HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_EXP_VCORNER_MIN_SVS, 0, 0, 1 },
+};
+
+// Smooth thermal-guard step-down for sustained long prefill (HTP_OPBATCH_CAPPED)
+static const struct htp_clocks htp_prefill_cap_clocks = {
+    .bus           = HAP_DCVS_VCORNER_TURBO,
+    .core          = HAP_DCVS_VCORNER_NOM_PLUS,
+    .hmx           = HAP_DCVS_EXP_VCORNER_NOM_L1,
+    .protected_bus = 0,
+    .ddr_perf      = 0,
+    .hmx_gate      = 0,
 };
 
 // Vote for the clocks of the power mode, and power on HVX and HMX
@@ -499,10 +529,8 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     request.dcvs_v3.set_sleep_disable         = TRUE;
     request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
 #if (__HEXAGON_ARCH__ >= 79)
-    HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
-    if (power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE) {
-        HAP_set_ddr_perf_mode(&request, 1);
-    }
+    HAP_set_dcvs_v3_protected_bus_corners(&request, pwr->protected_bus);
+    HAP_set_ddr_perf_mode(&request, pwr->ddr_perf);
 #endif
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to set the clocks : 0x%08x", (unsigned) err);
@@ -537,8 +565,22 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     }
 
     ctx->power_mode    = power_mode;
-    ctx->clk_mem_bound = false;
-    ctx->clk_capped    = false;
+    ctx->hmx_powered   = true;
+    ctx->clk_core_min  = pwr->core_min_corner;
+    ctx->clk_core_max  = pwr->core_max_corner;
+    ctx->clk_core_tgt  = pwr->core_target_corner;
+    ctx->clk_bus_min   = pwr->bus_min_corner;
+    ctx->clk_bus_max   = pwr->bus_max_corner;
+    ctx->clk_bus_tgt   = pwr->bus_target_corner;
+    ctx->clk_hmx_min   = pwr->hmx_min_corner;
+    ctx->clk_hmx_max   = pwr->hmx_max_corner;
+    ctx->clk_hmx_tgt   = pwr->hmx_target_corner;
+    ctx->clk_hmx_perf  = pwr->hmx_perf_mode;
+    ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_HIGH;
+    ctx->clk_core_perf = HAP_DCVS_CLK_PERF_HIGH;
+    ctx->clk_prot_bus  = pwr->protected_bus;
+    ctx->clk_ddr_perf  = pwr->ddr_perf;
+    ctx->clk_sleep_dis = pwr->sleep_disable;
     return AEE_SUCCESS;
 }
 
@@ -547,17 +589,20 @@ static void power_down(struct htp_context * ctx) {
     HAP_power_request_t request;
     int err;
 
-    memset(&request, 0, sizeof(request));
+    if (ctx->hmx_powered) {
+        memset(&request, 0, sizeof(request));
 #if __HVX_ARCH__ >= 75
-    request.type             = HAP_power_set_HMX_v2;
-    request.hmx_v2.set_power = TRUE;
-    request.hmx_v2.power_up  = FALSE;
+        request.type             = HAP_power_set_HMX_v2;
+        request.hmx_v2.set_power = TRUE;
+        request.hmx_v2.power_up  = FALSE;
 #else
-    request.type         = HAP_power_set_HMX;
-    request.hmx.power_up = FALSE;
+        request.type         = HAP_power_set_HMX;
+        request.hmx.power_up = FALSE;
 #endif
-    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-        FARF(ERROR, "failed to power off HMX : 0x%08x", (unsigned) err);
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            FARF(ERROR, "failed to power off HMX : 0x%08x", (unsigned) err);
+        }
+        ctx->hmx_powered = false;
     }
 
     memset(&request, 0, sizeof(request));
@@ -577,63 +622,170 @@ static void power_down(struct htp_context * ctx) {
     }
 }
 
-static void set_batch_clocks(struct htp_context * ctx, bool mem_bound, bool cap_compute) {
+static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint32_t clk_ovr) {
     const struct htp_power_profile * pwr = &htp_power_profiles[ctx->power_mode];
     const struct htp_clocks        * mbc = &htp_mem_bound_clocks[ctx->power_mode];
-    const struct htp_power_profile * cap = &htp_power_profiles[HTP_POWER_MODE_CAPPED];
+
+    const bool mem_bound   = (req_flags & HTP_OPBATCH_MEM_BOUND) != 0;
+    const bool cap_compute = (req_flags & HTP_OPBATCH_CAPPED) != 0;
+    const bool no_hmx      = (req_flags & HTP_OPBATCH_NO_HMX) != 0;
+    const bool has_ovr     = (req_flags & HTP_OPBATCH_CLK_OVR) != 0;
 
     const bool use_cap = cap_compute && !mem_bound &&
                          (ctx->power_mode == HTP_POWER_MODE_BURST || ctx->power_mode == HTP_POWER_MODE_ADAPTIVE ||
-                          ctx->power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE || ctx->power_mode == HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE);
+                          ctx->power_mode == HTP_POWER_MODE_BURST_PINNED ||
+                          ctx->power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE ||
+                          ctx->power_mode == HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE);
     const bool use_mb  = mem_bound && (mbc->core != 0);
 
-    if (ctx->clk_mem_bound == use_mb && ctx->clk_capped == use_cap) {
+    uint32_t core_min = use_cap ? htp_prefill_cap_clocks.core : (use_mb ? mbc->core : pwr->core_min_corner);
+    uint32_t core_max = use_cap ? htp_prefill_cap_clocks.core : (use_mb ? mbc->core : pwr->core_max_corner);
+    uint32_t core_tgt = use_cap ? htp_prefill_cap_clocks.core : (use_mb ? mbc->core : pwr->core_target_corner);
+    uint32_t bus_min  = use_cap ? htp_prefill_cap_clocks.bus  : (use_mb ? mbc->bus  : pwr->bus_min_corner);
+    uint32_t bus_max  = use_cap ? htp_prefill_cap_clocks.bus  : (use_mb ? mbc->bus  : pwr->bus_max_corner);
+    uint32_t bus_tgt  = use_cap ? htp_prefill_cap_clocks.bus  : (use_mb ? mbc->bus  : pwr->bus_target_corner);
+    uint32_t hmx_min  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_min_corner);
+    uint32_t hmx_max  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_max_corner);
+    uint32_t hmx_tgt  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_target_corner);
+    uint32_t hmx_perf = pwr->hmx_perf_mode;
+    uint8_t  prot_bus = use_cap ? htp_prefill_cap_clocks.protected_bus : (use_mb ? mbc->protected_bus : pwr->protected_bus);
+    uint8_t  ddr_perf = use_cap ? htp_prefill_cap_clocks.ddr_perf      : (use_mb ? mbc->ddr_perf      : pwr->ddr_perf);
+    uint8_t  hmx_gate = use_mb ? mbc->hmx_gate : 0;
+    uint32_t bus_perf = HAP_DCVS_CLK_PERF_HIGH;
+    uint32_t core_perf = HAP_DCVS_CLK_PERF_HIGH;
+    uint8_t  sleep_dis = pwr->sleep_disable;
+
+    if (has_ovr) {
+        const uint32_t ov_core  = HTP_CLK_OVR_CORE(clk_ovr);
+        const uint32_t ov_bus   = HTP_CLK_OVR_BUS(clk_ovr);
+        const uint32_t ov_prot  = HTP_CLK_OVR_PROT(clk_ovr);
+        const uint32_t ov_ddr   = HTP_CLK_OVR_DDR_PERF(clk_ovr);
+        const uint32_t ov_hgate = HTP_CLK_OVR_HMX_GATE(clk_ovr);
+        const uint32_t ov_bperf = HTP_CLK_OVR_BUS_PERF(clk_ovr);
+        const uint32_t ov_cperf = HTP_CLK_OVR_CORE_PERF(clk_ovr);
+        const uint32_t ov_lpm   = HTP_CLK_OVR_LPM(clk_ovr);
+
+        if (ov_core != HTP_VCORNER_DEFAULT) {
+            core_min = core_max = core_tgt = ov_core;
+        }
+        if (ov_bus != HTP_VCORNER_DEFAULT) {
+            bus_min = bus_max = bus_tgt = ov_bus;
+            prot_bus = (ov_bus > HAP_DCVS_VCORNER_TURBO_PLUS) ? 1 : 0;
+            if (!mem_bound) {
+                ddr_perf = prot_bus;
+            }
+        }
+        if (ov_prot == 1) prot_bus = 0;
+        else if (ov_prot == 2) prot_bus = 1;
+
+        if (ov_ddr == 1) ddr_perf = 0;
+        else if (ov_ddr == 2) ddr_perf = 1;
+
+        if (ov_hgate == 1) hmx_gate = 0;
+        else if (ov_hgate == 2) hmx_gate = 1;
+
+        if (ov_bperf == 1) bus_perf = HAP_DCVS_CLK_PERF_LOW;
+        else if (ov_bperf == 2) bus_perf = HAP_DCVS_CLK_PERF_HIGH_D1;
+        else if (ov_bperf == 3) bus_perf = HAP_DCVS_CLK_PERF_HIGH_D2;
+
+        if (ov_cperf == 1) core_perf = HAP_DCVS_CLK_PERF_LOW;
+
+        if (ov_lpm == 1) sleep_dis = HAP_DCVS_LPM_LEVEL2;
+        else if (ov_lpm == 2) sleep_dis = HAP_DCVS_LPM_ENABLE_ALL;
+    }
+
+    const bool want_hmx_power = !(no_hmx && hmx_gate != 0);
+    if (no_hmx && use_mb) {
+        hmx_min = hmx_max = hmx_tgt = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+        hmx_perf = HAP_CLK_PERF_LOW;
+    }
+
+    const bool dcvs_changed =
+        ctx->clk_core_min  != core_min  || ctx->clk_core_max  != core_max  || ctx->clk_core_tgt  != core_tgt  ||
+        ctx->clk_bus_min   != bus_min   || ctx->clk_bus_max   != bus_max   || ctx->clk_bus_tgt   != bus_tgt   ||
+        ctx->clk_prot_bus  != prot_bus  || ctx->clk_ddr_perf  != ddr_perf  ||
+        ctx->clk_bus_perf  != bus_perf  || ctx->clk_core_perf != core_perf ||
+        ctx->clk_sleep_dis != sleep_dis;
+
+    const bool hmx_pwr_changed = (ctx->hmx_powered != want_hmx_power);
+    const bool hmx_clk_changed =
+        ctx->clk_hmx_min != hmx_min || ctx->clk_hmx_max != hmx_max ||
+        ctx->clk_hmx_tgt != hmx_tgt || ctx->clk_hmx_perf != hmx_perf;
+
+    if (!dcvs_changed && !hmx_pwr_changed && !hmx_clk_changed) {
         return;
     }
-    ctx->clk_mem_bound = use_mb;
-    ctx->clk_capped    = use_cap;
-
-    const uint32_t core_min = use_cap ? cap->core_min_corner    : (use_mb ? mbc->core : pwr->core_min_corner);
-    const uint32_t core_max = use_cap ? cap->core_max_corner    : (use_mb ? mbc->core : pwr->core_max_corner);
-    const uint32_t core_tgt = use_cap ? cap->core_target_corner : (use_mb ? mbc->core : pwr->core_target_corner);
-    const uint32_t bus_min  = use_cap ? cap->bus_min_corner     : (use_mb ? mbc->bus  : pwr->bus_min_corner);
-    const uint32_t bus_max  = use_cap ? cap->bus_max_corner     : (use_mb ? mbc->bus  : pwr->bus_max_corner);
-    const uint32_t bus_tgt  = use_cap ? cap->bus_target_corner  : (use_mb ? mbc->bus  : pwr->bus_target_corner);
-    const uint32_t hmx_min  = use_cap ? cap->hmx_min_corner     : (use_mb ? mbc->hmx  : pwr->hmx_min_corner);
-    const uint32_t hmx_max  = use_cap ? cap->hmx_max_corner     : (use_mb ? mbc->hmx  : pwr->hmx_max_corner);
-    const uint32_t hmx_tgt  = use_cap ? cap->hmx_target_corner  : (use_mb ? mbc->hmx  : pwr->hmx_target_corner);
 
     HAP_power_request_t request;
     int err;
 
-    memset(&request, 0, sizeof(request));
-    request.type                              = HAP_power_set_DCVS_v3;
-    request.dcvs_v3.set_core_params           = TRUE;
-    request.dcvs_v3.core_params.min_corner    = core_min;
-    request.dcvs_v3.core_params.max_corner    = core_max;
-    request.dcvs_v3.core_params.target_corner = core_tgt;
-    request.dcvs_v3.set_bus_params            = TRUE;
-    request.dcvs_v3.bus_params.min_corner     = bus_min;
-    request.dcvs_v3.bus_params.max_corner     = bus_max;
-    request.dcvs_v3.bus_params.target_corner  = bus_tgt;
+    if (dcvs_changed) {
+        memset(&request, 0, sizeof(request));
+        request.type                              = HAP_power_set_DCVS_v3;
+        request.dcvs_v3.set_core_params           = TRUE;
+        request.dcvs_v3.core_params.min_corner    = core_min;
+        request.dcvs_v3.core_params.max_corner    = core_max;
+        request.dcvs_v3.core_params.target_corner = core_tgt;
+        request.dcvs_v3.set_bus_params            = TRUE;
+        request.dcvs_v3.bus_params.min_corner     = bus_min;
+        request.dcvs_v3.bus_params.max_corner     = bus_max;
+        request.dcvs_v3.bus_params.target_corner  = bus_tgt;
+        if (ctx->clk_sleep_dis != sleep_dis) {
+            request.dcvs_v3.set_sleep_disable = TRUE;
+            request.dcvs_v3.sleep_disable     = sleep_dis;
+        }
 #if (__HEXAGON_ARCH__ >= 79)
-    HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
-    HAP_set_ddr_perf_mode(&request, use_cap ? 0 : (ctx->power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE ? 1 : 0));
+        HAP_set_dcvs_v3_protected_bus_corners(&request, prot_bus);
+        HAP_set_ddr_perf_mode(&request, ddr_perf);
+        if (bus_perf != HAP_DCVS_CLK_PERF_HIGH || ctx->clk_bus_perf != HAP_DCVS_CLK_PERF_HIGH) {
+            HAP_set_dcvs_v3_bus_perf_mode(&request, (HAP_dcvs_clk_perf_mode_t) bus_perf);
+        }
+        if (core_perf != HAP_DCVS_CLK_PERF_HIGH || ctx->clk_core_perf != HAP_DCVS_CLK_PERF_HIGH) {
+            HAP_set_dcvs_v3_core_perf_mode(&request, (HAP_dcvs_clk_perf_mode_t) core_perf);
+        }
 #endif
-    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-        FARF(ERROR, "failed to set the core and bus clocks : 0x%08x", (unsigned) err);
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            FARF(ERROR, "failed to set the core and bus clocks : 0x%08x", (unsigned) err);
+        } else {
+            ctx->clk_core_min  = core_min;
+            ctx->clk_core_max  = core_max;
+            ctx->clk_core_tgt  = core_tgt;
+            ctx->clk_bus_min   = bus_min;
+            ctx->clk_bus_max   = bus_max;
+            ctx->clk_bus_tgt   = bus_tgt;
+            ctx->clk_prot_bus  = prot_bus;
+            ctx->clk_ddr_perf  = ddr_perf;
+            ctx->clk_bus_perf  = bus_perf;
+            ctx->clk_core_perf = core_perf;
+            ctx->clk_sleep_dis = sleep_dis;
+        }
     }
 
 #if __HVX_ARCH__ >= 75
-    memset(&request, 0, sizeof(request));
-    request.type                 = HAP_power_set_HMX_v2;
-    request.hmx_v2.set_clock     = TRUE;
-    request.hmx_v2.target_corner = hmx_tgt;
-    request.hmx_v2.min_corner    = hmx_min;
-    request.hmx_v2.max_corner    = hmx_max;
-    request.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
-    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-        FARF(ERROR, "failed to set the HMX clock : 0x%08x", (unsigned) err);
+    if (hmx_pwr_changed || hmx_clk_changed) {
+        memset(&request, 0, sizeof(request));
+        request.type = HAP_power_set_HMX_v2;
+        if (hmx_pwr_changed) {
+            request.hmx_v2.set_power = TRUE;
+            request.hmx_v2.power_up  = want_hmx_power ? TRUE : FALSE;
+        }
+        // Always drop the HMX clock vote too so an earlier MAX/SVS_L1 vote does not pin the shared NSP rail
+        if (hmx_clk_changed || (want_hmx_power && hmx_pwr_changed)) {
+            request.hmx_v2.set_clock     = TRUE;
+            request.hmx_v2.target_corner = hmx_tgt;
+            request.hmx_v2.min_corner    = hmx_min;
+            request.hmx_v2.max_corner    = hmx_max;
+            request.hmx_v2.perf_mode     = hmx_perf;
+        }
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            FARF(ERROR, "failed to update HMX power/clock : 0x%08x", (unsigned) err);
+        } else {
+            ctx->hmx_powered  = want_hmx_power;
+            ctx->clk_hmx_min  = hmx_min;
+            ctx->clk_hmx_max  = hmx_max;
+            ctx->clk_hmx_tgt  = hmx_tgt;
+            ctx->clk_hmx_perf = hmx_perf;
+        }
     }
 #endif
 }
@@ -1481,7 +1633,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %u t-size %u o-size %u", (unsigned long long) req->seq,
             n_bufs, n_tens, n_ops, req->n_traces, dbuf->size, b_size, t_size, o_size);
 
-    set_batch_clocks(ctx, (req->flags & HTP_OPBATCH_MEM_BOUND) != 0, (req->flags & HTP_OPBATCH_CAPPED) != 0);
+    set_batch_clocks(ctx, req->flags, req->clk_override);
 
     // Setup descriptor pointers
     ctx->shm.fd   = dbuf->fd;

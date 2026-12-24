@@ -245,10 +245,11 @@ enum htp_power_mode {
     HTP_POWER_MODE_BALANCED                   = 4,
     HTP_POWER_MODE_HIGH_PERFORMANCE           = 5,
     HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE = 6,
-    HTP_POWER_MODE_BURST                      = 7,
-    HTP_POWER_MODE_ADAPTIVE                   = 8, // burst, with the core/HMX clocks lowered for memory-bound opbatches
-    HTP_POWER_MODE_CAPPED                     = 9, // fixed low clocks, with a faster bus for memory-bound opbatches
+    HTP_POWER_MODE_BURST                      = 7, // default: full MAX prefill, NOM_PLUS core + MAX bus decode
+    HTP_POWER_MODE_ADAPTIVE                   = 8, // full MAX prefill, SVS2 core + non-overdrive TURBO_PLUS bus decode
+    HTP_POWER_MODE_CAPPED                     = 9, // fixed low clocks, faster bus for memory-bound decode
     HTP_POWER_MODE_CAPPED_LOW                 = 10,
+    HTP_POWER_MODE_BURST_PINNED               = 11, // pinned MAX clocks across all phases
 
     HTP_POWER_MODE_COUNT
 };
@@ -301,8 +302,46 @@ struct htp_prof_desc {
 };
 
 // htp_opbatch_req.flags
-#define HTP_OPBATCH_MEM_BOUND (1u << 0) // limited by memory bandwidth, not by compute (e.g. single-token decode)
-#define HTP_OPBATCH_CAPPED    (1u << 1) // cap compute clocks to capped profile (e.g. long prefill thermal guard)
+#define HTP_OPBATCH_MEM_BOUND (1u << 0) // limited by memory bandwidth, not compute (e.g. single-token decode)
+#define HTP_OPBATCH_CAPPED    (1u << 1) // step down compute clocks during sustained long prefill
+#define HTP_OPBATCH_NO_HMX    (1u << 2) // opbatch contains no HMX kernels; safe to power-gate HMX
+#define HTP_OPBATCH_CLK_OVR   (1u << 3) // clk_override carries per-phase corner/bus/HMX tuning overrides
+
+// Portable voltage corner IDs matching HAP_dcvs_voltage_corner_t (verified by _Static_assert in main.c)
+#define HTP_VCORNER_DEFAULT    0u
+#define HTP_VCORNER_SVS2       1u
+#define HTP_VCORNER_SVS        2u
+#define HTP_VCORNER_SVS_PLUS   3u
+#define HTP_VCORNER_NOM        4u
+#define HTP_VCORNER_NOM_PLUS   5u
+#define HTP_VCORNER_TURBO      6u
+#define HTP_VCORNER_TURBO_PLUS 7u
+#define HTP_VCORNER_TURBO_L2   8u
+#define HTP_VCORNER_TURBO_L3   9u
+#define HTP_VCORNER_TURBO_L4   10u
+#define HTP_VCORNER_TURBO_L5   11u
+#define HTP_VCORNER_MAX        255u
+
+// clk_override bitfield: [7:0] core, [15:8] bus, [17:16] prot_bus, [19:18] ddr_perf, [21:20] hmx_gate, [23:22] bus_perf, [25:24] core_perf, [27:26] lpm
+// Tri-state fields: 0 = profile default, 1 = force disable/low, 2 = force enable/high
+#define HTP_CLK_OVR_PACK(core, bus, prot, ddr, hgate, bperf, cperf, lpm) \
+    (((uint32_t)(core)  & 0xFFu)        | \
+    (((uint32_t)(bus)   & 0xFFu) << 8)  | \
+    (((uint32_t)(prot)  & 0x03u) << 16) | \
+    (((uint32_t)(ddr)   & 0x03u) << 18) | \
+    (((uint32_t)(hgate) & 0x03u) << 20) | \
+    (((uint32_t)(bperf) & 0x03u) << 22) | \
+    (((uint32_t)(cperf) & 0x03u) << 24) | \
+    (((uint32_t)(lpm)   & 0x03u) << 26))
+
+#define HTP_CLK_OVR_CORE(v)      ((v) & 0xFFu)
+#define HTP_CLK_OVR_BUS(v)       (((v) >> 8)  & 0xFFu)
+#define HTP_CLK_OVR_PROT(v)      (((v) >> 16) & 0x03u)
+#define HTP_CLK_OVR_DDR_PERF(v)  (((v) >> 18) & 0x03u)
+#define HTP_CLK_OVR_HMX_GATE(v)  (((v) >> 20) & 0x03u)
+#define HTP_CLK_OVR_BUS_PERF(v)  (((v) >> 22) & 0x03u)
+#define HTP_CLK_OVR_CORE_PERF(v) (((v) >> 24) & 0x03u)
+#define HTP_CLK_OVR_LPM(v)       (((v) >> 26) & 0x03u)
 
 struct htp_opbatch_req {
     uint64_t seq;         // Sequence number
@@ -311,7 +350,7 @@ struct htp_opbatch_req {
     uint32_t n_ops;       // Number of ops
     uint32_t n_traces;    // Number of trace descriptors per thread
     uint32_t flags;       // HTP_OPBATCH_...
-    uint32_t reserved;
+    uint32_t clk_override; // Packed HTP_CLK_OVR_* when HTP_OPBATCH_CLK_OVR is set
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0
