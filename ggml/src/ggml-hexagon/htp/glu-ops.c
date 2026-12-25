@@ -180,6 +180,29 @@ static void swiglu_f32(const float * restrict src0,
     }
 }
 
+static __attribute__((noinline)) void hvx_swiglu_oai_f32_tail(
+    HVX_Vector * restrict       dst,
+    const HVX_Vector * restrict s0,
+    const HVX_Vector * restrict s1,
+    float                       alpha,
+    float                       limit,
+    uint32_t                    nloe
+) {
+    const HVX_Vector v_limit     = hvx_vec_splat_f32(limit);
+    const HVX_Vector v_neg_limit = hvx_vec_splat_f32(-limit);
+    const HVX_Vector v_one       = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_al2       = hvx_vec_splat_f32(alpha * 0.721347511f);
+    const HVX_Vector v_max_v     = hvx_vec_splat_f32(87.0f * 0.721347511f);
+    const HVX_Vector v_min_v     = hvx_vec_splat_f32(-87.0f * 0.721347511f);
+    HVX_Vector x   = Q6_Vsf_vmin_VsfVsf(s0[0], v_limit);
+    HVX_Vector y1  = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(s1[0], v_limit), v_neg_limit);
+    HVX_Vector y   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y1, v_one));
+    HVX_Vector sig = hvx_vec_fast_sigmoid_f32_scaled_guard_2it(x, v_al2, v_one, v_max_v, v_min_v);
+    HVX_Vector xy  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, y));
+    HVX_Vector res = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xy, sig));
+    hvx_vec_store_a((void *) dst, nloe * sizeof(float), res);
+}
+
 // Single-pass fused swiglu_oai: x = min(s0, limit), y = clamp(s1, -limit, limit) + 1, out = x * y * sigmoid(alpha * x)
 static __attribute__((noinline)) void hvx_swiglu_oai_f32_aa(
     uint8_t * restrict       dst,
@@ -203,9 +226,9 @@ static __attribute__((noinline)) void hvx_swiglu_oai_f32_aa(
     const HVX_Vector v_limit     = hvx_vec_splat_f32(limit);
     const HVX_Vector v_neg_limit = hvx_vec_splat_f32(-limit);
     const HVX_Vector v_one       = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector v_alpha     = hvx_vec_splat_f32(alpha);
-    const HVX_Vector v_max_x     = hvx_vec_splat_f32(87.0f);
-    const HVX_Vector v_min_x     = hvx_vec_splat_f32(-87.0f);
+    const HVX_Vector v_al2       = hvx_vec_splat_f32(alpha * 0.721347511f);
+    const HVX_Vector v_max_v     = hvx_vec_splat_f32(87.0f * 0.721347511f);
+    const HVX_Vector v_min_v     = hvx_vec_splat_f32(-87.0f * 0.721347511f);
 
     uint32_t i = 0;
     _Pragma("unroll(4)")
@@ -214,12 +237,10 @@ static __attribute__((noinline)) void hvx_swiglu_oai_f32_aa(
         HVX_Vector y1 = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(vsrc1[i], v_limit), v_neg_limit);
 #if __HVX_ARCH__ >= 79
         HVX_Vector y  = Q6_Vsf_vadd_VsfVsf(y1, v_one);
-        HVX_Vector ax = Q6_Vsf_vmpy_VsfVsf(x, v_alpha);
 #else
         HVX_Vector y  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y1, v_one));
-        HVX_Vector ax = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, v_alpha));
 #endif
-        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(ax, v_one, v_max_x, v_min_x);
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_scaled_guard_2it(x, v_al2, v_one, v_max_v, v_min_v);
 #if __HVX_ARCH__ >= 79
         vdst[i] = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, y), sig);
 #else
@@ -229,14 +250,7 @@ static __attribute__((noinline)) void hvx_swiglu_oai_f32_aa(
     }
 
     if (nloe) {
-        HVX_Vector x  = Q6_Vsf_vmin_VsfVsf(vsrc0[i], v_limit);
-        HVX_Vector y1 = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(vsrc1[i], v_limit), v_neg_limit);
-        HVX_Vector y  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y1, v_one));
-        HVX_Vector ax = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, v_alpha));
-        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(ax, v_one, v_max_x, v_min_x);
-        HVX_Vector xy  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, y));
-        HVX_Vector res = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xy, sig));
-        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), res);
+        hvx_swiglu_oai_f32_tail(&vdst[i], &vsrc0[i], &vsrc1[i], alpha, limit, nloe);
     }
 }
 
@@ -270,7 +284,7 @@ static __attribute__((noinline)) void hvx_swiglu_clamp_f32_aa(
     for (; i < nvec; i++) {
         HVX_Vector x   = Q6_Vsf_vmin_VsfVsf(vsrc0[i], v_limit);
         HVX_Vector g   = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(vsrc1[i], v_limit), v_neg_limit);
-        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(x, v_one, v_max_x, v_min_x);
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard_2it(x, v_one, v_max_x, v_min_x);
 #if __HVX_ARCH__ >= 79
         vdst[i]        = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, g), sig);
 #else
@@ -282,7 +296,7 @@ static __attribute__((noinline)) void hvx_swiglu_clamp_f32_aa(
     if (nloe) {
         HVX_Vector x   = Q6_Vsf_vmin_VsfVsf(vsrc0[i], v_limit);
         HVX_Vector g   = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(vsrc1[i], v_limit), v_neg_limit);
-        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(x, v_one, v_max_x, v_min_x);
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard_2it(x, v_one, v_max_x, v_min_x);
 #if __HVX_ARCH__ >= 79
         HVX_Vector res = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, g), sig);
 #else

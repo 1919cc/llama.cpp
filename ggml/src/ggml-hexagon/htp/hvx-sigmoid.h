@@ -129,7 +129,7 @@ static inline HVX_VectorPair hvx_vec_fast_sigmoid_f32_guard_pair(HVX_Vector x0,
     return Q6_W_vcombine_VV(out1, out0);
 }
 
-static inline HVX_Vector hvx_vec_fast_sigmoid_f32_2it(HVX_Vector v) {
+static inline HVX_Vector hvx_vec_fast_sigmoid_f32_qf_2it(HVX_Vector v_qf) {
     const HVX_Vector zero      = Q6_V_vzero();
     const HVX_Vector c_log2f   = Q6_V_vsplat_R(FAST_SIGMOID_LOG2F);
     const HVX_Vector c1_qf     = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(FAST_SIGMOID_C1), zero);
@@ -137,10 +137,8 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f32_2it(HVX_Vector v) {
     const HVX_Vector one_sf    = hvx_vec_splat_f32(1.0f);
     const HVX_Vector inv_aprox = Q6_V_vsplat_R(0x7EEEEBB3);
 
-    v = Q6_Vqf32_vmpy_VsfVsf(v, Q6_V_vsplat_R(FAST_SIGMOID_HALF_LOG2F));
-
-    HVX_Vector in_int = hvx_vec_truncate_f32(Q6_Vsf_equals_Vqf32(v));
-    HVX_Vector x      = Q6_Vqf32_vsub_Vqf32Vsf(v, Q6_Vsf_equals_Vw(in_int));
+    HVX_Vector in_int = hvx_vec_truncate_f32(Q6_Vsf_equals_Vqf32(v_qf));
+    HVX_Vector x      = Q6_Vqf32_vsub_Vqf32Vsf(v_qf, Q6_Vsf_equals_Vw(in_int));
     HVX_Vector xx     = Q6_Vqf32_vmpy_Vqf32Vqf32(x, x);
 
     HVX_Vector v1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(xx, c2_qf), c_log2f);
@@ -150,16 +148,26 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f32_2it(HVX_Vector v) {
     v3            = Q6_Vw_vaslacc_VwVwR(v3, in_int, 24);
 
     HVX_Vector v4 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(v2, v1));
+#if __HVX_ARCH__ >= 79
+    HVX_Vector v5 = Q6_Vsf_vsub_VsfVsf(v3, v4);
+    HVX_Vector r0 = Q6_Vw_vsub_VwVw(inv_aprox, v5);
+    HVX_Vector e0 = Q6_Vqf32_vsub_VsfVsf(one_sf, Q6_Vsf_vmpy_VsfVsf(r0, v5));
+#else
     HVX_Vector v5 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v3, v4));
-
-    // Goldschmidt inverse (2 factors -> matches 2-step Newton-Raphson order)
     HVX_Vector r0 = Q6_Vw_vsub_VwVw(inv_aprox, v5);
     HVX_Vector e0 = Q6_Vqf32_vsub_VsfVsf(one_sf, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r0, v5)));
+#endif
+
+    // Goldschmidt inverse (2 factors -> matches 2-step Newton-Raphson order)
     HVX_Vector e1 = Q6_Vqf32_vmpy_Vqf32Vqf32(e0, e0);
     HVX_Vector r1 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(r0, zero), Q6_Vqf32_vadd_Vqf32Vsf(e0, one_sf));
     HVX_Vector r2 = Q6_Vqf32_vmpy_Vqf32Vqf32(r1, Q6_Vqf32_vadd_Vqf32Vsf(e1, one_sf));
 
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(v3, zero), r2));
+}
+
+static inline HVX_Vector hvx_vec_fast_sigmoid_f32_2it(HVX_Vector v) {
+    return hvx_vec_fast_sigmoid_f32_qf_2it(Q6_Vqf32_vmpy_VsfVsf(v, Q6_V_vsplat_R(FAST_SIGMOID_HALF_LOG2F)));
 }
 
 static inline HVX_Vector hvx_vec_fast_sigmoid_f32_guard_2it(HVX_Vector v,
@@ -170,6 +178,22 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f32_guard_2it(HVX_Vector v,
     const HVX_VectorPred pred_min = Q6_Q_vcmp_gt_VsfVsf(v, min_exp);
 
     HVX_Vector out = hvx_vec_fast_sigmoid_f32_2it(v);
+    out            = Q6_V_vmux_QVV(pred_max, out, one);
+    return Q6_V_vmux_QVV(pred_min, out, Q6_V_vzero());
+}
+
+// Fused sigmoid(alpha * x) with v_scale_hl2 = alpha * (0.5 * log2(e)); guards on v_sf for any sign of alpha.
+static inline HVX_Vector hvx_vec_fast_sigmoid_f32_scaled_guard_2it(HVX_Vector x,
+                                                                   HVX_Vector v_scale_hl2,
+                                                                   HVX_Vector one,
+                                                                   HVX_Vector max_v,
+                                                                   HVX_Vector min_v) {
+    const HVX_Vector v_qf         = Q6_Vqf32_vmpy_VsfVsf(x, v_scale_hl2);
+    const HVX_Vector v_sf         = Q6_Vsf_equals_Vqf32(v_qf);
+    const HVX_VectorPred pred_max = Q6_Q_vcmp_gt_VsfVsf(max_v, v_sf);
+    const HVX_VectorPred pred_min = Q6_Q_vcmp_gt_VsfVsf(v_sf, min_v);
+
+    HVX_Vector out = hvx_vec_fast_sigmoid_f32_qf_2it(v_qf);
     out            = Q6_V_vmux_QVV(pred_max, out, one);
     return Q6_V_vmux_QVV(pred_min, out, Q6_V_vzero());
 }
