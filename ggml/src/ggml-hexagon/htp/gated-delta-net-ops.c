@@ -4638,8 +4638,8 @@ static inline __attribute__((always_inline)) void gdn_phase5_out_tile_f16(
 
     for (uint32_t ri = 0; ri < 16u; ++ri) {
         const uint32_t r = (ri + r_rot) & 15u;
-        HVX_Vector y0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vadd_VhfVhf(ti0[r], ta0[r]), vscale_hf));
-        HVX_Vector y1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vadd_VhfVhf(ti1[r], ta1[r]), vscale_hf));
+        HVX_Vector y0 = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_Vqf16Vhf(Q6_Vqf16_vadd_VhfVhf(ti0[r], ta0[r]), vscale_hf));
+        HVX_Vector y1 = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_Vqf16Vhf(Q6_Vqf16_vadd_VhfVhf(ti1[r], ta1[r]), vscale_hf));
         y0 = Q6_Vhf_vmax_VhfVhf(hf_min, Q6_Vhf_vmin_VhfVhf(hf_max, y0));
         y1 = Q6_Vhf_vmax_VhfVhf(hf_min, Q6_Vhf_vmin_VhfVhf(hf_max, y1));
 
