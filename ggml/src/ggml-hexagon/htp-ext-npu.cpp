@@ -307,6 +307,11 @@ size_t htp_ext_compressed_nbytes(size_t n_elems, htp_ext_comp_mode mode) {
             const size_t n_blocks = (n_elems + 31u) / 32u;
             return n_blocks * sizeof(htp_ext_kv_block_2bit_qjl);
         }
+        case HTP_EXT_COMP_W158A4: {
+            // 20 bytes per 32-element block: 2B fp16 scale + 2B fp16 min + 16B packed 4-bit codes
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            return n_blocks * 20u;
+        }
         case HTP_EXT_COMP_NONE:
         default:
             return n_elems * sizeof(float);
@@ -395,6 +400,44 @@ size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode
             return needed;
         }
 
+        case HTP_EXT_COMP_W158A4: {
+            // BitPrefill W1.58A4: FWHT32 outlier smoothing + group-32 asymmetric INT4
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                float buf[32] = {};
+                std::memcpy(buf, src + base, cnt * sizeof(float));
+                htp_ext_fwht32_inplace(buf);
+
+                float vmin = buf[0];
+                float vmax = buf[0];
+                for (size_t j = 1; j < 32u; ++j) {
+                    if (buf[j] < vmin) vmin = buf[j];
+                    if (buf[j] > vmax) vmax = buf[j];
+                }
+                const float raw_d     = (vmax - vmin) / 15.0f;
+                const uint16_t d_f16  = ggml_fp32_to_fp16(raw_d);
+                const uint16_t m_f16  = ggml_fp32_to_fp16(vmin);
+                const float d         = ggml_fp16_to_fp32(d_f16);
+                const float m         = ggml_fp16_to_fp32(m_f16);
+                const float inv_d     = d > 0.0f ? (1.0f / d) : 0.0f;
+
+                uint8_t * blk = dst + b * 20u;
+                std::memcpy(blk,      &d_f16, sizeof(uint16_t));
+                std::memcpy(blk + 2u, &m_f16, sizeof(uint16_t));
+                uint8_t * qs = blk + 4u;
+                for (size_t j = 0; j < 16u; ++j) {
+                    long q0 = std::lround((buf[2u * j]      - m) * inv_d);
+                    long q1 = std::lround((buf[2u * j + 1u] - m) * inv_d);
+                    if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                    if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                    qs[j] = (uint8_t) ((q0 & 0x0f) | ((q1 & 0x0f) << 4));
+                }
+            }
+            return needed;
+        }
+
         default:
             return 0;
     }
@@ -462,6 +505,30 @@ bool htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elem
                 std::memcpy(base_blk.qs, qblk.qs, sizeof(base_blk.qs));
                 float tmp[32];
                 htp_ext_kv_dequant_2bit_block(&base_blk, tmp, true);
+                std::memcpy(dst + base, tmp, cnt * sizeof(float));
+            }
+            return true;
+        }
+
+        case HTP_EXT_COMP_W158A4: {
+            const size_t n_blocks = (n_elems + 31u) / 32u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 32u;
+                const size_t cnt  = (std::min)(size_t(32u), n_elems - base);
+                const uint8_t * blk = src + b * 20u;
+                uint16_t d_f16 = 0;
+                uint16_t m_f16 = 0;
+                std::memcpy(&d_f16, blk,      sizeof(uint16_t));
+                std::memcpy(&m_f16, blk + 2u, sizeof(uint16_t));
+                const float d = ggml_fp16_to_fp32(d_f16);
+                const float m = ggml_fp16_to_fp32(m_f16);
+                const uint8_t * qs = blk + 4u;
+                float tmp[32];
+                for (size_t j = 0; j < 16u; ++j) {
+                    tmp[2u * j]      = m + (float) (qs[j] & 0x0fu) * d;
+                    tmp[2u * j + 1u] = m + (float) (qs[j] >> 4)    * d;
+                }
+                htp_ext_fwht32_inplace(tmp);
                 std::memcpy(dst + base, tmp, cnt * sizeof(float));
             }
             return true;
@@ -647,6 +714,7 @@ static double comp_ratio(htp_ext_comp_mode mode) {
         case HTP_EXT_COMP_Q8_0:      return 34.0 / 128.0;
         case HTP_EXT_COMP_KV2_TURBO: return (double) sizeof(htp_ext_kv_block_2bit) / 128.0;
         case HTP_EXT_COMP_KV2_QJL:   return (double) sizeof(htp_ext_kv_block_2bit_qjl) / 128.0;
+        case HTP_EXT_COMP_W158A4:    return 20.0 / 128.0;
         case HTP_EXT_COMP_NONE:
         default:                     return 1.0;
     }
@@ -2026,6 +2094,7 @@ double htp_ext_conserve_scheduler::comp_ratio_for(htp_ext_comp_mode mode) {
         case HTP_EXT_COMP_Q8_0:      return 3.76;
         case HTP_EXT_COMP_KV2_TURBO: return 12.8;
         case HTP_EXT_COMP_KV2_QJL:   return 8.0;
+        case HTP_EXT_COMP_W158A4:    return 6.4;
     }
     return 1.0;
 }
@@ -2520,4 +2589,214 @@ htp_ext_exfold_step_result htp_ext_exfold_router::route_step(const std::vector<f
     stats_.total_stall_us        += res.step_stall_us;
     stats_.baseline_stall_us     += res.baseline_stall_us;
     return res;
+}
+
+// ---------------------------------------------------------------------------
+// MoEpic Vertical MoE Channel Splitting & DuoServe-MoE Dual-Phase Caching
+// ---------------------------------------------------------------------------
+
+htp_ext_moepic_splitter::htp_ext_moepic_splitter(const htp_ext_moepic_config & cfg)
+    : cfg_(cfg) {
+    eff_budget_bytes_ = (std::min)(cfg_.soc_vmem_budget_bytes, (uint64_t) UINT64_C(3865470566));
+    double frac = cfg_.decode_hot_fraction;
+    if (frac < 0.1) frac = 0.1;
+    if (frac > 0.95) frac = 0.95;
+    decode_budget_bytes_  = (uint64_t) ((double) eff_budget_bytes_ * frac);
+    prefill_budget_bytes_ = eff_budget_bytes_ - decode_budget_bytes_;
+
+    const uint64_t expert_bytes = (uint64_t) cfg_.d_ff * cfg_.bytes_per_channel;
+    naive_expert_cap_ = expert_bytes > 0 ? (uint32_t) (eff_budget_bytes_ / expert_bytes) : cfg_.n_experts;
+    if (naive_expert_cap_ < 1u) {
+        naive_expert_cap_ = 1u;
+    }
+    if (naive_expert_cap_ > cfg_.n_experts) {
+        naive_expert_cap_ = cfg_.n_experts;
+    }
+    reset();
+}
+
+void htp_ext_moepic_splitter::reset() {
+    decode_hot_ch_.assign(cfg_.n_experts, 0u);
+    prefill_cache_.clear();
+    naive_lru_experts_.clear();
+    decode_used_bytes_  = 0;
+    prefill_used_bytes_ = 0;
+    clock_              = 0;
+    stats_ = htp_ext_moepic_stats {};
+    stats_.effective_budget_bytes = eff_budget_bytes_;
+}
+
+uint32_t htp_ext_moepic_splitter::pin_decode_hot_channels(uint32_t expert_id, uint32_t requested_channels) {
+    if (expert_id >= cfg_.n_experts || cfg_.bytes_per_channel == 0) {
+        return 0;
+    }
+    const uint32_t target = (std::min)(requested_channels, cfg_.d_ff);
+    const uint32_t cur    = decode_hot_ch_[expert_id];
+    if (target <= cur) {
+        decode_used_bytes_ -= (uint64_t) (cur - target) * cfg_.bytes_per_channel;
+        decode_hot_ch_[expert_id] = target;
+        stats_.soc_resident_bytes = decode_used_bytes_ + prefill_used_bytes_;
+        return target;
+    }
+
+    const uint64_t avail_bytes = decode_budget_bytes_ > decode_used_bytes_ ? (decode_budget_bytes_ - decode_used_bytes_) : 0;
+    const uint32_t add_max     = (uint32_t) (avail_bytes / cfg_.bytes_per_channel);
+    const uint32_t add_ch      = (std::min)(target - cur, add_max);
+    decode_hot_ch_[expert_id]  = cur + add_ch;
+    decode_used_bytes_        += (uint64_t) add_ch * cfg_.bytes_per_channel;
+    stats_.soc_resident_bytes  = decode_used_bytes_ + prefill_used_bytes_;
+
+    if (decode_hot_ch_[expert_id] > 0) {
+        auto it = std::find(naive_lru_experts_.begin(), naive_lru_experts_.end(), expert_id);
+        if (it == naive_lru_experts_.end() && naive_lru_experts_.size() < naive_expert_cap_) {
+            naive_lru_experts_.push_back(expert_id);
+        }
+    }
+    return decode_hot_ch_[expert_id];
+}
+
+uint32_t htp_ext_moepic_splitter::decode_hot_channels(uint32_t expert_id) const {
+    return expert_id < decode_hot_ch_.size() ? decode_hot_ch_[expert_id] : 0u;
+}
+
+uint32_t htp_ext_moepic_splitter::prefill_cached_channels(uint32_t expert_id) const {
+    for (const auto & s : prefill_cache_) {
+        if (s.expert_id == expert_id) {
+            return s.n_channels;
+        }
+    }
+    return 0u;
+}
+
+htp_ext_moepic_step_result htp_ext_moepic_splitter::execute_expert(uint32_t expert_id, htp_ext_moe_phase phase) {
+    htp_ext_moepic_step_result res;
+    res.expert_id = expert_id;
+    if (expert_id >= cfg_.n_experts || cfg_.d_ff == 0) {
+        return res;
+    }
+
+    ++clock_;
+    const uint32_t dec_hot = decode_hot_ch_[expert_id];
+    uint32_t hot_total     = dec_hot;
+
+    if (phase == HTP_EXT_MOE_PHASE_PREFILL) {
+        stats_.n_prefill_steps++;
+        // DuoServe-MoE: prefill burst uses only the isolated prefill_cache_ partition
+        // and reads decode-hot channels without ever evicting them.
+        uint32_t pre_ch = 0;
+        bool found_pre = false;
+        for (auto & s : prefill_cache_) {
+            if (s.expert_id == expert_id) {
+                s.last_use = clock_;
+                pre_ch     = s.n_channels;
+                found_pre  = true;
+                break;
+            }
+        }
+        const uint32_t rem_ch = cfg_.d_ff > dec_hot ? (cfg_.d_ff - dec_hot) : 0u;
+        if (!found_pre && rem_ch > 0 && cfg_.bytes_per_channel > 0 && prefill_budget_bytes_ >= cfg_.bytes_per_channel) {
+            const uint32_t want_ch = (std::min)(rem_ch, (uint32_t) (prefill_budget_bytes_ / cfg_.bytes_per_channel));
+            const uint32_t slice_ch = (std::min)(want_ch, cfg_.d_ff / 4u > 0u ? (cfg_.d_ff / 4u) : want_ch);
+            const uint64_t need_b   = (uint64_t) slice_ch * cfg_.bytes_per_channel;
+            while (prefill_used_bytes_ + need_b > prefill_budget_bytes_ && !prefill_cache_.empty()) {
+                size_t victim = 0;
+                for (size_t i = 1; i < prefill_cache_.size(); ++i) {
+                    if (prefill_cache_[i].last_use < prefill_cache_[victim].last_use) {
+                        victim = i;
+                    }
+                }
+                prefill_used_bytes_ -= (uint64_t) prefill_cache_[victim].n_channels * cfg_.bytes_per_channel;
+                prefill_cache_.erase(prefill_cache_.begin() + (ptrdiff_t) victim);
+            }
+            if (prefill_used_bytes_ + need_b <= prefill_budget_bytes_) {
+                prefill_cache_.push_back({ expert_id, slice_ch, clock_ });
+                prefill_used_bytes_ += need_b;
+                pre_ch = slice_ch;
+            }
+        }
+        hot_total = (std::min)(cfg_.d_ff, dec_hot + pre_ch);
+
+        // Track reference unified-LRU eviction pollution caused by prefill bursts
+        auto it = std::find(naive_lru_experts_.begin(), naive_lru_experts_.end(), expert_id);
+        if (it != naive_lru_experts_.end()) {
+            naive_lru_experts_.erase(it);
+            naive_lru_experts_.push_back(expert_id);
+        } else {
+            if (naive_lru_experts_.size() >= naive_expert_cap_ && !naive_lru_experts_.empty()) {
+                const uint32_t evicted = naive_lru_experts_.front();
+                naive_lru_experts_.erase(naive_lru_experts_.begin());
+                if (decode_hot_ch_[evicted] > 0) {
+                    stats_.naive_decode_evictions++;
+                }
+            }
+            naive_lru_experts_.push_back(expert_id);
+        }
+    } else {
+        stats_.n_decode_steps++;
+    }
+
+    const uint32_t cold = cfg_.d_ff - hot_total;
+    res.hot_channels       = hot_total;
+    res.cold_channels      = cold;
+    res.evicted_decode_hot = false;
+    res.soc_compute_us     = (double) hot_total * cfg_.soc_ch_compute_us;
+    res.ext_path_us        = cold > 0 ? (cfg_.pcie_rtt_us + (double) cold * cfg_.ext_ch_compute_us) : 0.0;
+    res.overlapped_us      = (std::max)(res.soc_compute_us, res.ext_path_us);
+
+    if (cold == 0) {
+        res.unsplit_baseline_us = res.soc_compute_us;
+    } else {
+        const double bw_gbps = cfg_.pcie_bw_gbps > 0.0 ? cfg_.pcie_bw_gbps : 14.0;
+        const double fetch_us = ((double) cfg_.d_ff * (double) cfg_.bytes_per_channel) / (bw_gbps * 1e3);
+        res.unsplit_baseline_us = cfg_.pcie_rtt_us + fetch_us + (double) cfg_.d_ff * cfg_.soc_ch_compute_us;
+    }
+
+    stats_.soc_resident_bytes  = decode_used_bytes_ + prefill_used_bytes_;
+    stats_.total_overlapped_us += res.overlapped_us;
+    stats_.total_baseline_us   += res.unsplit_baseline_us;
+    return res;
+}
+
+bool htp_ext_moepic_splitter::split_swiglu_ffn_f32(
+        const float * x,
+        const float * w_gate,
+        const float * w_up,
+        const float * w_down,
+        uint32_t      d_model,
+        uint32_t      d_ff,
+        uint32_t      d_hot,
+        float *       y_soc_out,
+        float *       y_ext_out,
+        float *       y_total_out) {
+    if (!x || !w_gate || !w_up || !w_down || !y_soc_out || !y_ext_out || !y_total_out || d_model == 0 || d_ff == 0) {
+        return false;
+    }
+    const uint32_t split = (std::min)(d_hot, d_ff);
+    std::memset(y_soc_out, 0, (size_t) d_model * sizeof(float));
+    std::memset(y_ext_out, 0, (size_t) d_model * sizeof(float));
+
+    auto run_range = [&](uint32_t c_beg, uint32_t c_end, float * y_out) {
+        for (uint32_t c = c_beg; c < c_end; ++c) {
+            const float * wg = w_gate + (size_t) c * d_model;
+            const float * wu = w_up   + (size_t) c * d_model;
+            double g = 0.0;
+            double u = 0.0;
+            for (uint32_t k = 0; k < d_model; ++k) {
+                g += (double) wg[k] * (double) x[k];
+                u += (double) wu[k] * (double) x[k];
+            }
+            const double silu = g / (1.0 + std::exp(-g));
+            const float  h    = (float) (silu * u);
+            for (uint32_t m = 0; m < d_model; ++m) {
+                y_out[m] += w_down[(size_t) m * d_ff + c] * h;
+            }
+        }
+    };
+
+    run_range(0u, split, y_soc_out);
+    run_range(split, d_ff, y_ext_out);
+    for (uint32_t m = 0; m < d_model; ++m) {
+        y_total_out[m] = y_soc_out[m] + y_ext_out[m];
+    }
+    return true;
 }

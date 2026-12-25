@@ -27,6 +27,7 @@ enum htp_ext_comp_mode {
     HTP_EXT_COMP_Q8_0      = 2, // symmetric block-32 INT8 + FP16 scale (34 B / 32 elems, 3.76x savings)
     HTP_EXT_COMP_KV2_TURBO = 3, // FWHT32 + 2-bit Lloyd-Max (10 B / 32 elems, 12.8x vs F32 / 6.4x vs F16)
     HTP_EXT_COMP_KV2_QJL   = 4, // FWHT32 + 2-bit + 1-bit Fast-QJL sketch (16 B / 32 elems, 8.0x vs F32 / 4.0x vs F16)
+    HTP_EXT_COMP_W158A4    = 5, // BitPrefill FWHT32 + asymmetric group-32 INT4 (20 B / 32 elems, 6.4x vs F32 / 3.2x vs F16)
 };
 
 enum htp_ext_mem_flags {
@@ -60,7 +61,7 @@ struct htp_ext_npu_caps {
     bool               supports_p2p_dma    = false;
     uint32_t           peer_p2p_mask       = 0;
     uint32_t           max_opbatch_ops     = 2048;
-    uint32_t           link_comp_mask      = (1u << HTP_EXT_COMP_NONE) | (1u << HTP_EXT_COMP_F16) | (1u << HTP_EXT_COMP_Q8_0) | (1u << HTP_EXT_COMP_KV2_TURBO) | (1u << HTP_EXT_COMP_KV2_QJL);
+    uint32_t           link_comp_mask      = (1u << HTP_EXT_COMP_NONE) | (1u << HTP_EXT_COMP_F16) | (1u << HTP_EXT_COMP_Q8_0) | (1u << HTP_EXT_COMP_KV2_TURBO) | (1u << HTP_EXT_COMP_KV2_QJL) | (1u << HTP_EXT_COMP_W158A4);
     std::string        name;
 };
 
@@ -865,4 +866,97 @@ private:
     std::vector<cache_entry> cache_;
     std::vector<cache_entry> base_cache_;
     htp_ext_exfold_stats     stats_;
+};
+
+// MoEpic vertical MoE intermediate channel splitting + DuoServe-MoE dual-phase
+// prefill/decode cache eviction isolation under the <= 3.60 GiB SoC CDSP cap.
+enum htp_ext_moe_phase {
+    HTP_EXT_MOE_PHASE_DECODE  = 0,
+    HTP_EXT_MOE_PHASE_PREFILL = 1,
+};
+
+struct htp_ext_moepic_config {
+    uint32_t n_experts             = 64;
+    uint32_t d_ff                  = 2048;
+    uint64_t bytes_per_channel     = 4096;               // bytes for (W_gate, W_up, W_down) per d_ff channel
+    uint64_t soc_vmem_budget_bytes = 3865470566ULL;      // <= 3.60 GiB safe cap
+    double   decode_hot_fraction   = 0.75;               // fraction reserved for decode-hot channels
+    double   soc_ch_compute_us     = 0.04;               // SoC HTP0 compute us per resident channel
+    double   ext_ch_compute_us     = 0.025;              // discrete eNPU compute us per cold channel
+    double   pcie_bw_gbps          = 14.0;               // effective PCIe Gen5 x4 BW
+    double   pcie_rtt_us           = 10.0;               // PCIe/MHI dispatch RTT
+};
+
+struct htp_ext_moepic_step_result {
+    uint32_t expert_id          = 0;
+    uint32_t hot_channels       = 0;
+    uint32_t cold_channels      = 0;
+    double   soc_compute_us     = 0.0;
+    double   ext_path_us        = 0.0;
+    double   overlapped_us      = 0.0;
+    double   unsplit_baseline_us = 0.0;
+    bool     evicted_decode_hot = false;
+};
+
+struct htp_ext_moepic_stats {
+    uint64_t n_decode_steps         = 0;
+    uint64_t n_prefill_steps        = 0;
+    uint64_t decode_hot_evictions   = 0; // must stay 0 during prefill bursts (DuoServe-MoE isolation)
+    uint64_t naive_decode_evictions = 0; // reference unified LRU eviction count during prefill bursts
+    uint64_t soc_resident_bytes     = 0;
+    uint64_t effective_budget_bytes = 0;
+    double   total_overlapped_us    = 0.0;
+    double   total_baseline_us      = 0.0;
+};
+
+class htp_ext_moepic_splitter {
+public:
+    explicit htp_ext_moepic_splitter(const htp_ext_moepic_config & cfg);
+
+    // Pin hot intermediate channels for an expert in the decode-protected SoC partition.
+    uint32_t pin_decode_hot_channels(uint32_t expert_id, uint32_t requested_channels);
+
+    // Execute one expert invocation in decode or prefill phase with vertical hot/cold splitting
+    // and DuoServe-MoE dual-phase eviction isolation.
+    htp_ext_moepic_step_result execute_expert(uint32_t expert_id, htp_ext_moe_phase phase);
+
+    // Exact mathematical SwiGLU split-FFN equivalence check:
+    // y_total[d_model] = sum_{c < d_hot} W_down[:, c] * silu(W_gate[c].x) * (W_up[c].x)
+    //                  + sum_{c >= d_hot} W_down[:, c] * silu(W_gate[c].x) * (W_up[c].x)
+    static bool split_swiglu_ffn_f32(
+        const float * x,
+        const float * w_gate,
+        const float * w_up,
+        const float * w_down,
+        uint32_t      d_model,
+        uint32_t      d_ff,
+        uint32_t      d_hot,
+        float *       y_soc_out,
+        float *       y_ext_out,
+        float *       y_total_out);
+
+    uint32_t decode_hot_channels(uint32_t expert_id) const;
+    uint32_t prefill_cached_channels(uint32_t expert_id) const;
+    const htp_ext_moepic_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    struct scratch_slot {
+        uint32_t expert_id  = 0;
+        uint32_t n_channels = 0;
+        uint64_t last_use   = 0;
+    };
+
+    htp_ext_moepic_config    cfg_;
+    uint64_t                 eff_budget_bytes_      = 0;
+    uint64_t                 decode_budget_bytes_   = 0;
+    uint64_t                 prefill_budget_bytes_  = 0;
+    uint64_t                 decode_used_bytes_     = 0;
+    uint64_t                 prefill_used_bytes_    = 0;
+    uint64_t                 clock_                 = 0;
+    std::vector<uint32_t>    decode_hot_ch_;
+    std::vector<scratch_slot> prefill_cache_;
+    std::vector<uint32_t>    naive_lru_experts_;
+    uint32_t                 naive_expert_cap_      = 0;
+    htp_ext_moepic_stats     stats_;
 };

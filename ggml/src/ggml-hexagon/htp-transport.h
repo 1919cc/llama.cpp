@@ -121,6 +121,7 @@ enum htp_p2p_wire_format {
     HTP_P2P_WIRE_Q8_0      = 2,
     HTP_P2P_WIRE_KV2_TURBO = 3, // FWHT32 + 2-bit Lloyd-Max (12.8x vs F32)
     HTP_P2P_WIRE_KV2_QJL   = 4, // FWHT32 + 2-bit + 1-bit Fast-QJL sketch (8.0x vs F32)
+    HTP_P2P_WIRE_W158A4    = 5, // BitPrefill FWHT32 + asymmetric group-32 INT4 (6.4x vs F32)
 };
 
 struct htp_p2p_fabric_stats {

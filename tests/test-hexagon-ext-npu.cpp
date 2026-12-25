@@ -1393,6 +1393,189 @@ static int test_exfold_budgeted_moe_expert_folding() {
     return 0;
 }
 
+static int test_moepic_vertical_split_and_duoserve_dual_phase() {
+    // 1. Verify <= 3.60 GiB SoC CDSP ceiling clamp
+    htp_ext_moepic_config cfg;
+    cfg.n_experts             = 64;
+    cfg.d_ff                  = 2048;
+    cfg.bytes_per_channel     = 16384; // 32 MiB/expert -> 64 experts = 2.0 GiB total
+    cfg.soc_vmem_budget_bytes = 5120ULL * 1024 * 1024; // request 5 GiB -> clamped to 3.60 GiB
+    {
+        htp_ext_moepic_splitter clamped(cfg);
+        CHECK(clamped.stats().effective_budget_bytes == 3865470566ULL);
+    }
+
+    // 2. Verify exact mathematical SwiGLU split-FFN equivalence across vertical split ratios
+    constexpr uint32_t D_MODEL = 32;
+    constexpr uint32_t D_FF    = 64;
+    std::vector<float> x(D_MODEL);
+    std::vector<float> w_gate((size_t) D_FF * D_MODEL);
+    std::vector<float> w_up((size_t) D_FF * D_MODEL);
+    std::vector<float> w_down((size_t) D_MODEL * D_FF);
+    for (uint32_t i = 0; i < D_MODEL; ++i) {
+        x[i] = std::sin(0.37f * (float) (i + 1)) * 0.8f;
+    }
+    for (size_t i = 0; i < w_gate.size(); ++i) {
+        w_gate[i] = std::cos(0.11f * (float) (i + 3)) * 0.15f;
+        w_up[i]   = std::sin(0.19f * (float) (i + 5)) * 0.15f;
+    }
+    for (size_t i = 0; i < w_down.size(); ++i) {
+        w_down[i] = std::cos(0.23f * (float) (i + 7)) * 0.12f;
+    }
+
+    std::vector<float> ref_soc(D_MODEL), ref_ext(D_MODEL), ref_tot(D_MODEL);
+    CHECK(htp_ext_moepic_splitter::split_swiglu_ffn_f32(
+        x.data(), w_gate.data(), w_up.data(), w_down.data(),
+        D_MODEL, D_FF, D_FF, ref_soc.data(), ref_ext.data(), ref_tot.data()));
+
+    for (uint32_t d_hot : { 16u, 32u, 48u }) {
+        std::vector<float> y_soc(D_MODEL), y_ext(D_MODEL), y_tot(D_MODEL);
+        CHECK(htp_ext_moepic_splitter::split_swiglu_ffn_f32(
+            x.data(), w_gate.data(), w_up.data(), w_down.data(),
+            D_MODEL, D_FF, d_hot, y_soc.data(), y_ext.data(), y_tot.data()));
+        float max_err = 0.0f;
+        for (uint32_t m = 0; m < D_MODEL; ++m) {
+            const float err = std::fabs(y_tot[m] - ref_tot[m]);
+            if (err > max_err) max_err = err;
+        }
+        CHECK(max_err < 1e-5f);
+    }
+
+    // 3. Verify MoEpic overlap speedup & DuoServe-MoE dual-phase prefill burst eviction isolation
+    // Budget 256 MiB for 64 x 32 MiB experts (fits only 8 full experts in naive LRU,
+    // or 12 experts at 50% vertical split in the 75% decode-hot partition).
+    cfg.soc_vmem_budget_bytes = 256ULL * 1024 * 1024;
+    cfg.decode_hot_fraction   = 0.75;
+    htp_ext_moepic_splitter splitter(cfg);
+
+    for (uint32_t e = 0; e < 12u; ++e) {
+        const uint32_t pinned = splitter.pin_decode_hot_channels(e, 1024u);
+        CHECK(pinned == 1024u);
+    }
+    CHECK(splitter.stats().soc_resident_bytes <= cfg.soc_vmem_budget_bytes);
+
+    // Run 12 decode steps on hot split experts -> verify overlapped speedup vs unsplit fetch
+    for (uint32_t e = 0; e < 12u; ++e) {
+        const auto step = splitter.execute_expert(e, HTP_EXT_MOE_PHASE_DECODE);
+        CHECK(step.hot_channels == 1024u);
+        CHECK(step.cold_channels == 1024u);
+        CHECK(!step.evicted_decode_hot);
+        CHECK(step.overlapped_us < step.unsplit_baseline_us * 0.65);
+    }
+
+    // Run adversarial 64-expert prefill burst touching all cold experts 12..63
+    for (uint32_t e = 12u; e < 64u; ++e) {
+        const auto step = splitter.execute_expert(e, HTP_EXT_MOE_PHASE_PREFILL);
+        CHECK(step.hot_channels + step.cold_channels == cfg.d_ff);
+        CHECK(!step.evicted_decode_hot);
+        CHECK(splitter.stats().soc_resident_bytes <= cfg.soc_vmem_budget_bytes);
+    }
+
+    // All 12 decode-hot experts must retain 100% of their 1024 pinned channels (0 evictions),
+    // while reference unified LRU suffered decode-hot evictions from the prefill burst.
+    for (uint32_t e = 0; e < 12u; ++e) {
+        CHECK(splitter.decode_hot_channels(e) == 1024u);
+    }
+    CHECK(splitter.stats().decode_hot_evictions == 0);
+    CHECK(splitter.stats().naive_decode_evictions >= 6u);
+    CHECK(splitter.stats().total_overlapped_us < splitter.stats().total_baseline_us * 0.50);
+    return 0;
+}
+
+static int test_bitprefill_w158a4_prefill_codec_and_loopback() {
+    // 1. Verify exact wire sizing (20 B / 32 floats = 6.40x vs F32, 3.20x vs F16) including tail
+    CHECK(htp_ext_compressed_nbytes(32, HTP_EXT_COMP_W158A4) == 20u);
+    CHECK(htp_ext_compressed_nbytes(37, HTP_EXT_COMP_W158A4) == 40u);
+    CHECK(htp_ext_compressed_nbytes(1024, HTP_EXT_COMP_W158A4) == 640u);
+
+    // 2. Heavy-tailed prefill activation vector with 10x channel outliers:
+    // verify FWHT32 + group-32 asymmetric INT4 achieves >= 0.995 cosine similarity
+    constexpr size_t N = 1024;
+    std::vector<float> src(N), dst(N, 0.0f);
+    for (size_t i = 0; i < N; ++i) {
+        float v = std::sin(0.29f * (float) i) * 0.65f + std::cos(0.13f * (float) i) * 0.35f;
+        if ((i % 32u) == 7u) {
+            v = (i % 64u == 7u) ? 9.5f : -8.5f; // strong activation outlier per block
+        }
+        src[i] = v;
+    }
+
+    std::vector<uint8_t> wire(htp_ext_compressed_nbytes(N, HTP_EXT_COMP_W158A4));
+    const size_t written = htp_ext_compress_f32(src.data(), N, HTP_EXT_COMP_W158A4, wire.data(), wire.size());
+    CHECK(written == 640u);
+    CHECK(htp_ext_decompress_f32(wire.data(), written, N, HTP_EXT_COMP_W158A4, dst.data()));
+
+    double dot = 0.0, ns = 0.0, nd = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        dot += (double) src[i] * (double) dst[i];
+        ns  += (double) src[i] * (double) src[i];
+        nd  += (double) dst[i] * (double) dst[i];
+    }
+    const double cos_sim = dot / (std::sqrt(ns) * std::sqrt(nd));
+    CHECK(cos_sim >= 0.995);
+
+    // Non-multiple-of-32 tail roundtrip (n = 37)
+    constexpr size_t N_TAIL = 37;
+    std::vector<float> tail_src(N_TAIL), tail_dst(N_TAIL, 0.0f);
+    for (size_t i = 0; i < N_TAIL; ++i) {
+        tail_src[i] = std::cos(0.41f * (float) (i + 1)) * 1.5f;
+    }
+    std::vector<uint8_t> tail_wire(htp_ext_compressed_nbytes(N_TAIL, HTP_EXT_COMP_W158A4));
+    CHECK(htp_ext_compress_f32(tail_src.data(), N_TAIL, HTP_EXT_COMP_W158A4, tail_wire.data(), tail_wire.size()) == 40u);
+    CHECK(htp_ext_decompress_f32(tail_wire.data(), 40u, N_TAIL, HTP_EXT_COMP_W158A4, tail_dst.data()));
+    double tdot = 0.0, tns = 0.0, tnd = 0.0;
+    for (size_t i = 0; i < N_TAIL; ++i) {
+        tdot += (double) tail_src[i] * (double) tail_dst[i];
+        tns  += (double) tail_src[i] * (double) tail_src[i];
+        tnd  += (double) tail_dst[i] * (double) tail_dst[i];
+    }
+    CHECK(tdot / (std::sqrt(tns) * std::sqrt(tnd)) >= 0.992);
+
+    // 3. End-to-end loopback + P2P fabric compressed W1.58A4 wire verification & AER fail-closed
+    const auto caps0 = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 0, true);
+    const auto caps1 = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 1, true);
+    CHECK((caps0.link_comp_mask & (1u << HTP_EXT_COMP_W158A4)) != 0u);
+
+    htp_ext_loopback_device dev0(caps0, 4 * 1024 * 1024, 4, 64 * 1024);
+    htp_ext_loopback_device dev1(caps1, 4 * 1024 * 1024, 4, 64 * 1024);
+    const uint64_t a0 = dev0.alloc_device(N * sizeof(float), 128, HTP_EXT_MEM_SCRATCH);
+    const uint64_t a1 = dev1.alloc_device(N * sizeof(float), 128, HTP_EXT_MEM_SCRATCH);
+    CHECK(a0 != 0 && a1 != 0);
+
+    const uint64_t t_h2d = dev0.submit_h2d_f32(a0, src.data(), N, HTP_EXT_COMP_W158A4);
+    CHECK(t_h2d != 0 && dev0.wait_ticket(t_h2d));
+    CHECK(dev0.stats().h2d_wire_bytes == 640u);
+    CHECK(dev0.stats().h2d_bytes == N * sizeof(float));
+
+    htp_transport_endpoint ep0, ep1;
+    ep0.endpoint_id = 0; ep0.caps = caps0;
+    ep1.endpoint_id = 1; ep1.caps = caps1;
+    htp_mhi_transport_session s0(ep0, &dev0);
+    htp_mhi_transport_session s1(ep1, &dev1);
+    htp_mhi_p2p_fabric fabric({ &s0, &s1 });
+
+    CHECK(fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_W158A4));
+    CHECK(fabric.stats().wire_bytes == 640u);
+    CHECK(fabric.stats().logical_bytes == N * sizeof(float));
+
+    std::vector<float> rx(N, 0.0f);
+    const uint64_t t_d2h = dev1.submit_d2h_f32(rx.data(), a1, N, HTP_EXT_COMP_NONE);
+    CHECK(t_d2h != 0 && dev1.wait_ticket(t_d2h));
+    double rdot = 0.0, rns = 0.0, rnd = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        rdot += (double) src[i] * (double) rx[i];
+        rns  += (double) src[i] * (double) src[i];
+        rnd  += (double) rx[i]  * (double) rx[i];
+    }
+    CHECK(rdot / (std::sqrt(rns) * std::sqrt(rnd)) >= 0.990);
+
+    // Fail-closed under AER fault
+    s1.inject_aer_fault();
+    CHECK(!fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_W158A4));
+    CHECK(fabric.stats().n_fault_aborts == 1u);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -1420,6 +1603,8 @@ int main() {
     if (test_conserve_conversation_level_disagg_scheduler() != 0) return 1;
     if (test_deltas_gdn_state_drift_hybrid_kv_eviction() != 0) return 1;
     if (test_exfold_budgeted_moe_expert_folding() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 26 SUITES PASSED\n");
+    if (test_moepic_vertical_split_and_duoserve_dual_phase() != 0) return 1;
+    if (test_bitprefill_w158a4_prefill_codec_and_loopback() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 28 SUITES PASSED\n");
     return 0;
 }
