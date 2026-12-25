@@ -88,6 +88,7 @@ struct htp_context {
 
     bool                   hmx_enabled;
     bool                   hmx_powered;    // current HMX power state, managed by power_up/down/set_batch_clocks
+    bool                   clk_valid;      // false after power_down until set_batch_clocks/power_up re-votes DCVS_v3
     bool                   etm;
     uint32_t               power_mode;
     uint32_t               clk_core_min;   // last voted DCVS_v3 / HMX corners to avoid redundant HAP calls

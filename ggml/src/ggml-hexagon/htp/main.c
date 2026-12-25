@@ -566,6 +566,7 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
 
     ctx->power_mode    = power_mode;
     ctx->hmx_powered   = true;
+    ctx->clk_valid     = true;
     ctx->clk_core_min  = pwr->core_min_corner;
     ctx->clk_core_max  = pwr->core_max_corner;
     ctx->clk_core_tgt  = pwr->core_target_corner;
@@ -589,21 +590,46 @@ static void power_down(struct htp_context * ctx) {
     HAP_power_request_t request;
     int err;
 
+#if __HVX_ARCH__ >= 75
+    const bool drop_hmx_clk =
+        ctx->clk_hmx_min != HAP_DCVS_EXP_VCORNER_MIN_SVS ||
+        ctx->clk_hmx_max != HAP_DCVS_EXP_VCORNER_MIN_SVS ||
+        ctx->clk_hmx_tgt != HAP_DCVS_EXP_VCORNER_MIN_SVS ||
+        ctx->clk_hmx_perf != HAP_CLK_PERF_LOW;
+    if (ctx->hmx_powered || drop_hmx_clk) {
+        memset(&request, 0, sizeof(request));
+        request.type = HAP_power_set_HMX_v2;
+        if (ctx->hmx_powered) {
+            request.hmx_v2.set_power = TRUE;
+            request.hmx_v2.power_up  = FALSE;
+        }
+        if (drop_hmx_clk) {
+            request.hmx_v2.set_clock     = TRUE;
+            request.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+            request.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+            request.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+            request.hmx_v2.perf_mode     = HAP_CLK_PERF_LOW;
+        }
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            FARF(ERROR, "failed to power off HMX : 0x%08x", (unsigned) err);
+        }
+        ctx->hmx_powered  = false;
+        ctx->clk_hmx_min  = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+        ctx->clk_hmx_max  = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+        ctx->clk_hmx_tgt  = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+        ctx->clk_hmx_perf = HAP_CLK_PERF_LOW;
+    }
+#else
     if (ctx->hmx_powered) {
         memset(&request, 0, sizeof(request));
-#if __HVX_ARCH__ >= 75
-        request.type             = HAP_power_set_HMX_v2;
-        request.hmx_v2.set_power = TRUE;
-        request.hmx_v2.power_up  = FALSE;
-#else
         request.type         = HAP_power_set_HMX;
         request.hmx.power_up = FALSE;
-#endif
         if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
             FARF(ERROR, "failed to power off HMX : 0x%08x", (unsigned) err);
         }
         ctx->hmx_powered = false;
     }
+#endif
 
     memset(&request, 0, sizeof(request));
     request.type         = HAP_power_set_HVX;
@@ -620,6 +646,23 @@ static void power_down(struct htp_context * ctx) {
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to drop the clock votes : 0x%08x", (unsigned) err);
     }
+    ctx->clk_valid = false;
+}
+
+// Power on HVX only when waking from idle; set_batch_clocks votes the exact phase clocks and HMX state
+static int power_wake_hvx(struct htp_context * ctx) {
+    HAP_power_request_t request;
+    int err;
+
+    memset(&request, 0, sizeof(request));
+    request.type         = HAP_power_set_HVX;
+    request.hvx.power_up = TRUE;
+    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        FARF(ERROR, "failed to power on HVX : 0x%08x", (unsigned) err);
+        return err;
+    }
+    ctx->clk_valid = false;
+    return AEE_SUCCESS;
 }
 
 static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint32_t clk_ovr) {
@@ -695,12 +738,13 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     }
 
     const bool want_hmx_power = !(no_hmx && hmx_gate != 0);
-    if (no_hmx && use_mb) {
+    if (!want_hmx_power || (no_hmx && use_mb)) {
         hmx_min = hmx_max = hmx_tgt = HAP_DCVS_EXP_VCORNER_MIN_SVS;
         hmx_perf = HAP_CLK_PERF_LOW;
     }
 
     const bool dcvs_changed =
+        !ctx->clk_valid ||
         ctx->clk_core_min  != core_min  || ctx->clk_core_max  != core_max  || ctx->clk_core_tgt  != core_tgt  ||
         ctx->clk_bus_min   != bus_min   || ctx->clk_bus_max   != bus_max   || ctx->clk_bus_tgt   != bus_tgt   ||
         ctx->clk_prot_bus  != prot_bus  || ctx->clk_ddr_perf  != ddr_perf  ||
@@ -722,6 +766,10 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     if (dcvs_changed) {
         memset(&request, 0, sizeof(request));
         request.type                              = HAP_power_set_DCVS_v3;
+        if (!ctx->clk_valid) {
+            request.dcvs_v3.set_dcvs_enable = TRUE;
+            request.dcvs_v3.dcvs_enable     = pwr->dcvs_enable;
+        }
         request.dcvs_v3.set_core_params           = TRUE;
         request.dcvs_v3.core_params.min_corner    = core_min;
         request.dcvs_v3.core_params.max_corner    = core_max;
@@ -730,7 +778,7 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
         request.dcvs_v3.bus_params.min_corner     = bus_min;
         request.dcvs_v3.bus_params.max_corner     = bus_max;
         request.dcvs_v3.bus_params.target_corner  = bus_tgt;
-        if (ctx->clk_sleep_dis != sleep_dis) {
+        if (!ctx->clk_valid || ctx->clk_sleep_dis != sleep_dis) {
             request.dcvs_v3.set_sleep_disable = TRUE;
             request.dcvs_v3.sleep_disable     = sleep_dis;
         }
@@ -747,6 +795,7 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
         if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
             FARF(ERROR, "failed to set the core and bus clocks : 0x%08x", (unsigned) err);
         } else {
+            ctx->clk_valid     = true;
             ctx->clk_core_min  = core_min;
             ctx->clk_core_max  = core_max;
             ctx->clk_core_tgt  = core_tgt;
@@ -785,6 +834,17 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
             ctx->clk_hmx_max  = hmx_max;
             ctx->clk_hmx_tgt  = hmx_tgt;
             ctx->clk_hmx_perf = hmx_perf;
+        }
+    }
+#else
+    if (hmx_pwr_changed) {
+        memset(&request, 0, sizeof(request));
+        request.type         = HAP_power_set_HMX;
+        request.hmx.power_up = want_hmx_power ? TRUE : FALSE;
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            FARF(ERROR, "failed to update HMX power : 0x%08x", (unsigned) err);
+        } else {
+            ctx->hmx_powered = want_hmx_power;
         }
     }
 #endif
@@ -1826,7 +1886,7 @@ static void htp_main_thread(void * context) {
         if (err == 0) {
             n_err = 0;
             if (idle) {
-                if (power_up(ctx, ctx->power_mode) != AEE_SUCCESS) {
+                if (power_wake_hvx(ctx) != AEE_SUCCESS) {
                     break;
                 }
                 idle = false;
