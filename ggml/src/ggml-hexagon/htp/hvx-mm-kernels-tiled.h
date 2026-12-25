@@ -2007,7 +2007,6 @@ static void tiled_vec_dot_q6_k_32x1(const uint32_t n, void * restrict s, const v
         const uint32_t cnt = (k0 + HTP_MM_TILED_Q8_CHUNK <= n_k_tiles) ? HTP_MM_TILED_Q8_CHUNK : (n_k_tiles - k0);
         hvx_tiled_q8_stage_l1d(l1d, y_q, k0, cnt);
 
-        HVX_Vector v_chunk_qf = Q6_V_vzero();
         for (uint32_t kt = 0; kt < cnt; kt++) {
             const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + (k0 + kt) * 896);
             const hvx_tiled_q8_tile_t * restrict t = &l1d[kt];
@@ -2017,9 +2016,8 @@ static void tiled_vec_dot_q6_k_32x1(const uint32_t n, void * restrict s, const v
             HVX_Vector     q_tile  = Q6_Vqf32_vadd_Vqf32Vqf32(
                 Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(v_sums)), Q6_V_lo_W(v_scale)),
                 Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(v_sums)), Q6_V_hi_W(v_scale)));
-            v_chunk_qf = Q6_Vqf32_vadd_Vqf32Vqf32(v_chunk_qf, q_tile);
+            v_acc_sf = hvx_tiled_acc_f32(v_acc_sf, q_tile);
         }
-        v_acc_sf = hvx_tiled_acc_f32(v_acc_sf, v_chunk_qf);
     }
 
     store_row(s, valid_rows, v_acc_sf, sz);
