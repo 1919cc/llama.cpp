@@ -2161,3 +2161,363 @@ bool htp_ext_conserve_scheduler::end_conversation(uint64_t conv_id) {
     }
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// DeltaS GDN State-Drift Hybrid KV Eviction & KV2_TURBO Tiering Policy
+// ---------------------------------------------------------------------------
+
+htp_ext_deltas_kv_policy::htp_ext_deltas_kv_policy(const htp_ext_deltas_config & cfg)
+    : cfg_(cfg) {
+    eff_budget_ = (std::min)(cfg_.kv_budget_bytes, cfg_.soc_vmem_budget_bytes);
+    stats_.effective_budget = eff_budget_;
+}
+
+float htp_ext_deltas_kv_policy::compute_state_drift_f32(
+        const float * s_before,
+        const float * s_after,
+        size_t        n) {
+    if (!s_before || !s_after || n == 0) {
+        return 0.0f;
+    }
+    double diff_sq = 0.0;
+    double base_sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double b = (double) s_before[i];
+        const double d = (double) s_after[i] - b;
+        diff_sq += d * d;
+        base_sq += b * b;
+    }
+    return (float) (std::sqrt(diff_sq) / (std::sqrt(base_sq) + 1e-6));
+}
+
+uint64_t htp_ext_deltas_kv_policy::bytes_for_tier(htp_ext_deltas_kv_tier tier) const {
+    if (tier == HTP_EXT_KV_TIER_PINNED) {
+        return cfg_.kv_fp16_bytes_per_tok;
+    }
+    if (tier == HTP_EXT_KV_TIER_KV2) {
+        // TurboQuant 2-bit KV codec: 2.5 bpw = 5/32 of FP16 (6.40x compression)
+        const uint64_t comp = (cfg_.kv_fp16_bytes_per_tok * 5ULL + 31ULL) / 32ULL;
+        return comp > 0 ? comp : 1ULL;
+    }
+    return 0ULL;
+}
+
+void htp_ext_deltas_kv_policy::enforce_budget() {
+    const size_t total = slots_.size();
+    const size_t recent_start = total > cfg_.n_recent ? (total - cfg_.n_recent) : 0;
+
+    auto current_bytes = [&]() -> uint64_t {
+        uint64_t sum = 0;
+        for (const auto & s : slots_) {
+            sum += bytes_for_tier(s.tier);
+        }
+        return sum;
+    };
+
+    uint64_t used = current_bytes();
+    if (used <= eff_budget_) {
+        return;
+    }
+
+    // Collect unprotected middle indices sorted by ascending GDN state drift
+    std::vector<size_t> mid;
+    mid.reserve(total);
+    for (size_t i = cfg_.n_sink; i < recent_start; ++i) {
+        if (slots_[i].tier != HTP_EXT_KV_TIER_EVICTED) {
+            mid.push_back(i);
+        }
+    }
+    std::stable_sort(mid.begin(), mid.end(), [&](size_t a, size_t b) {
+        return slots_[a].drift < slots_[b].drift;
+    });
+
+    // Pass 1: demote lowest-drift pinned middle tokens to KV2_TURBO (6.40x compression)
+    for (size_t idx : mid) {
+        if (used <= eff_budget_) {
+            break;
+        }
+        if (slots_[idx].tier == HTP_EXT_KV_TIER_PINNED) {
+            const uint64_t before = bytes_for_tier(HTP_EXT_KV_TIER_PINNED);
+            const uint64_t after  = bytes_for_tier(HTP_EXT_KV_TIER_KV2);
+            slots_[idx].tier = HTP_EXT_KV_TIER_KV2;
+            used -= (before - after);
+        }
+    }
+
+    // Pass 2: evict lowest-drift middle tokens if still above budget
+    for (size_t idx : mid) {
+        if (used <= eff_budget_) {
+            break;
+        }
+        if (slots_[idx].tier != HTP_EXT_KV_TIER_EVICTED) {
+            used -= bytes_for_tier(slots_[idx].tier);
+            slots_[idx].tier = HTP_EXT_KV_TIER_EVICTED;
+        }
+    }
+}
+
+void htp_ext_deltas_kv_policy::refresh_stats() {
+    stats_.n_pinned         = 0;
+    stats_.n_kv2_compressed = 0;
+    stats_.n_evicted        = 0;
+    stats_.kv_bytes_used    = 0;
+    stats_.kv_bytes_dense   = (uint64_t) slots_.size() * cfg_.kv_fp16_bytes_per_tok;
+    stats_.effective_budget = eff_budget_;
+    stats_.salient_total    = 0;
+    stats_.salient_retained = 0;
+
+    for (const auto & s : slots_) {
+        if (s.tier == HTP_EXT_KV_TIER_PINNED) {
+            stats_.n_pinned++;
+        } else if (s.tier == HTP_EXT_KV_TIER_KV2) {
+            stats_.n_kv2_compressed++;
+        } else {
+            stats_.n_evicted++;
+        }
+        stats_.kv_bytes_used += bytes_for_tier(s.tier);
+        if (s.salient) {
+            stats_.salient_total++;
+            if (s.tier != HTP_EXT_KV_TIER_EVICTED) {
+                stats_.salient_retained++;
+            }
+        }
+    }
+}
+
+htp_ext_deltas_kv_tier htp_ext_deltas_kv_policy::ingest_token(
+        uint32_t token_pos,
+        float    gdn_state_drift,
+        bool     is_salient_hint) {
+    htp_ext_deltas_slot slot;
+    slot.token_pos = token_pos;
+    slot.drift     = gdn_state_drift;
+    slot.salient   = is_salient_hint;
+
+    // Every newly ingested token sits inside the sink or recent window and starts pinned;
+    // non-high-drift tokens demote to KV2_TURBO as they age past n_recent.
+    slot.tier = HTP_EXT_KV_TIER_PINNED;
+    slots_.push_back(slot);
+    stats_.n_tokens_ingested++;
+
+    // Demote any token that just aged out of the recent window with sub-high drift
+    if (slots_.size() > cfg_.n_sink + cfg_.n_recent) {
+        const size_t aged = slots_.size() - 1u - cfg_.n_recent;
+        if (aged >= cfg_.n_sink && slots_[aged].tier == HTP_EXT_KV_TIER_PINNED &&
+            slots_[aged].drift < cfg_.high_drift_threshold) {
+            slots_[aged].tier = HTP_EXT_KV_TIER_KV2;
+        }
+    }
+
+    enforce_budget();
+    refresh_stats();
+    return slots_.back().tier;
+}
+
+htp_ext_deltas_kv_tier htp_ext_deltas_kv_policy::tier_of(uint32_t token_pos) const {
+    for (const auto & s : slots_) {
+        if (s.token_pos == token_pos) {
+            return s.tier;
+        }
+    }
+    return HTP_EXT_KV_TIER_EVICTED;
+}
+
+void htp_ext_deltas_kv_policy::reset() {
+    slots_.clear();
+    stats_ = htp_ext_deltas_stats {};
+    stats_.effective_budget = eff_budget_;
+}
+
+// ---------------------------------------------------------------------------
+// ExFold Training-Free Budgeted MoE Expert Folding Router
+// ---------------------------------------------------------------------------
+
+htp_ext_exfold_router::htp_ext_exfold_router(
+        const htp_ext_exfold_config & cfg,
+        const std::vector<float> &    affinity_matrix)
+    : cfg_(cfg), affinity_(affinity_matrix) {
+    uint32_t vmem_cap = cfg_.cache_capacity;
+    if (cfg_.expert_bytes > 0) {
+        const uint64_t fit = cfg_.soc_vmem_budget_bytes / cfg_.expert_bytes;
+        if (fit < (uint64_t) vmem_cap) {
+            vmem_cap = (uint32_t) fit;
+        }
+    }
+    if (vmem_cap < cfg_.top_k) {
+        vmem_cap = cfg_.top_k;
+    }
+    if (vmem_cap > cfg_.n_experts) {
+        vmem_cap = cfg_.n_experts;
+    }
+    eff_capacity_ = vmem_cap;
+    reset();
+}
+
+void htp_ext_exfold_router::reset() {
+    cache_.clear();
+    base_cache_.clear();
+    ex_clock_   = 0;
+    base_clock_ = 0;
+    stats_ = htp_ext_exfold_stats {};
+    stats_.effective_capacity = eff_capacity_;
+    for (uint32_t e = 0; e < eff_capacity_; ++e) {
+        cache_.push_back({ e, ++ex_clock_ });
+        base_cache_.push_back({ e, ++base_clock_ });
+    }
+    stats_.resident_bytes = (uint64_t) cache_.size() * cfg_.expert_bytes;
+}
+
+bool htp_ext_exfold_router::is_resident(const std::vector<cache_entry> & cache, uint32_t expert_id) const {
+    for (const auto & s : cache) {
+        if (s.expert_id == expert_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void htp_ext_exfold_router::touch_or_insert(std::vector<cache_entry> & cache, uint32_t expert_id, uint64_t & clock) {
+    ++clock;
+    for (auto & s : cache) {
+        if (s.expert_id == expert_id) {
+            s.last_use = clock;
+            return;
+        }
+    }
+    if (cache.size() < eff_capacity_) {
+        cache.push_back({ expert_id, clock });
+        return;
+    }
+    size_t victim = 0;
+    for (size_t i = 1; i < cache.size(); ++i) {
+        if (cache[i].last_use < cache[victim].last_use) {
+            victim = i;
+        }
+    }
+    cache[victim].expert_id = expert_id;
+    cache[victim].last_use  = clock;
+}
+
+float htp_ext_exfold_router::affinity(uint32_t a, uint32_t b) const {
+    if (a == b) {
+        return 1.0f;
+    }
+    const size_t idx = (size_t) a * cfg_.n_experts + (size_t) b;
+    if (idx < affinity_.size()) {
+        return affinity_[idx];
+    }
+    return 0.0f;
+}
+
+htp_ext_exfold_step_result htp_ext_exfold_router::route_step(const std::vector<float> & router_logits) {
+    htp_ext_exfold_step_result res;
+    if (router_logits.size() < cfg_.n_experts || cfg_.top_k == 0) {
+        return res;
+    }
+
+    // Select top-k experts by logit and compute normalized softmax weights over top-k
+    std::vector<uint32_t> order(cfg_.n_experts);
+    for (uint32_t i = 0; i < cfg_.n_experts; ++i) {
+        order[i] = i;
+    }
+    const uint32_t k = (std::min)(cfg_.top_k, cfg_.n_experts);
+    std::partial_sort(order.begin(), order.begin() + (ptrdiff_t) k, order.end(), [&](uint32_t a, uint32_t b) {
+        if (router_logits[a] != router_logits[b]) {
+            return router_logits[a] > router_logits[b];
+        }
+        return a < b;
+    });
+
+    float max_l = router_logits[order[0]];
+    std::vector<float> w(k, 0.0f);
+    double w_sum = 0.0;
+    for (uint32_t i = 0; i < k; ++i) {
+        w[i] = std::exp(router_logits[order[i]] - max_l);
+        w_sum += (double) w[i];
+    }
+    for (uint32_t i = 0; i < k; ++i) {
+        w[i] = (float) ((double) w[i] / (w_sum > 0.0 ? w_sum : 1.0));
+    }
+
+    // Baseline LRU accounting (no folding)
+    for (uint32_t i = 0; i < k; ++i) {
+        const uint32_t e = order[i];
+        if (!is_resident(base_cache_, e)) {
+            res.baseline_misses++;
+        }
+        touch_or_insert(base_cache_, e, base_clock_);
+    }
+
+    auto add_executed = [&](uint32_t eid, float weight) {
+        for (size_t j = 0; j < res.executed_experts.size(); ++j) {
+            if (res.executed_experts[j] == eid) {
+                res.executed_weights[j] += weight;
+                return;
+            }
+        }
+        res.executed_experts.push_back(eid);
+        res.executed_weights.push_back(weight);
+    };
+
+    // Pass 1: resident hits execute immediately
+    std::vector<uint32_t> miss_idx;
+    for (uint32_t i = 0; i < k; ++i) {
+        const uint32_t e = order[i];
+        if (is_resident(cache_, e)) {
+            res.n_hits++;
+            touch_or_insert(cache_, e, ex_clock_);
+            add_executed(e, w[i]);
+        } else {
+            miss_idx.push_back(i);
+        }
+    }
+
+    // Pass 2: cold misses in descending weight order: fold eligible low-weight misses onto
+    // highest-affinity resident hot experts, or fetch over PCIe within per-step fetch budget.
+    for (uint32_t idx : miss_idx) {
+        const uint32_t e  = order[idx];
+        const float    we = w[idx];
+
+        uint32_t best_res = 0;
+        float    best_aff = -1.0f;
+        for (const auto & slot : cache_) {
+            const float aff = affinity(e, slot.expert_id);
+            if (aff > best_aff) {
+                best_aff = aff;
+                best_res = slot.expert_id;
+            }
+        }
+
+        const bool budget_left  = res.n_fetched < cfg_.max_pcie_fetches_per_step;
+        const bool can_fold     = (best_aff >= cfg_.min_fold_affinity);
+        const bool should_fold  = can_fold && (we <= cfg_.fold_weight_threshold || !budget_left);
+
+        if (should_fold) {
+            res.n_folded++;
+            const float err = 1.0f - best_aff;
+            if (err > res.max_fold_err) {
+                res.max_fold_err = err;
+            }
+            stats_.sum_fold_affinity += (double) best_aff;
+            touch_or_insert(cache_, best_res, ex_clock_);
+            add_executed(best_res, best_aff * we);
+        } else {
+            res.n_fetched++;
+            touch_or_insert(cache_, e, ex_clock_);
+            add_executed(e, we);
+        }
+    }
+
+    res.step_stall_us     = (double) res.n_fetched * cfg_.pcie_fetch_us;
+    res.baseline_stall_us = (double) res.baseline_misses * cfg_.pcie_fetch_us;
+
+    stats_.n_steps++;
+    stats_.total_hits            += res.n_hits;
+    stats_.total_fetched         += res.n_fetched;
+    stats_.total_folded          += res.n_folded;
+    stats_.total_baseline_misses += res.baseline_misses;
+    stats_.resident_bytes         = (uint64_t) cache_.size() * cfg_.expert_bytes;
+    stats_.total_stall_us        += res.step_stall_us;
+    stats_.baseline_stall_us     += res.baseline_stall_us;
+    return res;
+}

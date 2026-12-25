@@ -738,3 +738,131 @@ private:
     std::vector<conv_state>            active_convs_;
     htp_ext_conserve_stats             stats_;
 };
+
+// DeltaS (arXiv Sep 2026): query-agnostic GDN normalized state-drift hybrid KV eviction
+// and KV2_TURBO precision tiering under the <= 3.60 GiB SoC CDSP vmem ceiling.
+enum htp_ext_deltas_kv_tier {
+    HTP_EXT_KV_TIER_PINNED  = 0, // FP16/Q8 resident on SoC/eNPU (sinks, recent, high-drift)
+    HTP_EXT_KV_TIER_KV2     = 1, // TurboQuant 2-bit compressed (2.5 bpw, 6.40x vs FP16)
+    HTP_EXT_KV_TIER_EVICTED = 2, // evicted low-drift middle token
+};
+
+struct htp_ext_deltas_config {
+    uint32_t n_sink                = 4;
+    uint32_t n_recent              = 32;
+    uint64_t kv_fp16_bytes_per_tok = 256ULL * 1024; // e.g. 256 KiB/tok across full-attn layers
+    uint64_t kv_budget_bytes       = 256ULL * 1024 * 1024;
+    uint64_t soc_vmem_budget_bytes = 3865470566ULL; // 3.60 GiB safe cap (< 3.8 GB CDSP)
+    float    high_drift_threshold  = 0.12f;
+    float    mid_drift_threshold   = 0.04f;
+};
+
+struct htp_ext_deltas_slot {
+    uint32_t                token_pos = 0;
+    float                   drift     = 0.0f;
+    htp_ext_deltas_kv_tier  tier      = HTP_EXT_KV_TIER_PINNED;
+    bool                    salient   = false;
+};
+
+struct htp_ext_deltas_stats {
+    uint64_t n_tokens_ingested  = 0;
+    uint64_t n_pinned           = 0;
+    uint64_t n_kv2_compressed   = 0;
+    uint64_t n_evicted          = 0;
+    uint64_t kv_bytes_used      = 0;
+    uint64_t kv_bytes_dense     = 0;
+    uint64_t effective_budget   = 0;
+    uint64_t salient_total      = 0;
+    uint64_t salient_retained   = 0;
+};
+
+class htp_ext_deltas_kv_policy {
+public:
+    explicit htp_ext_deltas_kv_policy(const htp_ext_deltas_config & cfg);
+
+    static float compute_state_drift_f32(const float * s_before, const float * s_after, size_t n);
+
+    htp_ext_deltas_kv_tier ingest_token(uint32_t token_pos, float gdn_state_drift, bool is_salient_hint = false);
+    htp_ext_deltas_kv_tier tier_of(uint32_t token_pos) const;
+    const htp_ext_deltas_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    uint64_t bytes_for_tier(htp_ext_deltas_kv_tier tier) const;
+    void enforce_budget();
+    void refresh_stats();
+
+    htp_ext_deltas_config            cfg_;
+    uint64_t                         eff_budget_ = 0;
+    std::vector<htp_ext_deltas_slot> slots_;
+    htp_ext_deltas_stats             stats_;
+};
+
+// ExFold (arXiv Aug 2026): training-free budgeted MoE expert folding for PCIe/LPDDR5X
+// cold-miss elimination under strict per-step fetch and <= 3.60 GiB SoC VRAM caps.
+struct htp_ext_exfold_config {
+    uint32_t n_experts                 = 64;
+    uint32_t top_k                     = 4;
+    uint32_t cache_capacity            = 16;
+    uint64_t expert_bytes              = 128ULL * 1024 * 1024;
+    uint64_t soc_vmem_budget_bytes     = 3865470566ULL; // 3.60 GiB safe cap
+    uint32_t max_pcie_fetches_per_step = 1;
+    float    fold_weight_threshold     = 0.30f;
+    float    min_fold_affinity         = 0.80f;
+    double   pcie_fetch_us             = 180.0;
+};
+
+struct htp_ext_exfold_step_result {
+    std::vector<uint32_t> executed_experts;
+    std::vector<float>    executed_weights;
+    uint32_t              n_hits         = 0;
+    uint32_t              n_fetched      = 0;
+    uint32_t              n_folded       = 0;
+    uint32_t              baseline_misses = 0;
+    double                step_stall_us  = 0.0;
+    double                baseline_stall_us = 0.0;
+    float                 max_fold_err   = 0.0f;
+};
+
+struct htp_ext_exfold_stats {
+    uint64_t n_steps              = 0;
+    uint64_t total_hits           = 0;
+    uint64_t total_fetched        = 0;
+    uint64_t total_folded         = 0;
+    uint64_t total_baseline_misses = 0;
+    uint32_t effective_capacity   = 0;
+    uint64_t resident_bytes       = 0;
+    double   total_stall_us       = 0.0;
+    double   baseline_stall_us    = 0.0;
+    double   sum_fold_affinity    = 0.0;
+};
+
+class htp_ext_exfold_router {
+public:
+    htp_ext_exfold_router(const htp_ext_exfold_config & cfg, const std::vector<float> & affinity_matrix);
+
+    htp_ext_exfold_step_result route_step(const std::vector<float> & router_logits);
+
+    uint32_t effective_capacity() const { return eff_capacity_; }
+    const htp_ext_exfold_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    struct cache_entry {
+        uint32_t expert_id = 0;
+        uint64_t last_use  = 0;
+    };
+
+    bool is_resident(const std::vector<cache_entry> & cache, uint32_t expert_id) const;
+    void touch_or_insert(std::vector<cache_entry> & cache, uint32_t expert_id, uint64_t & clock);
+    float affinity(uint32_t a, uint32_t b) const;
+
+    htp_ext_exfold_config    cfg_;
+    std::vector<float>       affinity_;
+    uint32_t                 eff_capacity_ = 0;
+    uint64_t                 ex_clock_     = 0;
+    uint64_t                 base_clock_   = 0;
+    std::vector<cache_entry> cache_;
+    std::vector<cache_entry> base_cache_;
+    htp_ext_exfold_stats     stats_;
+};

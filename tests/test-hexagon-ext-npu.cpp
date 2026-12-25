@@ -1284,6 +1284,115 @@ static int test_conserve_conversation_level_disagg_scheduler() {
     return 0;
 }
 
+static int test_deltas_gdn_state_drift_hybrid_kv_eviction() {
+    // 1. Verify exact Frobenius state drift calculation
+    constexpr size_t N_STATE = 256;
+    std::vector<float> s0(N_STATE), s1(N_STATE);
+    for (size_t i = 0; i < N_STATE; ++i) {
+        s0[i] = (float) ((int) (i % 13) - 6) * 0.25f;
+        s1[i] = 1.20f * s0[i];
+    }
+    CHECK(htp_ext_deltas_kv_policy::compute_state_drift_f32(s0.data(), s0.data(), N_STATE) == 0.0f);
+    const float drift_20 = htp_ext_deltas_kv_policy::compute_state_drift_f32(s0.data(), s1.data(), N_STATE);
+    CHECK(std::fabs(drift_20 - 0.20f) < 1e-4f);
+
+    // 2. Hybrid KV eviction under strict <= 3.60 GiB SoC cap with 4x compression target
+    htp_ext_deltas_config cfg;
+    cfg.n_sink                = 4;
+    cfg.n_recent              = 16;
+    cfg.kv_fp16_bytes_per_tok = 256ULL * 1024;          // 256 KiB/tok
+    cfg.kv_budget_bytes       = 5120ULL * 1024 * 1024;  // request 5.0 GiB -> clamped to 3.60 GiB
+    cfg.soc_vmem_budget_bytes = 3865470566ULL;
+    {
+        htp_ext_deltas_kv_policy clamp_pol(cfg);
+        CHECK(clamp_pol.stats().effective_budget == cfg.soc_vmem_budget_bytes);
+    }
+
+    // Tight 12 MiB budget for 256 tokens (dense = 64 MiB -> >5.3x compression required,
+    // triggering both KV2_TURBO tiering and Pass-2 low-drift eviction)
+    cfg.kv_budget_bytes = 12ULL * 1024 * 1024;
+    htp_ext_deltas_kv_policy policy(cfg);
+    constexpr uint32_t N_TOKENS = 256;
+    for (uint32_t pos = 0; pos < N_TOKENS; ++pos) {
+        const bool is_needle = (pos >= 16u && pos < 220u && (pos % 17u == 0u));
+        const float drift = is_needle ? 0.28f : ((pos % 5u == 0u) ? 0.06f : 0.012f);
+        policy.ingest_token(pos, drift, is_needle);
+    }
+
+    const auto & st = policy.stats();
+    CHECK(st.n_tokens_ingested == N_TOKENS);
+    CHECK(st.kv_bytes_used <= cfg.kv_budget_bytes);
+    CHECK(st.kv_bytes_used <= cfg.soc_vmem_budget_bytes);
+    CHECK(st.kv_bytes_dense == (uint64_t) N_TOKENS * cfg.kv_fp16_bytes_per_tok);
+    CHECK(st.kv_bytes_used * 3ULL < st.kv_bytes_dense);
+    CHECK(st.n_kv2_compressed > 0 && st.n_evicted > 0);
+    // All sink tokens and recent window tokens remain pinned
+    for (uint32_t pos = 0; pos < cfg.n_sink; ++pos) {
+        CHECK(policy.tier_of(pos) == HTP_EXT_KV_TIER_PINNED);
+    }
+    for (uint32_t pos = N_TOKENS - cfg.n_recent; pos < N_TOKENS; ++pos) {
+        CHECK(policy.tier_of(pos) == HTP_EXT_KV_TIER_PINNED);
+    }
+    // Salient (high GDN state-drift) needle tokens must achieve 100% retention
+    CHECK(st.salient_total >= 10u);
+    CHECK(st.salient_retained == st.salient_total);
+    return 0;
+}
+
+static int test_exfold_budgeted_moe_expert_folding() {
+    htp_ext_exfold_config cfg;
+    cfg.n_experts                 = 32;
+    cfg.top_k                     = 4;
+    cfg.cache_capacity            = 24; // capped down by SoC vmem budget below
+    cfg.expert_bytes              = 320ULL * 1024 * 1024;
+    cfg.soc_vmem_budget_bytes     = 3865470566ULL; // 3.60 GiB -> fits at most 11 experts
+    cfg.max_pcie_fetches_per_step = 1;
+    cfg.fold_weight_threshold     = 0.28f;
+    cfg.min_fold_affinity         = 0.82f;
+    cfg.pcie_fetch_us             = 180.0;
+
+    // Build structured 4-cluster expert affinity matrix: experts in the same cluster
+    // (i % 4 == j % 4) share cosine affinity 0.91 so every cold expert has resident twins.
+    std::vector<float> aff((size_t) cfg.n_experts * cfg.n_experts, 0.20f);
+    for (uint32_t i = 0; i < cfg.n_experts; ++i) {
+        for (uint32_t j = 0; j < cfg.n_experts; ++j) {
+            if (i == j) {
+                aff[(size_t) i * cfg.n_experts + j] = 1.0f;
+            } else if ((i % 4u) == (j % 4u)) {
+                aff[(size_t) i * cfg.n_experts + j] = 0.91f;
+            }
+        }
+    }
+
+    htp_ext_exfold_router router(cfg, aff);
+    CHECK(router.effective_capacity() == 11u);
+    CHECK(router.stats().resident_bytes <= cfg.soc_vmem_budget_bytes);
+
+    for (uint32_t step = 0; step < 64u; ++step) {
+        std::vector<float> logits(cfg.n_experts, -5.0f);
+        // 1 strong hot expert, 1 strong cold expert (fetched), 2 weaker cold experts (folded)
+        logits[step % 8u]               = 3.2f;
+        logits[11u + (step % 10u)]      = 2.9f;
+        logits[21u + (step % 9u)]       = 1.1f;
+        logits[12u + ((step * 3u) % 9u)] = 0.9f;
+
+        const auto res = router.route_step(logits);
+        CHECK(res.n_hits + res.n_fetched + res.n_folded == cfg.top_k);
+        CHECK(res.n_fetched <= cfg.max_pcie_fetches_per_step);
+        CHECK(res.max_fold_err <= 0.18f + 1e-5f);
+        CHECK(!res.executed_experts.empty());
+    }
+
+    const auto & st = router.stats();
+    CHECK(st.n_steps == 64u);
+    CHECK(st.resident_bytes <= cfg.soc_vmem_budget_bytes);
+    CHECK(st.total_folded > 60u);
+    CHECK(st.total_stall_us < st.baseline_stall_us * 0.60);
+    const double avg_aff = st.sum_fold_affinity / (double) st.total_folded;
+    CHECK(avg_aff >= 0.85);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -1309,6 +1418,8 @@ int main() {
     if (test_p2p_fabric_moe_alltoall_compressed() != 0) return 1;
     if (test_psr_deterministic_cache_aware_routing() != 0) return 1;
     if (test_conserve_conversation_level_disagg_scheduler() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 24 SUITES PASSED\n");
+    if (test_deltas_gdn_state_drift_hybrid_kv_eviction() != 0) return 1;
+    if (test_exfold_budgeted_moe_expert_folding() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 26 SUITES PASSED\n");
     return 0;
 }
