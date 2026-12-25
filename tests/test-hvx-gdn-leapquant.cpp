@@ -265,16 +265,43 @@ static bool test_suite_4_prefix_checkpoint_resume(void) {
     return (max_resume_diff == 0.0 && min_cos_vs_ref >= 0.9995);
 }
 
+static bool test_suite_5_deltas_state_drift() {
+    const uint32_t n = HTP_GDN_LQ_SK * HTP_GDN_LQ_SV;
+    std::vector<float> s_base(n), s_scaled(n), s_bg(n), s_needle(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        s_base[i]   = 0.5f * rand_sym();
+        s_scaled[i] = 1.25f * s_base[i];
+        s_bg[i]     = 0.99f * s_base[i];
+        s_needle[i] = s_base[i] + ((i % 7u == 0u) ? 0.8f : 0.0f);
+    }
+
+    const float d_zero   = htp_gdn_deltas_drift_f32(s_base.data(), s_base.data(), n);
+    const float d_scale  = htp_gdn_deltas_drift_f32(s_base.data(), s_scaled.data(), n);
+    const float d_bg     = htp_gdn_deltas_drift_f32(s_base.data(), s_bg.data(), n);
+    const float d_needle = htp_gdn_deltas_drift_f32(s_base.data(), s_needle.data(), n);
+
+    // Non-multiple-of-32 tail verification
+    const float d_tail = htp_gdn_deltas_drift_f32(s_base.data(), s_scaled.data(), 1003u);
+
+    std::printf("  [Suite 5] DeltaS Frobenius drift: zero=%.3e scale25=%.6f bg=%.6f needle=%.6f tail=%.6f\n",
+                d_zero, d_scale, d_bg, d_needle, d_tail);
+    return (d_zero == 0.0f &&
+            fabs(d_scale - 0.25) < 1e-4 &&
+            fabs(d_tail - 0.25) < 1e-4 &&
+            d_needle > d_bg * 3.0f);
+}
+
 int main(void) {
     std::printf("=== HVX-GDN-LeapQuant Unit & Recurrence Verification ===\n");
     const bool s1 = test_suite_1_footprint_and_outliers();
     const bool s2 = test_suite_2_matvec_and_ftz_safety();
     const bool s3 = test_suite_3_per_window_leaping_vs_naive();
     const bool s4 = test_suite_4_prefix_checkpoint_resume();
-    if (s1 && s2 && s3 && s4) {
-        std::printf("ALL 4 HVX-GDN-LEAPQUANT SUITES PASSED\n");
+    const bool s5 = test_suite_5_deltas_state_drift();
+    if (s1 && s2 && s3 && s4 && s5) {
+        std::printf("ALL 5 HVX-GDN-LEAPQUANT SUITES PASSED\n");
         return 0;
     }
-    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d\n", (int) s1, (int) s2, (int) s3, (int) s4);
+    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d s5=%d\n", (int) s1, (int) s2, (int) s3, (int) s4, (int) s5);
     return 1;
 }

@@ -499,6 +499,88 @@ static inline void hvx_gdn_lq_dequant_state_hvx(
 
 #endif // __hexagon__ && __HVX__
 
+// DeltaS (arXiv Sep 2026) normalized GDN recurrent-state Frobenius drift:
+// delta = ||S_after - S_before||_F / (||S_before||_F + 1e-6f).
+static inline float htp_gdn_deltas_drift_f32_scalar(
+        const float * s_before,
+        const float * s_after,
+        uint32_t      n) {
+    double diff_sq = 0.0;
+    double base_sq = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const double b = (double) htp_gdn_lq_ftz_f32(s_before[i]);
+        const double d = (double) htp_gdn_lq_ftz_f32(s_after[i]) - b;
+        diff_sq += d * d;
+        base_sq += b * b;
+    }
+    return (float) (sqrt(diff_sq) / (sqrt(base_sq) + 1e-6));
+}
+
+#if defined(__hexagon__) && defined(__HVX__)
+static inline float hvx_gdn_deltas_reduce_sum_f32(HVX_Vector v) {
+    HVX_Vector s = Q6_Vqf32_vadd_VsfVsf(v, Q6_V_vror_VR(v, 64));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 32));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 16));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 8));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 4));
+    const uint32_t u = (uint32_t) Q6_R_vextract_VR(Q6_Vsf_equals_Vqf32(s), 0);
+    float out = 0.0f;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static inline float hvx_gdn_deltas_drift_f32_hvx(
+        const float * restrict s_before,
+        const float * restrict s_after,
+        uint32_t               n) {
+    const HVX_Vector * restrict vb = (const HVX_Vector *) s_before;
+    const HVX_Vector * restrict va = (const HVX_Vector *) s_after;
+    const uint32_t nv = n >> 5;
+    HVX_Vector ds0 = Q6_V_vzero();
+    HVX_Vector ds1 = Q6_V_vzero();
+    HVX_Vector bs0 = Q6_V_vzero();
+    HVX_Vector bs1 = Q6_V_vzero();
+    uint32_t i = 0;
+    for (; i + 1u < nv; i += 2u) {
+        const HVX_Vector b0 = vb[i + 0u];
+        const HVX_Vector b1 = vb[i + 1u];
+        const HVX_Vector d0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(va[i + 0u], b0));
+        const HVX_Vector d1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(va[i + 1u], b1));
+        ds0 = Q6_Vqf32_vadd_Vqf32Vqf32(ds0, Q6_Vqf32_vmpy_VsfVsf(d0, d0));
+        ds1 = Q6_Vqf32_vadd_Vqf32Vqf32(ds1, Q6_Vqf32_vmpy_VsfVsf(d1, d1));
+        bs0 = Q6_Vqf32_vadd_Vqf32Vqf32(bs0, Q6_Vqf32_vmpy_VsfVsf(b0, b0));
+        bs1 = Q6_Vqf32_vadd_Vqf32Vqf32(bs1, Q6_Vqf32_vmpy_VsfVsf(b1, b1));
+    }
+    if (i < nv) {
+        const HVX_Vector b0 = vb[i];
+        const HVX_Vector d0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(va[i], b0));
+        ds0 = Q6_Vqf32_vadd_Vqf32Vqf32(ds0, Q6_Vqf32_vmpy_VsfVsf(d0, d0));
+        bs0 = Q6_Vqf32_vadd_Vqf32Vqf32(bs0, Q6_Vqf32_vmpy_VsfVsf(b0, b0));
+    }
+    float diff_sq = hvx_gdn_deltas_reduce_sum_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(ds0, ds1)));
+    float base_sq = hvx_gdn_deltas_reduce_sum_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(bs0, bs1)));
+    for (uint32_t k = nv << 5; k < n; ++k) {
+        const float b = htp_gdn_lq_ftz_f32(s_before[k]);
+        const float d = htp_gdn_lq_ftz_f32(s_after[k]) - b;
+        diff_sq += d * d;
+        base_sq += b * b;
+    }
+    return sqrtf(diff_sq) / (sqrtf(base_sq) + 1e-6f);
+}
+#endif
+
+static inline float htp_gdn_deltas_drift_f32(
+        const float * s_before,
+        const float * s_after,
+        uint32_t      n) {
+#if defined(__hexagon__) && defined(__HVX__)
+    if ((((uintptr_t) s_before | (uintptr_t) s_after) & 127u) == 0u) {
+        return hvx_gdn_deltas_drift_f32_hvx(s_before, s_after, n);
+    }
+#endif
+    return htp_gdn_deltas_drift_f32_scalar(s_before, s_after, n);
+}
+
 #ifdef __cplusplus
 }
 #endif
