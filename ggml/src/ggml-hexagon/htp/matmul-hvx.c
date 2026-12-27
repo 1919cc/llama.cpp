@@ -514,12 +514,13 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
     struct htp_thread_trace * tr = th->trace;
     const uint32_t n_prefetch = kparams->n_prefetch;
     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
+    dma_queue * dma_q = th->dma_q;
+    bool prev_store_pending = false;
 
     for (uint32_t widx = 0; widx < n_weights; widx++) {
         const struct htp_tensor * restrict src_w = octx->src[widx];
         const struct htp_tensor * restrict dst   = octx->dsts[widx];
         if (!src_w || !dst) continue;
-        dma_queue * dma_q = th->dma_q;
 
         const uint32_t tile_size = htp_tensor_get_tile_size(src_w->type);
         const uint32_t ne00 = src_w->ne[0];
@@ -564,6 +565,10 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr + d * tile_row_transfer_size_aligned,
                                 src_w_row + (dma_addr_t) push_ct * tile_row_stride), aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
             }
+            if (prev_store_pending) {
+                dma_queue_pop(dma_q);
+                prev_store_pending = false;
+            }
 
             for (uint32_t ct = ct_start; ct < ct_end; ct++) {
                 const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -583,10 +588,18 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 }
             }
             const size_t copy_bytes = (size_t) (MIN(end_row, dst->ne[0]) - start_row) * dst_elem_size;
-            dma_sync_write(dma_q, dst->data + (size_t) start_row * dst_elem_size, vtcm_dst_ptr, copy_bytes);
+            if (copy_bytes > 0) {
+                dma_queue_push(dma_q, dma_make_data(dst->data + (size_t) start_row * dst_elem_size, vtcm_dst_ptr),
+                               copy_bytes, copy_bytes, copy_bytes, 1);
+                prev_store_pending = true;
+            }
         } else if (act_nrows <= 32) {
             dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) ct_start * tile_row_stride),
                            aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+            if (prev_store_pending) {
+                dma_queue_pop(dma_q);
+                prev_store_pending = false;
+            }
             bool store_pending = false;
 
             for (uint32_t ct = ct_start; ct < ct_end; ct++) {
@@ -637,9 +650,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 dma_queue_push(dma_q, dma_make_data(dst_addr, vtcm_dst_ptr), dst_row_size, 128, row_bytes, act_nrows);
                 store_pending = true;
             }
-            if (store_pending) {
-                dma_queue_pop(dma_q);
-            }
+            prev_store_pending = store_pending;
         } else {
             dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) ct_start * tile_row_stride),
                            aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
@@ -656,6 +667,19 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 for (uint32_t m0 = 0; m0 < act_nrows; m0 += 32) {
                     const uint32_t m_cnt = MIN(32u, act_nrows - m0);
                     uint32_t r = 0;
+                    if (mmctx->vec_dot_32x4_nx[widx]) {
+                        for (; r + 3 < m_cnt; r += 4) {
+                            mmctx->vec_dot_32x4_nx[widx](ne10, vtcm_dst_ptr + (size_t) r * 128, w_tile,
+                                                         act_data + (size_t) (m0 + r) * act_stride, act_stride,
+                                                         valid_rows, w_scale_ptr, store_row);
+                        }
+                    }
+                    if (mmctx->vec_dot_32x3_nx[widx] && m_cnt - r == 3) {
+                        mmctx->vec_dot_32x3_nx[widx](ne10, vtcm_dst_ptr + (size_t) r * 128, w_tile,
+                                                     act_data + (size_t) (m0 + r) * act_stride, act_stride,
+                                                     valid_rows, w_scale_ptr, store_row);
+                        r += 3;
+                    }
                     for (; r + 1 < m_cnt; r += 2) {
                         const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (m0 + r + 0) * act_stride);
                         const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (m0 + r + 1) * act_stride);
@@ -680,6 +704,9 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 }
             }
         }
+    }
+    if (prev_store_pending) {
+        dma_queue_pop(dma_q);
     }
 }
 
@@ -2386,6 +2413,8 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     uint8_t * restrict act_data = mmctx->vtcm_act;
 
     const uint32_t copy_cnt = MIN(src0_end_row, ne0) - src0_start_row;
+    const size_t copy_bytes = (size_t) copy_cnt * dst_elem_size;
+    bool prev_store_pending = false;
 
     for (uint32_t ie1 = 0; ie1 < n_aids; ++ie1) {  // for each expert
         const int32_t eid = mmctx->ids_data[ie1];
@@ -2413,6 +2442,10 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
             dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * tile_row_transfer_size_aligned, src0_row + (dma_addr_t) push_ct * tile_row_stride),
                            aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
         }
+        if (prev_store_pending) {
+            dma_queue_pop(dma_q);
+            prev_store_pending = false;
+        }
 
         for (uint32_t ct = ct_start; ct < ct_end; ct++) {
             const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -2431,8 +2464,14 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                 push_ct++;
             }
         }
-        dma_sync_write(dma_q, dst_row + (size_t) src0_start_row * dst_elem_size,
-                       vtcm_dst_ptr, (size_t) copy_cnt * dst_elem_size);
+        if (copy_bytes > 0) {
+            dma_queue_push(dma_q, dma_make_data(dst_row + (size_t) src0_start_row * dst_elem_size, vtcm_dst_ptr),
+                           copy_bytes, copy_bytes, copy_bytes, 1);
+            prev_store_pending = true;
+        }
+    }
+    if (prev_store_pending) {
+        dma_queue_pop(dma_q);
     }
 }
 
@@ -2458,6 +2497,8 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
     uint8_t * restrict vtcm_src0_ptr = mmctx->vtcm_src0 + mmctx->vtcm_src0_size_per_hvx * ith;
     uint8_t * restrict vtcm_dst_ptr  = mmctx->vtcm_dst  + mmctx->vtcm_dst_size_per_hvx  * ith;
     uint8_t * restrict act_data = mmctx->vtcm_act;
+    dma_queue * dma_q = th->dma_q;
+    bool prev_store_pending = false;
 
     for (uint32_t ie1 = 0; ie1 < n_aids; ++ie1) {
         const int32_t eid = mmctx->ids_data[ie1];
@@ -2468,7 +2509,6 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
             const struct htp_tensor * restrict src_w = octx->src[p];
             const struct htp_tensor * restrict dst   = octx->dsts[p];
             if (!src_w || !dst) continue;
-            dma_queue * dma_q = th->dma_q;
 
             const uint32_t dst_elem_size = (dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
             const float * exp_scale = mmctx->vtcm_scales[p] ? (mmctx->vtcm_scales[p] + (size_t) eid * mmctx->scales_exp_stride[p]) : NULL;
@@ -2511,6 +2551,10 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * tile_row_transfer_size_aligned, src0_row + (dma_addr_t) push_ct * tile_row_stride),
                                aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
             }
+            if (prev_store_pending) {
+                dma_queue_pop(dma_q);
+                prev_store_pending = false;
+            }
 
             for (uint32_t ct = ct_start; ct < ct_end; ct++) {
                 const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
@@ -2530,8 +2574,15 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 }
             }
             const size_t copy_bytes = (size_t) (MIN(src0_end_row, dst->ne[0]) - src0_start_row) * dst_elem_size;
-            dma_sync_write(dma_q, dst_row + (size_t) src0_start_row * dst_elem_size, vtcm_dst_ptr, copy_bytes);
+            if (copy_bytes > 0) {
+                dma_queue_push(dma_q, dma_make_data(dst_row + (size_t) src0_start_row * dst_elem_size, vtcm_dst_ptr),
+                               copy_bytes, copy_bytes, copy_bytes, 1);
+                prev_store_pending = true;
+            }
         }
+    }
+    if (prev_store_pending) {
+        dma_queue_pop(dma_q);
     }
 }
 
