@@ -2140,15 +2140,18 @@ static bool htp_kparams_solve_repeat_get_rows(
     const int  wtype = tiled ? htp_tiled_type(src0->type) : src0->type;
 
     if (tiled) {
-        if (wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
-            wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_K &&
-            wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
+        if (wtype != GGML_TYPE_F16    && wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 &&
+            wtype != GGML_TYPE_PTQ1_0 && wtype != GGML_TYPE_Q2_K &&
+            wtype != GGML_TYPE_Q4_0   && wtype != GGML_TYPE_Q8_0 && wtype != GGML_TYPE_Q4_K &&
+            wtype != GGML_TYPE_Q5_K   && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
     } else {
-        if (wtype != GGML_TYPE_F32  && wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_BF16 && wtype != GGML_TYPE_I32  &&
-            wtype != GGML_TYPE_Q1_0 && wtype != GGML_TYPE_Q2_0 && wtype != GGML_TYPE_Q4_0 && wtype != GGML_TYPE_Q8_0 &&
-            wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
+        if (wtype != GGML_TYPE_F32    && wtype != GGML_TYPE_F16  && wtype != GGML_TYPE_BF16 && wtype != GGML_TYPE_I32  &&
+            wtype != GGML_TYPE_Q1_0   && wtype != GGML_TYPE_Q2_0 && wtype != GGML_TYPE_Q2_K &&
+            wtype != GGML_TYPE_PTQ1_0 && wtype != GGML_TYPE_TQ1_0 && wtype != GGML_TYPE_TQ2_0 &&
+            wtype != GGML_TYPE_Q4_0   && wtype != GGML_TYPE_Q8_0 &&
+            wtype != GGML_TYPE_Q4_K   && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K) {
             return false;
         }
     }

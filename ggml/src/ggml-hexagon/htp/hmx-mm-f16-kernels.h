@@ -991,6 +991,80 @@ static void dequantize_tiled_weight_to_fp16_task_q2_0(
     }
 }
 
+static inline __attribute__((always_inline)) HVX_Vector hmx_f16_ptq1_0_step(HVX_Vector * restrict q) {
+    const HVX_Vector v = *q;
+    const HVX_Vector u = Q6_Vub_vlsr_VubR(Q6_Vub_vavg_VubVub(v, Q6_Vub_vlsr_VubR(v, 1)), 6);
+    *q = Q6_Vb_vadd_VbVb(Q6_Vb_vadd_VbVb(v, v), v);
+    return u;
+}
+
+static inline __attribute__((always_inline)) HVX_Vector hmx_f16_ptq1_0_last(HVX_Vector q) {
+    return Q6_Vub_vlsr_VubR(Q6_Vub_vavg_VubVub(q, Q6_Vub_vlsr_VubR(q, 1)), 6);
+}
+
+// One 896-byte 32x128 PTQ1_0 tile expands into four consecutive 32x32 FP16 HMX tiles.
+static void dequantize_tiled_weight_to_fp16_task_ptq1_0(
+        const tiled_dequantize_state_t *state,
+        uint32_t start_tile, uint32_t end_tile) {
+
+    const size_t          tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_PTQ1_0);
+    const HVX_Vector      mask_03     = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector      vlut        = hvx_vmem(q2_0_to_fp16_lut);
+    const uint8_t * restrict tile_src = state->src + (size_t) start_tile * tile_stride;
+    __fp16 * restrict        dst_base = state->dst + (size_t) start_tile * (4 * HTP_MM_HMX_TILE_N_ELMS);
+
+    for (uint32_t t = start_tile; t < end_tile; t++) {
+        const HVX_Vector * vptr   = (const HVX_Vector *) tile_src;
+        const HVX_Vector   v6     = vptr[6];
+        const HVX_Vector   v_scale = Q6_V_lo_W(Q6_W_vshuff_VVR(v6, v6, -2));
+        const HVX_Vector   v_pair = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), Q6_V_vror_VR(v6, 64), Q6_Vub_vlsr_VubR(v6, 4));
+        const HVX_Vector   u_tails[2] = {
+            Q6_V_vand_VV(v_pair, mask_03),
+            Q6_V_vand_VV(Q6_Vub_vlsr_VubR(v_pair, 2), mask_03),
+        };
+
+        #pragma clang loop unroll(disable)
+        for (int h = 0; h < 2; h++) {
+            const HVX_Vector * vp_h  = vptr + 3 * h;
+            __fp16 * restrict dst_q0 = dst_base + (2 * h + 0) * HTP_MM_HMX_TILE_N_ELMS;
+            __fp16 * restrict dst_q1 = dst_base + (2 * h + 1) * HTP_MM_HMX_TILE_N_ELMS;
+
+            HVX_Vector q  = vp_h[0];
+            HVX_Vector u0 = hmx_f16_ptq1_0_step(&q);
+            HVX_Vector u1 = hmx_f16_ptq1_0_step(&q);
+            dequantize_2bit_lut_fp16_pair(u0, u1, dst_q0, 0, v_scale, vlut);
+            HVX_Vector u2 = hmx_f16_ptq1_0_step(&q);
+            HVX_Vector u3 = hmx_f16_ptq1_0_step(&q);
+            dequantize_2bit_lut_fp16_pair(u2, u3, dst_q0, 1, v_scale, vlut);
+            HVX_Vector u4 = hmx_f16_ptq1_0_last(q);
+
+            q = vp_h[1];
+            HVX_Vector u5 = hmx_f16_ptq1_0_step(&q);
+            dequantize_2bit_lut_fp16_pair(u4, u5, dst_q0, 2, v_scale, vlut);
+            HVX_Vector u6 = hmx_f16_ptq1_0_step(&q);
+            HVX_Vector u7 = hmx_f16_ptq1_0_step(&q);
+            dequantize_2bit_lut_fp16_pair(u6, u7, dst_q0, 3, v_scale, vlut);
+
+            HVX_Vector u8 = hmx_f16_ptq1_0_step(&q);
+            HVX_Vector u9 = hmx_f16_ptq1_0_last(q);
+            dequantize_2bit_lut_fp16_pair(u8, u9, dst_q1, 0, v_scale, vlut);
+
+            q = vp_h[2];
+            HVX_Vector u10 = hmx_f16_ptq1_0_step(&q);
+            HVX_Vector u11 = hmx_f16_ptq1_0_step(&q);
+            dequantize_2bit_lut_fp16_pair(u10, u11, dst_q1, 1, v_scale, vlut);
+            HVX_Vector u12 = hmx_f16_ptq1_0_step(&q);
+            HVX_Vector u13 = hmx_f16_ptq1_0_step(&q);
+            dequantize_2bit_lut_fp16_pair(u12, u13, dst_q1, 2, v_scale, vlut);
+            HVX_Vector u14 = hmx_f16_ptq1_0_last(q);
+            dequantize_2bit_lut_fp16_pair(u14, u_tails[h], dst_q1, 3, v_scale, vlut);
+        }
+
+        tile_src += tile_stride;
+        dst_base += 4 * HTP_MM_HMX_TILE_N_ELMS;
+    }
+}
+
 static __attribute__((noinline))
 void convert_f16_weight_to_fp16_tiles_task(
         const tiled_dequantize_state_t *state,

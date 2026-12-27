@@ -1981,7 +1981,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
-    for (ggml_type ta : {GGML_TYPE_Q4_0, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_TQ2_0, GGML_TYPE_TQ1_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K,
+    for (ggml_type ta : {GGML_TYPE_Q4_0, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_TQ2_0, GGML_TYPE_TQ1_0, GGML_TYPE_PTQ1_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K,
                          GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_id_rewrite(ta, GGML_TYPE_F32, 4, 2, false, 48, 16, 512));
     }
@@ -1990,7 +1990,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 96, m, 1024, {1, 1}, {1, 1}));
     }
 
-    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, GGML_TYPE_Q2_0}) {
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, GGML_TYPE_Q2_0, GGML_TYPE_PTQ1_0}) {
         for (int64_t n : {1, 4, 16}) {
             for (float act_max : {1e-3f, 1e-2f, 1e3f, 1e5f, 1e6f}) {
                 test_cases.emplace_back(new test_mul_mat_act_range(type_a, GGML_TYPE_F32, 96, n, 1024, act_max));

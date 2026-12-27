@@ -93,7 +93,8 @@ static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
            wtype == HTP_TYPE_IQ3_S   || wtype == HTP_TYPE_Q4_1    ||
            wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1    ||
            wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K    ||
-           wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_IQ4_XS;
+           wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_IQ4_XS  ||
+           wtype == HTP_TYPE_PTQ1_0;
 }
 
 static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
@@ -110,6 +111,7 @@ static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
         case HTP_TYPE_Q6_K:
             return 256u;
         case HTP_TYPE_Q1_0:
+        case HTP_TYPE_PTQ1_0:
             return 128u;
         default:
             return 64u;
@@ -309,7 +311,8 @@ static inline int htp_mm_hmx_compute_chunks(size_t   vtcm_total,
 // (Q2_K: per-16 k sums, q8_1_s16)
 static inline bool htp_mm_weight_has_offset(int weight_type) {
     return weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K || weight_type == HTP_TYPE_Q5_K ||
-           weight_type == HTP_TYPE_Q2_K || weight_type == HTP_TYPE_Q2_0 || weight_type == HTP_TYPE_Q5_1;
+           weight_type == HTP_TYPE_Q2_K || weight_type == HTP_TYPE_Q2_0 || weight_type == HTP_TYPE_Q5_1 ||
+           weight_type == HTP_TYPE_PTQ1_0;
 }
 
 enum htp_mm_hvx_act_format {
@@ -339,12 +342,20 @@ static inline bool htp_mm_hvx_is_packed_tile_type(int wtype) {
            wtype == HTP_TYPE_IQ3_S   ||
            wtype == HTP_TYPE_Q8_0    ||
            wtype == HTP_TYPE_Q2_0    ||
-           wtype == HTP_TYPE_Q1_0;
+           wtype == HTP_TYPE_Q1_0    ||
+           wtype == HTP_TYPE_PTQ1_0  ||
+           wtype == HTP_TYPE_Q2_K;
 }
 
 static inline bool htp_mm_hvx_use_packed_tiles(int wtype, uint32_t k) {
     if (!htp_mm_hvx_is_packed_tile_type(wtype)) {
         return false;
+    }
+    if (wtype == HTP_TYPE_PTQ1_0) {
+        return (k & 127u) == 0u;
+    }
+    if (wtype == HTP_TYPE_Q2_K) {
+        return (k & 255u) == 0u;
     }
     const uint32_t tk = htp_tensor_get_tile_k(wtype);
     return (k & (2u * tk - 1u)) == 0u;

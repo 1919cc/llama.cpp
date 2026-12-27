@@ -43,6 +43,8 @@
 #define HTP_TENSOR_TILE_SIZE_Q1_0   576
 #define HTP_TENSOR_TILE_K_Q2_0      64
 #define HTP_TENSOR_TILE_SIZE_Q2_0   576
+#define HTP_TENSOR_TILE_K_PTQ1_0    128
+#define HTP_TENSOR_TILE_SIZE_PTQ1_0 896
 // Codebook i-quants, transcoded on the host into codes that a per-type LUT maps to int8.
 // hui_infer: IQ2_XS / IQ2_S (IQ2 family, HTP_TYPE_IQ2_XS) and IQ1_S / IQ1_M (IQ1 family): the Q3_K tile with a
 // 3-bit code (bit 2 in vector 2). IQ2_XXS uses upstream's lossless 264 B tile above.
@@ -129,6 +131,7 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
         case HTP_TYPE_Q2_K:   return HTP_TENSOR_TILE_SIZE_Q2_K;
         case HTP_TYPE_Q1_0:   return HTP_TENSOR_TILE_SIZE_Q1_0;
         case HTP_TYPE_Q2_0:   return HTP_TENSOR_TILE_SIZE_Q2_0;
+        case HTP_TYPE_PTQ1_0: return HTP_TENSOR_TILE_SIZE_PTQ1_0;
         case HTP_TYPE_MXFP4:  return HTP_TENSOR_TILE_SIZE_MXFP4;
         case HTP_TYPE_NVFP4:  return HTP_TENSOR_TILE_SIZE_NVFP4;
         case HTP_TYPE_IQ2_XXS: return HTP_TENSOR_TILE_SIZE_IQ2_XXS;
@@ -144,8 +147,9 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
 
 static inline uint32_t htp_tensor_get_tile_k(int type) {
     switch (type) {
-        case HTP_TYPE_Q1_0: return HTP_TENSOR_TILE_K_Q1_0;
-        case HTP_TYPE_Q2_0: return HTP_TENSOR_TILE_K_Q2_0;
+        case HTP_TYPE_Q1_0:   return HTP_TENSOR_TILE_K_Q1_0;
+        case HTP_TYPE_Q2_0:   return HTP_TENSOR_TILE_K_Q2_0;
+        case HTP_TYPE_PTQ1_0: return HTP_TENSOR_TILE_K_PTQ1_0;
         default:            return 32;
     }
 }
@@ -183,6 +187,9 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_Q6_K:   return (ne00 / 256) * 210;
         case HTP_TYPE_IQ4_XS: return (ne00 / 256) * 136;
         case HTP_TYPE_Q1_0:   return (ne00 / HTP_TENSOR_TILE_K_Q1_0) * 18;
+        case HTP_TYPE_TQ1_0:  return (ne00 / 256) * 54;
+        case HTP_TYPE_TQ2_0:  return (ne00 / 256) * 66;
+        case HTP_TYPE_PTQ1_0: return (ne00 / HTP_TENSOR_TILE_K_PTQ1_0) * 28;
         case HTP_TYPE_IQ2_XS:  return (ne00 / 256) * 66;  // as hui sized its IQ2-family tile before
         case HTP_TYPE_IQ1_S:   return (ne00 / 256) * 50;
         case HTP_TYPE_IQ3_XXS: return (ne00 / 256) * 98;

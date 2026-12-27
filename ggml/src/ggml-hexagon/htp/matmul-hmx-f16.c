@@ -336,6 +336,7 @@ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_t
         case HTP_TYPE_Q2_K:    return dequantize_tiled_weight_to_fp16_task_q2_k;
         case HTP_TYPE_Q1_0:    return dequantize_tiled_weight_to_fp16_task_q1_0;
         case HTP_TYPE_Q2_0:    return dequantize_tiled_weight_to_fp16_task_q2_0;
+        case HTP_TYPE_PTQ1_0:  return dequantize_tiled_weight_to_fp16_task_ptq1_0;
         case HTP_TYPE_F16:     return is_tiled ? NULL : convert_f16_weight_to_fp16_tiles_task;
         case HTP_TYPE_BF16:    return convert_bf16_weight_to_fp16_tiles_task;
         case HTP_TYPE_F32:     return quantize_f32_weight_to_fp16_tiles_task;

@@ -66,7 +66,7 @@ Implementation: [`htp-repack.cpp`](../../../ggml/src/ggml-hexagon/htp-repack.cpp
 Each tile represents a submatrix of `N_rows = 32` rows and `K_cols` columns:
 - Standard types (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `MXFP4`, and K-quants): `K_cols = 32` (`HTP_TENSOR_TILE_N_COLS = 32`).
 - `Q2_0`: `K_cols = 64` (`HTP_TENSOR_TILE_K_Q2_0 = 64`).
-- `Q1_0`: `K_cols = 128` (`HTP_TENSOR_TILE_K_Q1_0 = 128`).
+- `Q1_0`, `PTQ1_0`: `K_cols = 128` (`HTP_TENSOR_TILE_K_Q1_0 = 128`, `HTP_TENSOR_TILE_K_PTQ1_0 = 128`).
 
 For a weight matrix of logical shape `[ne0, ne1]` (where `ne0 = K`, `ne1 = N`):
 - `n_k_tiles   = ne0 / K_cols`
@@ -184,8 +184,20 @@ columns `k = 0..31` are split into 8 groups `g = k / 4` of 4 consecutive columns
     32 FP16 values (`ggml_half`), storing scale `d` for each row `row = 0..31` (at offset `512 + 2 * row`).
     One scale per row applies to all 64 columns of the tile.
 
-- **TQ2_0 / TQ1_0** (ternary, stored as `Q2_0` tiles):
-  - `TQ2_0` has the codes of `Q2_0` and `TQ1_0` is unpacked to them on the host. The 256-element scale `d` is copied to the 4 tiles of the block, so the values are exact.
+- **TQ2_0** (2-bit ternary, stored as `Q2_0` tiles):
+  - `TQ2_0` shares the 2-bit codes of `Q2_0`. The 256-element scale `d` is copied to the 4 tiles of the block, so the values are exact.
+
+### PTQ1_0 Format (1.75-Bit Base-3 Ternary Quantization)
+
+`PTQ1_0` packs 128 columns per tile (`K_cols = 128`, `HTP_TENSOR_TILE_K_PTQ1_0 = 128`), and `TQ1_0` is repacked on the host into two `PTQ1_0` tiles per 256-element block:
+
+- **Tile Layout** (896 bytes = 7 HVX vectors per tile, `HTP_TENSOR_TILE_SIZE_PTQ1_0`, exact 128-byte alignment with zero padding):
+  - **Base-3 Quants** (bytes 0..767, 6 HVX vectors `0..5`):
+    Split symmetrically into Half 0 (`k = 0..63`, vectors `0..2`) and Half 1 (`k = 64..127`, vectors `3..5`).
+    Within half `h = 0..1`, vector `3*h + v` (`v = 0..2`) packs 5 consecutive 4-column `vrmpy` groups (`lg = 5*v .. 5*v + 4`) in base-3 fixed-point `ceil_div243` encoding at byte `4*row + (k%4)`.
+  - **Scales and Tail Groups** (bytes 768..895, 1 HVX vector `6`):
+    - Low 64 bytes (`768..831`): 32 FP16 row scales `d[0..31]`.
+    - High 64 bytes (`832..895`): 2-bit packed tail groups `lg = 15` of Half 0 (`k = 60..63`) and Half 1 (`k = 124..127`).
 
 - **HMX Mapping (1-to-2 Tile Expansion)**:
   - HMX hardware operates strictly on 32x32 FP16 tiles (`HTP_TENSOR_TILE_N_ROWS = 32`, `HTP_TENSOR_TILE_N_COLS = 32`).

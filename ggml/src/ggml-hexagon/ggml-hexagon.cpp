@@ -408,12 +408,14 @@ struct ggml_hexagon_session {
         std::vector<htp_opnode> nodes;
         uint64_t                last_use = 0;
         int64_t                 n_tokens = 0; // largest batch through a weight matmul, 0 if there is none
+        bool                    has_hmx  = false;
     };
     std::unordered_map<uint64_t, cached_graph> cached_graphs;
     size_t                                     cached_n_nodes  = 0;
     uint64_t                                   cached_use_count = 0;
     bool                                       mem_bound = false; // hint for phase-aware decode clocks
     bool                                       cap_compute = false; // sustained long-prefill thermal guard hint
+    bool                                       graph_has_hmx = true;
     int64_t                                    prefill_tokens_acc = 0;
     int64_t                                    last_prefill_us = 0;
     uint64_t                                   ema_decode_us = 0;
@@ -2380,7 +2382,8 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
     const uint32_t ov_ddr   = this->mem_bound ? opt_decode_ddr_perf : 0;
     const uint32_t ov_bperf = this->mem_bound ? opt_bus_perf_mode   : 0;
     const uint32_t ov_cperf = this->mem_bound ? opt_core_perf_mode  : 0;
-    const uint32_t packed_ovr = HTP_CLK_OVR_PACK(ov_core, ov_bus, ov_prot, ov_ddr, opt_hmx_gate, ov_bperf, ov_cperf, opt_lpm_mode);
+    const uint32_t ov_hgate = (opt_hmx_gate != 0) ? opt_hmx_gate : ((!this->graph_has_hmx && !op_batch->has_hmx_op) ? 2u : 0u);
+    const uint32_t packed_ovr = HTP_CLK_OVR_PACK(ov_core, ov_bus, ov_prot, ov_ddr, ov_hgate, ov_bperf, ov_cperf, opt_lpm_mode);
     if (packed_ovr != 0) {
         req.flags       |= HTP_OPBATCH_CLK_OVR;
         req.clk_override = packed_ovr;
@@ -3283,9 +3286,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         htp_lower_graph(sess, graph, nodes);
 
+        for (const auto & nd : nodes) {
+            if (ggml_hexagon_opbatch::opnode_uses_hmx(nd)) {
+                it->second.has_hmx = true;
+                break;
+            }
+        }
+
         sess->cached_n_nodes += nodes.size();
     }
     it->second.last_use = ++sess->cached_use_count;
+    if (!it->second.nodes.empty()) {
+        sess->graph_has_hmx = it->second.has_hmx;
+    }
 
     // Single-token (or tiny-batch) graphs are DDR-bandwidth bound; larger batches are compute bound.
     // Graphs without weight matmuls (scheduler splits) keep the previous hint.
@@ -4322,6 +4335,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_Q1_0 == (unsigned int) GGML_TYPE_Q1_0,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q2_0 == (unsigned int) GGML_TYPE_Q2_0,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_TQ1_0 == (unsigned int) GGML_TYPE_TQ1_0,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_TQ2_0 == (unsigned int) GGML_TYPE_TQ2_0,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_PTQ1_0 == (unsigned int) GGML_TYPE_PTQ1_0,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_F8_E4M3 == (unsigned int) GGML_TYPE_F8_E4M3,
                   "please update hexagon_type to match ggml_type");

@@ -178,7 +178,7 @@ static void hmx_w8a8_rescale_weight_chunk(
     state.n_groups          = p->n_groups;
     state.tail_tiles        = tail_tiles;
     state.aligned_tile_size = p->aligned_tile_size;
-    state.raw_shift         = (p->weight_type == HTP_TYPE_Q1_0) ? 2u
+    state.raw_shift         = (p->weight_type == HTP_TYPE_Q1_0 || p->weight_type == HTP_TYPE_PTQ1_0) ? 2u
                             : ((p->weight_type == HTP_TYPE_Q2_0) ? 1u : 0u);
     state.n_tot_units       = n_tot_units;
     state.n_units_base      = n_units_base;
