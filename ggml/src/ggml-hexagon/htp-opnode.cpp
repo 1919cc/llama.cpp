@@ -111,11 +111,11 @@ static std::string format_tensor_dims(const struct ggml_tensor * t) {
     if (!t) {
         return "NONE";
     }
-    char buf[64];
+    char buf[96];
     if (t->ne[2] == 1 && t->ne[3] == 1) {
-        snprintf(buf, sizeof(buf), "%d:%d", (int) t->ne[0], (int) t->ne[1]);
+        snprintf(buf, sizeof(buf), "%lld:%lld", (long long) t->ne[0], (long long) t->ne[1]);
     } else {
-        snprintf(buf, sizeof(buf), "%d:%d:%d:%d", (int) t->ne[0], (int) t->ne[1], (int) t->ne[2], (int) t->ne[3]);
+        snprintf(buf, sizeof(buf), "%lld:%lld:%lld:%lld", (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
     }
     return buf;
 }
@@ -217,7 +217,7 @@ static std::string format_kernel_params(const htp_opnode & node) {
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_MDEV_GROUP && node.node) {
         const ggml_tensor * dst = node.dst();
-        snprintf(str, max_size, "idx %d count %d", (int) node.node->op_params[0], dst ? (int) dst->ne[1] : 0);
+        snprintf(str, max_size, "idx %d count %lld", (int) node.node->op_params[0], dst ? (long long) dst->ne[1] : 0LL);
     } else if ((node.opcode == HTP_OP_FENCE || node.opcode == HTP_OP_CPY_FENCE) && node.node) {
         snprintf(str, max_size, "seq 0x%x", (uint32_t) node.node->op_params[0]);
     } else if ((node.opcode == HTP_OP_ALLREDUCE || node.opcode == HTP_OP_ALLREDUCE_ADD) && node.node) {

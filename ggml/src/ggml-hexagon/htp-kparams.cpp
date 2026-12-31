@@ -13,6 +13,9 @@
 #endif
 
 htp_op_code htp_op_remap(const struct ggml_tensor * t) {
+    if (!t) {
+        return HTP_OP_INVALID;
+    }
     switch (t->op) {
         case GGML_OP_FLASH_ATTN_EXT:  return HTP_OP_FLASH_ATTN_EXT;
         case GGML_OP_MUL_MAT:         return htp_is_hadamard(t) ? HTP_OP_HADAMARD : HTP_OP_MUL_MAT;
@@ -1169,7 +1172,7 @@ static bool htp_kparams_solve_smallk_mm(
     const struct ggml_tensor * dst,
     struct htp_mm_kernel_params * kparams
 ) {
-    if (opt_mm_select < 1) {
+    if (!sess || !src0 || !src1 || !dst || !kparams || opt_mm_select < 1) {
         return false;
     }
 
@@ -1194,7 +1197,10 @@ static bool htp_kparams_solve_smallk_mm(
     }
 
     if (src0->ne[1] < 1 || src0->ne[1] > UINT32_MAX ||
-        src1->ne[1] < 1 || src1->ne[1] > UINT32_MAX) {
+        src1->ne[1] < 1 || src1->ne[1] > UINT32_MAX ||
+        src1->ne[2] < 1 || src1->ne[3] < 1 ||
+        src1->ne[2] > UINT32_MAX || src1->ne[3] > UINT32_MAX ||
+        (uint64_t) src1->ne[2] * (uint64_t) src1->ne[3] > UINT32_MAX) {
         return false;
     }
     const uint32_t ne01 = (uint32_t) src0->ne[1];
@@ -1218,12 +1224,16 @@ static bool htp_kparams_solve_smallk_mm(
         return false;
     }
 
-    const uint32_t n_hvx   = htp_session_n_hvx(sess);
-    const uint32_t n_batch = (uint32_t) (src1->ne[2] * src1->ne[3]);
+    const uint32_t n_hvx     = htp_session_n_hvx(sess);
+    const size_t   vtcm_size = htp_session_vtcm_size(sess);
+    if (n_hvx == 0 || vtcm_size == 0) {
+        return false;
+    }
+    const uint32_t n_batch = (uint32_t) ((uint64_t) src1->ne[2] * (uint64_t) src1->ne[3]);
 
     struct htp_mm_smallk_vtcm_layout L;
     uint32_t cb = 0;
-    if (!htp_mm_smallk_solve(K, Q, N, n_batch, n_hvx, htp_session_vtcm_size(sess), &L, &cb)) {
+    if (!htp_mm_smallk_solve(K, Q, N, n_batch, n_hvx, vtcm_size, &L, &cb) || cb == 0) {
         return false;
     }
 
@@ -1484,6 +1494,9 @@ static bool htp_kparams_solve_matmul(
     const struct ggml_tensor * op,
     struct htp_mm_kernel_params * kparams
 ) {
+    if (!sess || !op || !kparams) {
+        return false;
+    }
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op;
@@ -1526,22 +1539,36 @@ static bool htp_kparams_solve_mmnx(
     uint32_t norm_len = 0,
     size_t gate_elem_size = 0
 ) {
+    if (!sess || !src0 || !act || !dst || !kparams || n_weights <= 0) {
+        return false;
+    }
     const uint32_t n_hvx       = htp_session_n_hvx(sess);
     const uint32_t n_hmx       = htp_session_n_hmx(sess);
     const size_t   vtcm_budget = htp_session_vtcm_size(sess);
+    if (n_hvx == 0 || vtcm_budget == 0) {
+        return false;
+    }
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+        act->ne[0] <= 0 || act->ne[1] <= 0 || act->ne[2] <= 0 || act->ne[3] <= 0 ||
+        src0->ne[0] > INT32_MAX || src0->ne[1] > INT32_MAX || src0->ne[2] > INT32_MAX || src0->ne[3] > INT32_MAX ||
+        act->ne[0] > INT32_MAX || act->ne[1] > INT32_MAX || act->ne[2] > INT32_MAX || act->ne[3] > INT32_MAX ||
+        (uint64_t) act->ne[1] * (uint64_t) act->ne[2] > INT32_MAX ||
+        (uint64_t) act->ne[1] * (uint64_t) act->ne[2] * (uint64_t) act->ne[3] > INT32_MAX) {
+        return false;
+    }
 
     memset(kparams, 0, sizeof(*kparams));
     kparams->n_hvx = n_hvx;
 
-    const int ne00 = src0->ne[0];
-    const int ne01 = src0->ne[1];
-    const int ne02 = src0->ne[2];
-    const int ne03 = src0->ne[3];
+    const int ne00 = (int) src0->ne[0];
+    const int ne01 = (int) src0->ne[1];
+    const int ne02 = (int) src0->ne[2];
+    const int ne03 = (int) src0->ne[3];
 
-    const int ne10 = act->ne[0];
-    const int ne11 = act->ne[1];
-    const int ne12 = act->ne[2];
-    const int ne13 = act->ne[3];
+    const int ne10 = (int) act->ne[0];
+    const int ne11 = (int) act->ne[1];
+    const int ne12 = (int) act->ne[2];
+    const int ne13 = (int) act->ne[3];
 
     const bool is_tiled    = ggml_hexagon_tensor_will_tile(src0);
     const int  wtype       = is_tiled ? htp_tiled_type(src0->type) : src0->type;
@@ -1632,7 +1659,17 @@ static bool htp_kparams_solve_mmnx_glu(
     uint32_t norm_len = 0,
     bool has_norm_glu = false
 ) {
-    if (htp_session_n_hmx(sess) == 0 || opt_mm_select < 2) {
+    if (!sess || !w_gate || !w_up || !act || !dst || !kparams) {
+        return false;
+    }
+    if (htp_session_n_hmx(sess) == 0 || htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0 || opt_mm_select < 2) {
+        return false;
+    }
+    if (w_gate->ne[0] <= 0 || w_gate->ne[1] <= 0 || w_gate->ne[2] <= 0 || w_gate->ne[3] <= 0 ||
+        act->ne[1] <= 0 || act->ne[2] <= 0 || act->ne[3] <= 0 ||
+        w_gate->ne[0] > INT32_MAX || w_gate->ne[1] > INT32_MAX || w_gate->ne[2] > INT32_MAX || w_gate->ne[3] > INT32_MAX ||
+        act->ne[1] > INT32_MAX || act->ne[2] > INT32_MAX || act->ne[3] > INT32_MAX ||
+        (uint64_t) act->ne[1] * (uint64_t) act->ne[2] > INT32_MAX) {
         return false;
     }
     if (w_gate->type != w_up->type || w_gate->ne[0] != w_up->ne[0] || w_gate->ne[1] != w_up->ne[1] ||
@@ -1694,6 +1731,9 @@ static bool htp_kparams_solve_mmidnx(
     size_t hmx_scale_size,
     size_t hvx_scale_size
 ) {
+    if (!kparams || n_weights <= 0) {
+        return false;
+    }
     const bool ok = htp_kparams_solve_matmul_impl(sess, src0, act, nullptr, dst, kparams, HTP_MM_SCALE_NONE, hmx_scale_size, hvx_scale_size);
     kparams->n_weights = n_weights;
     return ok;
@@ -3402,7 +3442,7 @@ static bool htp_kparams_solve_ssm_scan(
     const struct ggml_tensor * op,
     struct htp_ssm_scan_kernel_params * kparams
 ) {
-    if (opt_ssm_select < 1) {
+    if (!sess || !op || !kparams || opt_ssm_select < 1) {
         return false;
     }
 
@@ -4981,6 +5021,9 @@ static bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * op,
     struct htp_top_k_mask_kernel_params * kparams
 ) {
+    if (!sess || !op || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const struct ggml_tensor * mask   = op->src[0];
@@ -4989,6 +5032,20 @@ static bool htp_kparams_solve_top_k_mask(
     const struct ggml_tensor * blocks = op->src[3];
     const struct ggml_tensor * extra  = op->src[4];
     const struct ggml_tensor * dst    = op;
+
+    if (!mask || !top_k) {
+        return false;
+    }
+    if (dst->ne[0] <= 0 || dst->ne[0] > UINT32_MAX || top_k->ne[0] <= 0 || top_k->ne[0] > UINT32_MAX ||
+        ggml_nrows(dst) <= 0 || ggml_nrows(dst) > UINT32_MAX ||
+        (blocks && (blocks->ne[0] <= 0 || blocks->ne[0] > UINT32_MAX || blocks->ne[1] <= 0 || blocks->ne[1] > UINT32_MAX)) ||
+        (score && (score->ne[0] <= 0 || score->ne[0] > UINT32_MAX)) ||
+        (extra && (extra->ne[0] <= 0 || extra->ne[0] > UINT32_MAX))) {
+        return false;
+    }
+    if (htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
+        return false;
+    }
 
     if ((mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_F32) || dst->type != mask->type) {
         return false;
@@ -6989,10 +7046,19 @@ static bool htp_kparams_solve_mm_node(
         const uint8_t  norm_w_idx      = kp->norm_w_idx;
         const uint8_t  norm_glu_op     = kp->norm_glu_op;
         const float    norm_eps        = kp->norm_eps;
+        if (norm_w_idx) {
+            if (norm_w_idx >= tmp.inputs.size() || !tmp.inputs[norm_w_idx] ||
+                tmp.inputs[norm_w_idx]->ne[0] <= 0 || tmp.inputs[norm_w_idx]->ne[0] > UINT32_MAX) {
+                return false;
+            }
+            if (norm_glu_op && ((size_t) norm_w_idx + 1 >= tmp.inputs.size() || !tmp.inputs[norm_w_idx + 1])) {
+                return false;
+            }
+        }
         const uint32_t norm_len        = norm_w_idx ? (uint32_t) tmp.inputs[norm_w_idx]->ne[0] : 0;
-        const size_t   gate_elem_size  = norm_glu_op ? ggml_type_size(tmp.inputs[norm_w_idx + 1]->type) : 0;
+        const size_t   gate_elem_size  = (norm_w_idx && norm_glu_op) ? ggml_type_size(tmp.inputs[norm_w_idx + 1]->type) : 0;
         const bool     try_fuse_scale  = (kp->kernel_type == HTP_MM_KERNEL_UNSUPPORTED) || had_fused_scale;
-        const ggml_tensor * scale      = try_fuse_scale ? ggml_get_src_scale(tmp.node, 0) : nullptr;
+        const ggml_tensor * scale      = (try_fuse_scale && tmp.node) ? ggml_get_src_scale(tmp.node, 0) : nullptr;
         if (scale && htp_mm_can_fuse_scale(src0, scale)) {
             const enum htp_mm_scale_mode mode = htp_get_mm_scale_mode(tmp.node);
             if (htp_kparams_solve_matmul_impl(sess, src0, src1, nullptr, dst, kp, mode, 0, 0, norm_len, gate_elem_size)) {
@@ -7025,16 +7091,25 @@ static bool htp_kparams_solve_mm_node(
         if (tmp.inputs.size() != 3 + norm_extra && tmp.inputs.size() != 4 + norm_extra) {
             return false;
         }
+        if (has_norm) {
+            if (norm_w_idx >= tmp.inputs.size() || !tmp.inputs[norm_w_idx] ||
+                tmp.inputs[norm_w_idx]->ne[0] <= 0 || tmp.inputs[norm_w_idx]->ne[0] > UINT32_MAX) {
+                return false;
+            }
+            if (has_norm_glu && ((size_t) norm_w_idx + 1 >= tmp.inputs.size() || !tmp.inputs[norm_w_idx + 1])) {
+                return false;
+            }
+        }
         const uint32_t norm_len = has_norm ? (uint32_t) tmp.inputs[norm_w_idx]->ne[0] : 0;
-        const size_t   gate_elem_size = has_norm_glu ? ggml_type_size(tmp.inputs[norm_w_idx + 1]->type) : 0;
+        const size_t   gate_elem_size = (has_norm && has_norm_glu) ? ggml_type_size(tmp.inputs[norm_w_idx + 1]->type) : 0;
         const ggml_tensor * bias = tmp.inputs[2];
-        if ((bias->type != GGML_TYPE_F32 && bias->type != GGML_TYPE_F16) ||
+        if (!bias || (bias->type != GGML_TYPE_F32 && bias->type != GGML_TYPE_F16) ||
             bias->nb[0] != ggml_type_size(bias->type) ||
             !htp_matmul_check_types(src0, src1, dst)) {
             return false;
         }
         const bool has_scale = (kp->scale_mask != 0) || (!has_norm && tmp.inputs.size() == 4 && tmp.inputs[3] != nullptr);
-        const enum htp_mm_scale_mode smode = has_scale ? htp_get_mm_scale_mode(tmp.node) : HTP_MM_SCALE_NONE;
+        const enum htp_mm_scale_mode smode = (has_scale && tmp.node) ? htp_get_mm_scale_mode(tmp.node) : HTP_MM_SCALE_NONE;
         if (!htp_kparams_solve_matmul_impl(sess, src0, src1, bias, dst, kp, smode, 0, 0, norm_len, gate_elem_size)) {
             return false;
         }
@@ -7056,14 +7131,26 @@ static bool htp_kparams_solve_mm_node(
         const bool     has_norm     = (norm_w_idx != 0);
         const bool     has_norm_glu = (norm_glu_op != 0);
         const size_t   base_extra   = (is_id ? 2 : 1) + (has_norm ? (has_norm_glu ? 2 : 1) : 0);
-        if (n_w == 0 || (tmp.inputs.size() != n_w + base_extra && tmp.inputs.size() != 2 * n_w + base_extra)) {
+        if (n_w == 0 || n_w > 8 || (tmp.inputs.size() != n_w + base_extra && tmp.inputs.size() != 2 * n_w + base_extra)) {
             return false;
         }
+        if (has_norm) {
+            if (norm_w_idx >= tmp.inputs.size() || !tmp.inputs[norm_w_idx] ||
+                tmp.inputs[norm_w_idx]->ne[0] <= 0 || tmp.inputs[norm_w_idx]->ne[0] > UINT32_MAX) {
+                return false;
+            }
+            if (has_norm_glu && ((size_t) norm_w_idx + 1 >= tmp.inputs.size() || !tmp.inputs[norm_w_idx + 1])) {
+                return false;
+            }
+        }
         const uint32_t norm_len = has_norm ? (uint32_t) tmp.inputs[norm_w_idx]->ne[0] : 0;
-        const size_t   gate_elem_size = has_norm_glu ? ggml_type_size(tmp.inputs[norm_w_idx + 1]->type) : 0;
+        const size_t   gate_elem_size = (has_norm && has_norm_glu) ? ggml_type_size(tmp.inputs[norm_w_idx + 1]->type) : 0;
         const ggml_tensor * act           = tmp.inputs[n_w];
         const ggml_tensor * w_for_solve   = tmp.inputs[0];
         const ggml_tensor * dst_for_solve = tmp.outputs[0];
+        if (!act || !w_for_solve || !dst_for_solve) {
+            return false;
+        }
         ggml_type           max_dst_type       = tmp.outputs[0]->type;
         const bool          is_tiled           = ggml_hexagon_tensor_will_tile(tmp.inputs[0]);
         // the DSP sees the type of the tile, which is another type for the transcoded weights
@@ -7205,6 +7292,18 @@ static bool htp_kparams_solve_mm_node(
         if ((tmp.inputs.size() != 3 + norm_extra && tmp.inputs.size() != 5 + norm_extra) || tmp.outputs.size() != 1) {
             return false;
         }
+        if (!tmp.inputs[0] || !tmp.inputs[1] || !tmp.inputs[2] || !tmp.outputs[0]) {
+            return false;
+        }
+        if (has_norm) {
+            if (norm_w_idx >= tmp.inputs.size() || !tmp.inputs[norm_w_idx] ||
+                tmp.inputs[norm_w_idx]->ne[0] <= 0 || tmp.inputs[norm_w_idx]->ne[0] > UINT32_MAX) {
+                return false;
+            }
+            if (has_norm_glu && ((size_t) norm_w_idx + 1 >= tmp.inputs.size() || !tmp.inputs[norm_w_idx + 1])) {
+                return false;
+            }
+        }
         const uint32_t norm_len = has_norm ? (uint32_t) tmp.inputs[norm_w_idx]->ne[0] : 0;
         size_t scale_size = 0;
         for (uint32_t i = 0; i < 2; ++i) {
@@ -7272,14 +7371,15 @@ static bool htp_kparams_solve_ssm_gdn_node(
 
     if (tmp.opcode == HTP_OP_GATED_DELTA_NET) {
         if ((tmp.inputs.size() != 6 && tmp.inputs.size() != 7 && tmp.inputs.size() != 10) ||
-            tmp.outputs.empty() || tmp.outputs.size() > 2) {
+            tmp.inputs.size() > GGML_MAX_SRC ||
+            tmp.outputs.empty() || tmp.outputs.size() > 2 || !tmp.outputs[0] || !tmp.node) {
             return false;
         }
         ggml_tensor op_view = *tmp.outputs[0];
         op_view.op = tmp.node->op;
         op_view.flags = tmp.node->flags;
         memcpy(op_view.op_params, tmp.params, sizeof(op_view.op_params));
-        for (size_t i = 6; i < GGML_MAX_SRC; ++i) {
+        for (size_t i = 0; i < GGML_MAX_SRC; ++i) {
             op_view.src[i] = nullptr;
         }
         for (size_t i = 0; i < tmp.inputs.size(); ++i) {
@@ -7297,6 +7397,9 @@ static bool htp_kparams_solve_binary_node(
     htp_opnode & tmp,
     bool * handled
 ) {
+    if (!sess || !handled) {
+        return false;
+    }
     *handled = true;
     if (tmp.opcode == HTP_OP_MUL_ID) {
         if (tmp.inputs.size() != 3 || tmp.outputs.size() != 1) {
@@ -7329,7 +7432,8 @@ static bool htp_kparams_solve_binary_node(
             const ggml_tensor * s1 = tmp.inputs[1];
             const ggml_tensor * s2 = tmp.inputs[2];
             const ggml_tensor * d  = tmp.outputs[0];
-            if (s0->type != s1->type || s2->type != s1->type || d->type != s1->type) {
+            if (!s0 || !s1 || !s2 || !d ||
+                s0->type != s1->type || s2->type != s1->type || d->type != s1->type) {
                 return false;
             }
             struct htp_binary_kernel_params solved;
@@ -7459,6 +7563,9 @@ bool htp_kparams_solve(
     const struct ggml_hexagon_session * sess,
     htp_opnode & node
 ) {
+    if (!sess) {
+        return false;
+    }
     ggml_tensor scratch[HTP_OP_MAX_INPUTS + HTP_OP_MAX_OUTPUTS];
     htp_opnode tmp = node;
     htp_lower_opnode(sess, tmp, scratch);
@@ -7518,7 +7625,7 @@ bool htp_kparams_solve(
         return commit(binary_ok);
     }
 
-    if (!tmp.fused.empty()) {
+    if (!tmp.fused.empty() || !tmp.dst() || !tmp.node || tmp.inputs.size() > GGML_MAX_SRC) {
         return false;
     }
 
@@ -7526,6 +7633,9 @@ bool htp_kparams_solve(
     op_view.op = tmp.node->op;
     op_view.flags = tmp.node->flags;
     memcpy(op_view.op_params, tmp.params, sizeof(op_view.op_params));
+    for (size_t i = 0; i < GGML_MAX_SRC; ++i) {
+        op_view.src[i] = nullptr;
+    }
     for (size_t i = 0; i < tmp.inputs.size(); ++i) {
         op_view.src[i] = const_cast<ggml_tensor *>(tmp.inputs[i]);
     }
@@ -7538,6 +7648,9 @@ bool htp_kparams_solve(
     const struct ggml_tensor * op,
     void * kparams
 ) {
+    if (!sess || !op) {
+        return false;
+    }
     const htp_op_code opcode = htp_op_remap(op);
     if (htp_op_is_unary(opcode) || htp_op_is_glu(opcode) || opcode == HTP_OP_UPSCALE) {
         htp_opnode tmp(opcode, op);
