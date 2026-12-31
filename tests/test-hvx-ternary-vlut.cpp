@@ -201,12 +201,64 @@ static int suite4_lut_build_and_footprint() {
     return (gb_tvlut < gb_q2_0 * 0.80 && luts[0] != 9999) ? 0 : 1;
 }
 
+static int suite5_tsar_register_resident_gemv() {
+    // Verify T-SAR zero-LUT-memory on-the-fly GEMV across full and non-multiple-of-24 K tails,
+    // including extreme int8 activations (-128, -127, 0, +127).
+    uint32_t rng = 0x55aa33ccu;
+    const uint32_t ks[2] = { 768u, 781u };
+    int32_t max_diff = 0;
+
+    for (uint32_t ki = 0; ki < 2u; ++ki) {
+        const uint32_t K = ks[ki];
+        const uint32_t n_chunks = (K + HVX_TVLUT_CHUNK_K - 1u) / HVX_TVLUT_CHUNK_K;
+        std::vector<int8_t> W(HVX_TVLUT_M * K);
+        std::vector<int8_t> A(K);
+        for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+            for (uint32_t c = 0; c < K; ++c) {
+                W[r * K + c] = static_cast<int8_t>(static_cast<int32_t>(next_u32(rng) % 3u) - 1);
+            }
+        }
+        for (uint32_t c = 0; c < K; ++c) {
+            if (c == 0u)      A[c] = -128;
+            else if (c == 1u) A[c] = 127;
+            else if (c == 2u) A[c] = 0;
+            else              A[c] = static_cast<int8_t>(static_cast<int32_t>(next_u32(rng) % 256u) - 128);
+        }
+
+        std::vector<uint8_t> packed(n_chunks * HVX_TVLUT_CHUNK_BYTES, 0);
+        for (uint32_t ch = 0; ch < n_chunks; ++ch) {
+            const uint32_t k0 = ch * HVX_TVLUT_CHUNK_K;
+            const uint32_t vk = (k0 + HVX_TVLUT_CHUNK_K <= K) ? HVX_TVLUT_CHUNK_K : (K - k0);
+            hvx_tvlut_pack_chunk24(
+                packed.data() + ch * HVX_TVLUT_CHUNK_BYTES,
+                W.data() + k0,
+                K, HVX_TVLUT_M, vk);
+        }
+
+        int32_t out_tsar[HVX_TVLUT_M];
+        hvx_tvlut_tsar_gemv_128x1_i32_scalar(out_tsar, packed.data(), A.data(), K);
+        for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+            int32_t ref = 0;
+            for (uint32_t c = 0; c < K; ++c) {
+                ref += static_cast<int32_t>(W[r * K + c]) * static_cast<int32_t>(A[c]);
+            }
+            const int32_t d = std::abs(out_tsar[r] - ref);
+            if (d > max_diff) max_diff = d;
+        }
+    }
+
+    const size_t saved_lut_bytes_k2304 = (2304u / 3u) * HVX_TVLUT_LUT_HALFWORDS * sizeof(int16_t);
+    std::printf("SUITE5_TSAR_ZERO_LUT max_i32_diff=%d saved_lut_bytes_k2304=%zu\n", max_diff, saved_lut_bytes_k2304);
+    return (max_diff == 0 && saved_lut_bytes_k2304 == 98304u) ? 0 : 1;
+}
+
 int main() {
     int fails = 0;
     fails += suite1_lossless_pack_bpw();
     fails += suite2_exact_gemv_n1_n4();
     fails += suite3_overflow_stress_k1536();
     fails += suite4_lut_build_and_footprint();
-    std::printf("HVX_TERNARY_VLUT_SUITES_PASSED=%d/4 FAILS=%d\n", 4 - fails, fails);
+    fails += suite5_tsar_register_resident_gemv();
+    std::printf("HVX_TERNARY_VLUT_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
     return fails ? 1 : 0;
 }

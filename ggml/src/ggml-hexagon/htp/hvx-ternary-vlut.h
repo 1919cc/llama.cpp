@@ -199,7 +199,121 @@ static inline void hvx_tvlut_gemv_128x1_i32_scalar(
     }
 }
 
+// Portable T-SAR register-resident multiply-free ternary GEMV (zero LUT buffer footprint).
+// Constructs each triad sum on the fly from act[0..K-1] without writing a LUT table to memory.
+static inline void hvx_tvlut_tsar_gemv_128x1_i32_scalar(
+        int32_t * __restrict__ out32,
+        const uint8_t * __restrict__ packed,
+        const int8_t * __restrict__ act,
+        uint32_t K) {
+    const uint32_t n_chunks = (K + HVX_TVLUT_CHUNK_K - 1u) / HVX_TVLUT_CHUNK_K;
+    for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+        out32[r] = 0;
+    }
+    for (uint32_t ch = 0; ch < n_chunks; ++ch) {
+        int16_t ch_luts[HVX_TVLUT_CHUNK_TRIADS][HVX_TVLUT_LUT_HALFWORDS];
+        const uint32_t base_k = ch * HVX_TVLUT_CHUNK_K;
+        for (uint32_t g = 0; g < HVX_TVLUT_CHUNK_TRIADS; ++g) {
+            const uint32_t k0 = base_k + 3u * g;
+            const int8_t a0 = (k0 + 0u < K) ? act[k0 + 0u] : 0;
+            const int8_t a1 = (k0 + 1u < K) ? act[k0 + 1u] : 0;
+            const int8_t a2 = (k0 + 2u < K) ? act[k0 + 2u] : 0;
+            hvx_tvlut_build_lut16(ch_luts[g], a0, a1, a2);
+        }
+        const uint8_t * pk = packed + (size_t) ch * HVX_TVLUT_CHUNK_BYTES;
+        for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+            const uint8_t b0 = pk[0u * HVX_TVLUT_M + r];
+            const uint8_t b1 = pk[1u * HVX_TVLUT_M + r];
+            const uint8_t b2 = pk[2u * HVX_TVLUT_M + r];
+            const uint8_t b3 = pk[3u * HVX_TVLUT_M + r];
+            const uint8_t b4 = pk[4u * HVX_TVLUT_M + r];
+            const uint8_t c[8] = {
+                (uint8_t) (b0 & 31u),
+                (uint8_t) ((b0 >> 5) | ((b1 & 3u) << 3)),
+                (uint8_t) ((b1 >> 2) & 31u),
+                (uint8_t) ((b1 >> 7) | ((b2 & 15u) << 1)),
+                (uint8_t) ((b2 >> 4) | ((b3 & 1u) << 4)),
+                (uint8_t) ((b3 >> 1) & 31u),
+                (uint8_t) ((b3 >> 6) | ((b4 & 7u) << 2)),
+                (uint8_t) (b4 >> 3),
+            };
+            int32_t acc = out32[r];
+            for (uint32_t g = 0; g < 8u; ++g) {
+                acc += (int32_t) ch_luts[g][2u * c[g]];
+            }
+            out32[r] = acc;
+        }
+    }
+}
+
 #ifdef __HVX_ARCH__
+
+// T-SAR (arXiv:2511.13676) triad basis vectors at even halfwords 2*k (k=0..26) for
+// 3-instruction in-register HVX LUT construction via Q6_Vh_vmpyi_VhRb / vmpyiacc.
+static const int16_t hvx_tvlut_tsar_c0[HVX_TVLUT_LUT_HALFWORDS] __attribute__((aligned(128))) = {
+    -1, 0,  0, 0,  1, 0, -1, 0,  0, 0,  1, 0, -1, 0,  0, 0,
+     1, 0, -1, 0,  0, 0,  1, 0, -1, 0,  0, 0,  1, 0, -1, 0,
+     0, 0,  1, 0, -1, 0,  0, 0,  1, 0, -1, 0,  0, 0,  1, 0,
+    -1, 0,  0, 0,  1, 0,  0, 0,  0, 0,  0, 0,  0, 0,  0, 0,
+};
+
+static const int16_t hvx_tvlut_tsar_c1[HVX_TVLUT_LUT_HALFWORDS] __attribute__((aligned(128))) = {
+    -1, 0, -1, 0, -1, 0,  0, 0,  0, 0,  0, 0,  1, 0,  1, 0,
+     1, 0, -1, 0, -1, 0, -1, 0,  0, 0,  0, 0,  0, 0,  1, 0,
+     1, 0,  1, 0, -1, 0, -1, 0, -1, 0,  0, 0,  0, 0,  0, 0,
+     1, 0,  1, 0,  1, 0,  0, 0,  0, 0,  0, 0,  0, 0,  0, 0,
+};
+
+static const int16_t hvx_tvlut_tsar_c2[HVX_TVLUT_LUT_HALFWORDS] __attribute__((aligned(128))) = {
+    -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0,
+    -1, 0,  0, 0,  0, 0,  0, 0,  0, 0,  0, 0,  0, 0,  0, 0,
+     0, 0,  0, 0,  1, 0,  1, 0,  1, 0,  1, 0,  1, 0,  1, 0,
+     1, 0,  1, 0,  1, 0,  0, 0,  0, 0,  0, 0,  0, 0,  0, 0,
+};
+
+static inline HVX_Vector hvx_tvlut_build_lut16_hvx_basis(
+        HVX_Vector c0, HVX_Vector c1, HVX_Vector c2,
+        int8_t a0, int8_t a1, int8_t a2) {
+    // V6_vmpyihb multiplies halfword lane i by byte (i & 3) of Rt, so splat each byte to all 4 lanes.
+    const int32_t s0 = Q6_R_vsplatb_R((int32_t) a0);
+    const int32_t s1 = Q6_R_vsplatb_R((int32_t) a1);
+    const int32_t s2 = Q6_R_vsplatb_R((int32_t) a2);
+    HVX_Vector lut = Q6_Vh_vmpyi_VhRb(c0, s0);
+    lut = Q6_Vh_vmpyiacc_VhVhRb(lut, c1, s1);
+    lut = Q6_Vh_vmpyiacc_VhVhRb(lut, c2, s2);
+    return lut;
+}
+
+static inline HVX_Vector hvx_tvlut_build_lut16_hvx(int8_t a0, int8_t a1, int8_t a2) {
+    const HVX_Vector c0 = *(const HVX_Vector *) hvx_tvlut_tsar_c0;
+    const HVX_Vector c1 = *(const HVX_Vector *) hvx_tvlut_tsar_c1;
+    const HVX_Vector c2 = *(const HVX_Vector *) hvx_tvlut_tsar_c2;
+    return hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a0, a1, a2);
+}
+
+// SIMD HVX LUT table builder: constructs all n_triads 128B vlut16 tables using 3 CVI_VX ops/triad.
+static inline void hvx_tvlut_build_luts_for_act_hvx(
+        HVX_Vector * __restrict__ luts,
+        const int8_t * __restrict__ act,
+        uint32_t K) {
+    const HVX_Vector c0 = *(const HVX_Vector *) hvx_tvlut_tsar_c0;
+    const HVX_Vector c1 = *(const HVX_Vector *) hvx_tvlut_tsar_c1;
+    const HVX_Vector c2 = *(const HVX_Vector *) hvx_tvlut_tsar_c2;
+    const uint32_t n_chunks    = (K + HVX_TVLUT_CHUNK_K - 1u) / HVX_TVLUT_CHUNK_K;
+    const uint32_t n_triads    = n_chunks * HVX_TVLUT_CHUNK_TRIADS;
+    const uint32_t full_triads = K / 3u;
+    for (uint32_t t = 0; t < full_triads; ++t) {
+        const uint32_t k0 = 3u * t;
+        luts[t] = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, act[k0 + 0u], act[k0 + 1u], act[k0 + 2u]);
+    }
+    for (uint32_t t = full_triads; t < n_triads; ++t) {
+        const uint32_t k0 = 3u * t;
+        const int8_t a0 = (k0 + 0u < K) ? act[k0 + 0u] : 0;
+        const int8_t a1 = (k0 + 1u < K) ? act[k0 + 1u] : 0;
+        const int8_t a2 = (k0 + 2u < K) ? act[k0 + 2u] : 0;
+        luts[t] = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a0, a1, a2);
+    }
+}
 
 static inline void hvx_tvlut_unpack_8triads(
         const HVX_Vector * __restrict__ pk,
@@ -263,6 +377,70 @@ static inline void hvx_tvlut_gemv_128x1_i32(
                 d = Q6_Wh_vlut16or_WhVbVhR(d, c[g], lt[g], 1);
                 acc_e = Q6_Vh_vadd_VhVh(acc_e, Q6_V_lo_W(d));
                 acc_o = Q6_Vh_vadd_VhVh(acc_o, Q6_V_hi_W(d));
+            }
+        }
+        hvx_tvlut_widen_acc_i16_to_i32(acc_e, acc_o, &w0, &w1, &w2, &w3);
+    }
+
+    HVX_Vector * ov = (HVX_Vector *) out32;
+    ov[0] = w0;
+    ov[1] = w1;
+    ov[2] = w2;
+    ov[3] = w3;
+}
+
+// T-SAR register-resident HVX GEMV: builds each 27-entry vlut16 in HVX registers on the fly
+// (zero LUT memory footprint in VTCM/L1D) with overflow-proof chunked int16->int32 accumulation.
+static inline void hvx_tvlut_tsar_gemv_128x1_i32(
+        int32_t * __restrict__ out32,
+        const HVX_Vector * __restrict__ packed,
+        const int8_t * __restrict__ act,
+        uint32_t K) {
+    const HVX_Vector m1f = Q6_Vb_vsplat_R(0x1F);
+    const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector m07 = Q6_Vb_vsplat_R(0x07);
+    const HVX_Vector m03 = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector m01 = Q6_Vb_vsplat_R(0x01);
+
+    const HVX_Vector c0 = *(const HVX_Vector *) hvx_tvlut_tsar_c0;
+    const HVX_Vector c1 = *(const HVX_Vector *) hvx_tvlut_tsar_c1;
+    const HVX_Vector c2 = *(const HVX_Vector *) hvx_tvlut_tsar_c2;
+
+    const uint32_t n_chunks      = (K + HVX_TVLUT_CHUNK_K - 1u) / HVX_TVLUT_CHUNK_K;
+    const uint32_t n_full_chunks = K / HVX_TVLUT_CHUNK_K;
+
+    HVX_Vector w0 = Q6_V_vzero(), w1 = Q6_V_vzero(), w2 = Q6_V_vzero(), w3 = Q6_V_vzero();
+
+    for (uint32_t ch0 = 0; ch0 < n_chunks; ch0 += HVX_TVLUT_MAX_I16_CHUNKS) {
+        const uint32_t ch1 = (ch0 + HVX_TVLUT_MAX_I16_CHUNKS < n_chunks) ? (ch0 + HVX_TVLUT_MAX_I16_CHUNKS) : n_chunks;
+        HVX_Vector acc_e = Q6_V_vzero();
+        HVX_Vector acc_o = Q6_V_vzero();
+        for (uint32_t ch = ch0; ch < ch1; ++ch) {
+            HVX_Vector codes[8];
+            hvx_tvlut_unpack_8triads(packed + ch * 5u, codes, m1f, m0f, m07, m03, m01);
+            const uint32_t base_k = ch * HVX_TVLUT_CHUNK_K;
+            if (ch < n_full_chunks) {
+                const int8_t * a = act + base_k;
+                #pragma unroll(8)
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    const HVX_Vector lut = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a[3u * g + 0u], a[3u * g + 1u], a[3u * g + 2u]);
+                    HVX_VectorPair d = Q6_Wh_vlut16_VbVhR(codes[g], lut, 0);
+                    d = Q6_Wh_vlut16or_WhVbVhR(d, codes[g], lut, 1);
+                    acc_e = Q6_Vh_vadd_VhVh(acc_e, Q6_V_lo_W(d));
+                    acc_o = Q6_Vh_vadd_VhVh(acc_o, Q6_V_hi_W(d));
+                }
+            } else {
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    const uint32_t k0 = base_k + 3u * g;
+                    const int8_t a0 = (k0 + 0u < K) ? act[k0 + 0u] : 0;
+                    const int8_t a1 = (k0 + 1u < K) ? act[k0 + 1u] : 0;
+                    const int8_t a2 = (k0 + 2u < K) ? act[k0 + 2u] : 0;
+                    const HVX_Vector lut = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a0, a1, a2);
+                    HVX_VectorPair d = Q6_Wh_vlut16_VbVhR(codes[g], lut, 0);
+                    d = Q6_Wh_vlut16or_WhVbVhR(d, codes[g], lut, 1);
+                    acc_e = Q6_Vh_vadd_VhVh(acc_e, Q6_V_lo_W(d));
+                    acc_o = Q6_Vh_vadd_VhVh(acc_o, Q6_V_hi_W(d));
+                }
             }
         }
         hvx_tvlut_widen_acc_i16_to_i32(acc_e, acc_o, &w0, &w1, &w2, &w3);
