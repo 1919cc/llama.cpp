@@ -842,3 +842,107 @@ public:
 private:
     htp_ext_kv_tier_stats stats_;
 };
+
+// Hierarchical multi-tier prefix KV cache pool (SOC_CDSP <= 3.60 GiB / ENPU_VRAM / HOST_DRAM)
+// with radix prefix matching, speculative turn prefetch, Orion 42 C thermal demotion, and AER failover.
+enum htp_ext_kv_pool_tier {
+    HTP_EXT_KV_TIER_NONE      = 0,
+    HTP_EXT_KV_TIER_SOC_CDSP  = 1,
+    HTP_EXT_KV_TIER_ENPU_VRAM = 2,
+    HTP_EXT_KV_TIER_HOST_DRAM = 3,
+};
+
+struct htp_ext_prefix_kv_config {
+    uint64_t soc_kv_cap_bytes    = 512ULL * 1024 * 1024; // bounded portion of Orion 3.60 GiB CDSP vmem
+    uint64_t enpu_vram_cap_bytes = 4ULL * 1024 * 1024 * 1024;
+    uint64_t host_dram_cap_bytes = 8ULL * 1024 * 1024 * 1024;
+    double   pcie_bw_gbps        = 13.5;
+    double   pcie_link_power_w   = 1.2;
+    double   prefill_ms_per_tok  = 0.14; // ~7140 tok/s SM8975 baseline prefill latency/tok
+    double   prefill_mj_per_tok  = 1.80; // prefill energy/tok saved on prefix hit
+    double   skin_limit_c        = 42.0;
+};
+
+struct htp_ext_prefix_kv_block_desc {
+    uint64_t          block_hash    = 0;
+    uint32_t          n_tokens      = 64;
+    uint64_t          raw_f16_bytes = 0;
+    uint64_t          wire_bytes    = 0;
+    htp_ext_comp_mode comp_mode     = HTP_EXT_COMP_KV2_TURBO;
+    bool              pin_active    = false;
+    bool              mirror_host   = true; // keep cold copy in HOST_DRAM for zero-recompute AER failover
+};
+
+struct htp_ext_prefix_lookup_res {
+    bool     ok                     = false;
+    uint32_t matched_blocks         = 0;
+    uint32_t matched_tokens         = 0;
+    uint32_t soc_hit_blocks         = 0;
+    uint32_t enpu_hit_blocks        = 0;
+    uint32_t host_promoted_blocks   = 0;
+    uint64_t wire_transfer_bytes    = 0;
+    double   transfer_ms            = 0.0;
+    double   ttft_saved_ms          = 0.0;
+    double   prefill_mj_saved       = 0.0;
+    double   net_energy_saved_pct   = 0.0;
+    bool     failover_served        = false;
+};
+
+struct htp_ext_prefix_pool_stats {
+    uint64_t n_inserts           = 0;
+    uint64_t n_lookups           = 0;
+    uint64_t n_prefix_hits       = 0;
+    uint64_t n_demotions         = 0;
+    uint64_t n_evictions         = 0;
+    uint64_t n_prefetches        = 0;
+    uint64_t n_prefetch_hits     = 0;
+    uint64_t n_aer_failover_hits = 0;
+    uint64_t n_thermal_demotions = 0;
+    uint64_t n_invalid_rejects   = 0;
+    uint64_t peak_soc_bytes      = 0;
+};
+
+class htp_ext_prefix_kv_pool {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+
+    explicit htp_ext_prefix_kv_pool(const htp_ext_prefix_kv_config & cfg = htp_ext_prefix_kv_config{});
+
+    bool                      insert_block(const htp_ext_prefix_kv_block_desc & desc, htp_ext_kv_pool_tier preferred_tier);
+    htp_ext_prefix_lookup_res lookup_prefix(const std::vector<uint64_t> & prefix_hashes,
+                                            uint32_t                      total_prompt_tokens,
+                                            htp_ext_kv_pool_tier          exec_tier);
+    uint32_t                  prefetch_blocks(const std::vector<uint64_t> & hashes, htp_ext_kv_pool_tier dst_tier);
+    bool                      set_pin(uint64_t block_hash, bool pinned);
+    uint32_t                  set_device_state(bool enpu_online, double skin_temp_c, double pcie_bw_gbps);
+
+    uint64_t used_bytes(htp_ext_kv_pool_tier tier) const;
+    bool     contains(uint64_t block_hash, htp_ext_kv_pool_tier tier) const;
+    const htp_ext_prefix_pool_stats & stats() const { return stats_; }
+    void     reset();
+
+private:
+    struct pool_entry {
+        htp_ext_prefix_kv_block_desc desc;
+        bool                         in_soc        = false;
+        bool                         in_enpu       = false;
+        bool                         in_host       = false;
+        bool                         prefetched    = false;
+        uint64_t                     last_use_tick = 0;
+    };
+
+    bool     valid_cfg(const htp_ext_prefix_kv_config & c) const;
+    uint64_t tier_cap(htp_ext_kv_pool_tier tier) const;
+    bool     make_room(htp_ext_kv_pool_tier tier, uint64_t needed_bytes, uint64_t protect_hash);
+    bool     has_in_tier(const pool_entry & e, htp_ext_kv_pool_tier tier) const;
+    void     set_in_tier(pool_entry & e, htp_ext_kv_pool_tier tier, bool present);
+    pool_entry * find_entry(uint64_t block_hash);
+    const pool_entry * find_entry(uint64_t block_hash) const;
+
+    htp_ext_prefix_kv_config  cfg_;
+    bool                      enpu_online_ = true;
+    double                    skin_temp_c_ = 34.0;
+    uint64_t                  tick_        = 1;
+    std::vector<pool_entry>   entries_;
+    htp_ext_prefix_pool_stats stats_;
+};

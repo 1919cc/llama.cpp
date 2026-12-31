@@ -2934,6 +2934,87 @@ static int test_adaptive_kv_tier_router_vmem_thermal_and_aer() {
     return 0;
 }
 
+// Suite 44: Hierarchical multi-tier prefix KV cache pool (SoC <= 3.60 GiB / eNPU / Host) & AER failover
+static int test_hierarchical_prefix_kv_pool_prefetch_thermal_and_aer() {
+    htp_ext_prefix_kv_config cfg{};
+    cfg.soc_kv_cap_bytes    = 64ULL * 1024 * 1024; // 64 MiB SoC slice within 3.60 GiB CDSP limit
+    cfg.enpu_vram_cap_bytes = 256ULL * 1024 * 1024;
+    cfg.host_dram_cap_bytes = 512ULL * 1024 * 1024;
+    cfg.pcie_bw_gbps        = 13.5;
+    cfg.pcie_link_power_w   = 1.2;
+    cfg.prefill_ms_per_tok  = 0.14;
+    cfg.prefill_mj_per_tok  = 1.80;
+    cfg.skin_limit_c        = 42.0;
+
+    htp_ext_prefix_kv_pool pool(cfg);
+
+    // 1. Insert 8 prefix blocks (8 x 64 = 512 tokens) into eNPU VRAM with HOST_DRAM failover mirror
+    std::vector<uint64_t> prefix;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        htp_ext_prefix_kv_block_desc b{};
+        b.block_hash    = 0xA1000000ULL + i;
+        b.n_tokens      = 64;
+        b.raw_f16_bytes = 32ULL * 1024 * 1024;
+        b.wire_bytes    = 8ULL * 1024 * 1024; // 4.0x QJL/Turbo compressed
+        b.comp_mode     = HTP_EXT_COMP_KV2_QJL;
+        b.pin_active    = (i == 0); // system prompt block 0 pinned
+        b.mirror_host   = true;
+        CHECK(pool.insert_block(b, HTP_EXT_KV_TIER_ENPU_VRAM));
+        prefix.push_back(b.block_hash);
+    }
+    CHECK(pool.used_bytes(HTP_EXT_KV_TIER_ENPU_VRAM) == 64ULL * 1024 * 1024);
+    CHECK(pool.used_bytes(HTP_EXT_KV_TIER_HOST_DRAM) == 64ULL * 1024 * 1024);
+
+    // 2. Multi-turn lookup on eNPU (512 cached prefix + 128 new = 640 tokens): >75% TTFT & prefill mJ saved
+    auto r1 = pool.lookup_prefix(prefix, 640, HTP_EXT_KV_TIER_ENPU_VRAM);
+    CHECK(r1.ok && r1.matched_blocks == 8u && r1.matched_tokens == 512u && r1.enpu_hit_blocks == 8u);
+    CHECK(r1.wire_transfer_bytes == 0u && r1.ttft_saved_ms > 70.0 && r1.net_energy_saved_pct > 75.0);
+
+    // 3. Contiguous prefix stops at first miss (insert unknown hash at index 3 -> only 3 blocks matched)
+    auto partial = prefix;
+    partial[3] = 0xDEADBEEFULL;
+    auto r_part = pool.lookup_prefix(partial, 640, HTP_EXT_KV_TIER_ENPU_VRAM);
+    CHECK(r_part.ok && r_part.matched_blocks == 3u && r_part.matched_tokens == 192u);
+
+    // 4. Speculative prefetch from HOST_DRAM -> SOC_CDSP and verify prefetch hit tracking
+    CHECK(pool.prefetch_blocks({ prefix[0], prefix[1], prefix[2] }, HTP_EXT_KV_TIER_SOC_CDSP) == 3u);
+    CHECK(pool.used_bytes(HTP_EXT_KV_TIER_SOC_CDSP) == 24ULL * 1024 * 1024);
+    auto r_soc = pool.lookup_prefix({ prefix[0], prefix[1], prefix[2] }, 256, HTP_EXT_KV_TIER_SOC_CDSP);
+    CHECK(r_soc.ok && r_soc.soc_hit_blocks == 3u && pool.stats().n_prefetch_hits == 3u);
+
+    // 5. Orion 42 C thermal guard demotes unpinned SoC blocks (blocks 1 & 2) while protecting pinned block 0
+    CHECK(pool.set_device_state(true, 40.6, 13.5) == 2u);
+    CHECK(pool.contains(prefix[0], HTP_EXT_KV_TIER_SOC_CDSP));
+    CHECK(!pool.contains(prefix[1], HTP_EXT_KV_TIER_SOC_CDSP));
+    CHECK(pool.contains(prefix[1], HTP_EXT_KV_TIER_HOST_DRAM));
+    CHECK(pool.stats().n_thermal_demotions == 2u);
+
+    // 6. eNPU AER fatal offline failover: mirrored HOST_DRAM blocks serve prefix on SoC with zero recompute!
+    CHECK(pool.set_device_state(false, 35.0, 13.5) == 8u);
+    CHECK(pool.used_bytes(HTP_EXT_KV_TIER_ENPU_VRAM) == 0u);
+    auto r_fo = pool.lookup_prefix(prefix, 640, HTP_EXT_KV_TIER_ENPU_VRAM);
+    CHECK(r_fo.ok && r_fo.failover_served && r_fo.matched_blocks == 8u && r_fo.matched_tokens == 512u);
+    CHECK(r_fo.soc_hit_blocks == 1u && r_fo.host_promoted_blocks == 7u);
+    CHECK(pool.used_bytes(HTP_EXT_KV_TIER_SOC_CDSP) <= cfg.soc_kv_cap_bytes);
+    CHECK(pool.stats().n_aer_failover_hits == 7u);
+
+    // 7. Pin protection & hard SoC cap: inserting an oversized block or when all SoC blocks pinned fails closed
+    htp_ext_prefix_kv_block_desc huge{};
+    huge.block_hash = 0xBEEF0001ULL; huge.n_tokens = 64;
+    huge.raw_f16_bytes = 128ULL * 1024 * 1024; huge.wire_bytes = 80ULL * 1024 * 1024;
+    CHECK(!pool.insert_block(huge, HTP_EXT_KV_TIER_SOC_CDSP));
+
+    // 8. Fail-closed invalid / NaN / zero-hash rejection
+    htp_ext_prefix_kv_block_desc bad{};
+    bad.block_hash = 0; bad.n_tokens = 64; bad.raw_f16_bytes = 1024; bad.wire_bytes = 512;
+    CHECK(!pool.insert_block(bad, HTP_EXT_KV_TIER_SOC_CDSP));
+    CHECK(!pool.lookup_prefix({ 0 }, 64, HTP_EXT_KV_TIER_SOC_CDSP).ok);
+    CHECK(pool.set_device_state(true, std::numeric_limits<double>::quiet_NaN(), 13.5) == 0u);
+    CHECK(pool.stats().n_invalid_rejects == 3u);
+    CHECK(pool.stats().peak_soc_bytes <= cfg.soc_kv_cap_bytes);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2978,6 +3059,7 @@ int main() {
     if (test_orion_thermal_capacity_broker_and_priority_preemption() != 0) return 1;
     if (test_live_splitzip_lossless_kv_wire_and_p2p_fabric() != 0) return 1;
     if (test_adaptive_kv_tier_router_vmem_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 43 SUITES PASSED\n");
+    if (test_hierarchical_prefix_kv_pool_prefetch_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 44 SUITES PASSED\n");
     return 0;
 }

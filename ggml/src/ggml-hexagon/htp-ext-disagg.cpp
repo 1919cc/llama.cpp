@@ -2187,3 +2187,352 @@ htp_ext_kv_tier_plan htp_ext_kv_tier_router::plan(const htp_ext_kv_tier_request 
     if (!out.feasible) stats_.n_infeasible++;
     return out;
 }
+
+bool htp_ext_prefix_kv_pool::valid_cfg(const htp_ext_prefix_kv_config & c) const {
+    return c.soc_kv_cap_bytes > 0 && c.soc_kv_cap_bytes <= SOC_HARD_CEILING_BYTES &&
+           c.host_dram_cap_bytes > 0 &&
+           std::isfinite(c.pcie_bw_gbps) && c.pcie_bw_gbps > 0.0 &&
+           std::isfinite(c.pcie_link_power_w) && c.pcie_link_power_w >= 0.0 &&
+           std::isfinite(c.prefill_ms_per_tok) && c.prefill_ms_per_tok > 0.0 &&
+           std::isfinite(c.prefill_mj_per_tok) && c.prefill_mj_per_tok > 0.0 &&
+           std::isfinite(c.skin_limit_c) && c.skin_limit_c > 0.0;
+}
+
+htp_ext_prefix_kv_pool::htp_ext_prefix_kv_pool(const htp_ext_prefix_kv_config & cfg)
+    : cfg_(valid_cfg(cfg) ? cfg : htp_ext_prefix_kv_config{}) {
+    if (cfg_.soc_kv_cap_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_kv_cap_bytes = SOC_HARD_CEILING_BYTES;
+    }
+}
+
+void htp_ext_prefix_kv_pool::reset() {
+    entries_.clear();
+    enpu_online_ = true;
+    skin_temp_c_ = 34.0;
+    tick_        = 1;
+    stats_       = {};
+}
+
+uint64_t htp_ext_prefix_kv_pool::tier_cap(htp_ext_kv_pool_tier tier) const {
+    switch (tier) {
+        case HTP_EXT_KV_TIER_SOC_CDSP:  return cfg_.soc_kv_cap_bytes;
+        case HTP_EXT_KV_TIER_ENPU_VRAM: return cfg_.enpu_vram_cap_bytes;
+        case HTP_EXT_KV_TIER_HOST_DRAM: return cfg_.host_dram_cap_bytes;
+        default:                        return 0;
+    }
+}
+
+bool htp_ext_prefix_kv_pool::has_in_tier(const pool_entry & e, htp_ext_kv_pool_tier tier) const {
+    switch (tier) {
+        case HTP_EXT_KV_TIER_SOC_CDSP:  return e.in_soc;
+        case HTP_EXT_KV_TIER_ENPU_VRAM: return e.in_enpu && enpu_online_;
+        case HTP_EXT_KV_TIER_HOST_DRAM: return e.in_host;
+        default:                        return false;
+    }
+}
+
+void htp_ext_prefix_kv_pool::set_in_tier(pool_entry & e, htp_ext_kv_pool_tier tier, bool present) {
+    switch (tier) {
+        case HTP_EXT_KV_TIER_SOC_CDSP:  e.in_soc  = present; break;
+        case HTP_EXT_KV_TIER_ENPU_VRAM: e.in_enpu = present; break;
+        case HTP_EXT_KV_TIER_HOST_DRAM: e.in_host = present; break;
+        default: break;
+    }
+}
+
+htp_ext_prefix_kv_pool::pool_entry * htp_ext_prefix_kv_pool::find_entry(uint64_t block_hash) {
+    for (auto & e : entries_) {
+        if (e.desc.block_hash == block_hash) return &e;
+    }
+    return nullptr;
+}
+
+const htp_ext_prefix_kv_pool::pool_entry * htp_ext_prefix_kv_pool::find_entry(uint64_t block_hash) const {
+    for (const auto & e : entries_) {
+        if (e.desc.block_hash == block_hash) return &e;
+    }
+    return nullptr;
+}
+
+uint64_t htp_ext_prefix_kv_pool::used_bytes(htp_ext_kv_pool_tier tier) const {
+    uint64_t sum = 0;
+    for (const auto & e : entries_) {
+        if (has_in_tier(e, tier)) {
+            sum += e.desc.wire_bytes;
+        }
+    }
+    return sum;
+}
+
+bool htp_ext_prefix_kv_pool::contains(uint64_t block_hash, htp_ext_kv_pool_tier tier) const {
+    const auto * e = find_entry(block_hash);
+    if (!e) return false;
+    return has_in_tier(*e, tier);
+}
+
+bool htp_ext_prefix_kv_pool::make_room(htp_ext_kv_pool_tier tier, uint64_t needed_bytes, uint64_t protect_hash) {
+    const uint64_t cap = tier_cap(tier);
+    if (needed_bytes > cap) {
+        return false;
+    }
+    while (used_bytes(tier) + needed_bytes > cap) {
+        size_t   victim_idx = entries_.size();
+        uint64_t oldest     = UINT64_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto & e = entries_[i];
+            if (e.desc.block_hash == protect_hash || e.desc.pin_active) continue;
+            if (!has_in_tier(e, tier)) continue;
+            if (e.last_use_tick < oldest) {
+                oldest     = e.last_use_tick;
+                victim_idx = i;
+            }
+        }
+        if (victim_idx == entries_.size()) {
+            return false; // all resident blocks pinned
+        }
+        auto & v = entries_[victim_idx];
+        set_in_tier(v, tier, false);
+        if (tier != HTP_EXT_KV_TIER_HOST_DRAM && !v.in_host && v.desc.wire_bytes <= cfg_.host_dram_cap_bytes) {
+            // Spill demoted hot block to HOST_DRAM when possible
+            if (make_room(HTP_EXT_KV_TIER_HOST_DRAM, v.desc.wire_bytes, v.desc.block_hash)) {
+                v.in_host = true;
+                stats_.n_demotions++;
+            }
+        }
+        if (!v.in_soc && !(v.in_enpu && enpu_online_) && !v.in_host) {
+            entries_.erase(entries_.begin() + (std::ptrdiff_t) victim_idx);
+            stats_.n_evictions++;
+        } else if (tier == HTP_EXT_KV_TIER_HOST_DRAM) {
+            stats_.n_evictions++;
+        }
+    }
+    return true;
+}
+
+bool htp_ext_prefix_kv_pool::insert_block(const htp_ext_prefix_kv_block_desc & desc, htp_ext_kv_pool_tier preferred_tier) {
+    if (desc.block_hash == 0 || desc.n_tokens == 0 || desc.raw_f16_bytes == 0 ||
+        desc.wire_bytes == 0 || desc.wire_bytes > desc.raw_f16_bytes * 2ULL ||
+        preferred_tier == HTP_EXT_KV_TIER_NONE) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+
+    htp_ext_kv_pool_tier target = preferred_tier;
+    if (target == HTP_EXT_KV_TIER_ENPU_VRAM && !enpu_online_) {
+        target = HTP_EXT_KV_TIER_SOC_CDSP;
+    }
+    // Under Orion thermal pressure (>= limit - 2 C), spill non-pinned SoC inserts to eNPU or HOST_DRAM
+    if (target == HTP_EXT_KV_TIER_SOC_CDSP && !desc.pin_active && skin_temp_c_ >= cfg_.skin_limit_c - 2.0) {
+        target = enpu_online_ ? HTP_EXT_KV_TIER_ENPU_VRAM : HTP_EXT_KV_TIER_HOST_DRAM;
+    }
+
+    pool_entry * existing = find_entry(desc.block_hash);
+    if (existing) {
+        existing->desc.pin_active = desc.pin_active;
+        existing->last_use_tick   = ++tick_;
+        if (!has_in_tier(*existing, target)) {
+            if (!make_room(target, existing->desc.wire_bytes, desc.block_hash)) {
+                return false;
+            }
+            set_in_tier(*existing, target, true);
+        }
+        const uint64_t soc_now = used_bytes(HTP_EXT_KV_TIER_SOC_CDSP);
+        if (soc_now > stats_.peak_soc_bytes) stats_.peak_soc_bytes = soc_now;
+        return true;
+    }
+
+    if (!make_room(target, desc.wire_bytes, desc.block_hash)) {
+        return false;
+    }
+
+    bool host_mirrored = false;
+    if (desc.mirror_host && target != HTP_EXT_KV_TIER_HOST_DRAM) {
+        if (make_room(HTP_EXT_KV_TIER_HOST_DRAM, desc.wire_bytes, desc.block_hash)) {
+            host_mirrored = true;
+        }
+    }
+
+    pool_entry ne{};
+    ne.desc          = desc;
+    ne.last_use_tick = ++tick_;
+    set_in_tier(ne, target, true);
+    if (host_mirrored) {
+        ne.in_host = true;
+    }
+    entries_.push_back(ne);
+    stats_.n_inserts++;
+
+    const uint64_t soc_now = used_bytes(HTP_EXT_KV_TIER_SOC_CDSP);
+    if (soc_now > stats_.peak_soc_bytes) stats_.peak_soc_bytes = soc_now;
+    return true;
+}
+
+htp_ext_prefix_lookup_res htp_ext_prefix_kv_pool::lookup_prefix(
+        const std::vector<uint64_t> & prefix_hashes,
+        uint32_t                      total_prompt_tokens,
+        htp_ext_kv_pool_tier          exec_tier) {
+    htp_ext_prefix_lookup_res res{};
+    if (total_prompt_tokens == 0 || exec_tier == HTP_EXT_KV_TIER_NONE) {
+        stats_.n_invalid_rejects++;
+        return res;
+    }
+    for (uint64_t h : prefix_hashes) {
+        if (h == 0) {
+            stats_.n_invalid_rejects++;
+            return res;
+        }
+    }
+
+    stats_.n_lookups++;
+    res.ok = true;
+
+    const bool req_enpu_offline = (exec_tier == HTP_EXT_KV_TIER_ENPU_VRAM && !enpu_online_);
+    const htp_ext_kv_pool_tier effective_exec = req_enpu_offline ? HTP_EXT_KV_TIER_SOC_CDSP : exec_tier;
+    if (req_enpu_offline) {
+        res.failover_served = true;
+    }
+
+    for (uint64_t h : prefix_hashes) {
+        pool_entry * e = find_entry(h);
+        if (!e) {
+            break; // contiguous radix prefix stops at first miss
+        }
+        const bool on_soc  = e->in_soc;
+        const bool on_enpu = e->in_enpu && enpu_online_;
+        const bool on_host = e->in_host;
+        if (!on_soc && !on_enpu && !on_host) {
+            break;
+        }
+
+        e->last_use_tick = ++tick_;
+        if (e->prefetched && has_in_tier(*e, effective_exec)) {
+            stats_.n_prefetch_hits++;
+            e->prefetched = false;
+        }
+
+        res.matched_blocks++;
+        res.matched_tokens += e->desc.n_tokens;
+        stats_.n_prefix_hits++;
+
+        if (effective_exec == HTP_EXT_KV_TIER_SOC_CDSP) {
+            if (on_soc) {
+                res.soc_hit_blocks++;
+            } else if (on_host) {
+                res.host_promoted_blocks++;
+                if (req_enpu_offline) {
+                    stats_.n_aer_failover_hits++;
+                }
+                if (make_room(HTP_EXT_KV_TIER_SOC_CDSP, e->desc.wire_bytes, h)) {
+                    e->in_soc = true;
+                }
+            } else if (on_enpu) {
+                res.enpu_hit_blocks++;
+                res.wire_transfer_bytes += e->desc.wire_bytes;
+            }
+        } else if (effective_exec == HTP_EXT_KV_TIER_ENPU_VRAM) {
+            if (on_enpu) {
+                res.enpu_hit_blocks++;
+            } else {
+                res.host_promoted_blocks++;
+                res.wire_transfer_bytes += e->desc.wire_bytes;
+                if (make_room(HTP_EXT_KV_TIER_ENPU_VRAM, e->desc.wire_bytes, h)) {
+                    e->in_enpu = true;
+                }
+            }
+        } else {
+            res.host_promoted_blocks++;
+        }
+    }
+
+    if (res.matched_tokens > total_prompt_tokens) {
+        res.matched_tokens = total_prompt_tokens;
+    }
+
+    const double bytes_per_ms   = cfg_.pcie_bw_gbps * 1.0e6;
+    res.transfer_ms             = (double) res.wire_transfer_bytes / bytes_per_ms;
+    const double raw_saved_ms   = (double) res.matched_tokens * cfg_.prefill_ms_per_tok;
+    res.ttft_saved_ms           = std::max(0.0, raw_saved_ms - res.transfer_ms);
+
+    const double total_base_mj  = (double) total_prompt_tokens * cfg_.prefill_mj_per_tok;
+    const double gross_saved_mj = (double) res.matched_tokens * cfg_.prefill_mj_per_tok;
+    const double xfer_mj        = res.transfer_ms * cfg_.pcie_link_power_w;
+    res.prefill_mj_saved        = std::max(0.0, gross_saved_mj - xfer_mj);
+    res.net_energy_saved_pct    = (total_base_mj > 1e-9) ? (res.prefill_mj_saved / total_base_mj) * 100.0 : 0.0;
+
+    const uint64_t soc_now = used_bytes(HTP_EXT_KV_TIER_SOC_CDSP);
+    if (soc_now > stats_.peak_soc_bytes) stats_.peak_soc_bytes = soc_now;
+    return res;
+}
+
+uint32_t htp_ext_prefix_kv_pool::prefetch_blocks(const std::vector<uint64_t> & hashes, htp_ext_kv_pool_tier dst_tier) {
+    if (dst_tier == HTP_EXT_KV_TIER_NONE || (dst_tier == HTP_EXT_KV_TIER_ENPU_VRAM && !enpu_online_)) {
+        return 0;
+    }
+    uint32_t staged = 0;
+    for (uint64_t h : hashes) {
+        pool_entry * e = find_entry(h);
+        if (!e || has_in_tier(*e, dst_tier)) continue;
+        if (!e->in_soc && !(e->in_enpu && enpu_online_) && !e->in_host) continue;
+        if (!make_room(dst_tier, e->desc.wire_bytes, h)) continue;
+        set_in_tier(*e, dst_tier, true);
+        e->prefetched    = true;
+        e->last_use_tick = ++tick_;
+        stats_.n_prefetches++;
+        staged++;
+    }
+    const uint64_t soc_now = used_bytes(HTP_EXT_KV_TIER_SOC_CDSP);
+    if (soc_now > stats_.peak_soc_bytes) stats_.peak_soc_bytes = soc_now;
+    return staged;
+}
+
+bool htp_ext_prefix_kv_pool::set_pin(uint64_t block_hash, bool pinned) {
+    pool_entry * e = find_entry(block_hash);
+    if (!e) return false;
+    e->desc.pin_active = pinned;
+    return true;
+}
+
+uint32_t htp_ext_prefix_kv_pool::set_device_state(bool enpu_online, double skin_temp_c, double pcie_bw_gbps) {
+    if (!std::isfinite(skin_temp_c) || !std::isfinite(pcie_bw_gbps) || pcie_bw_gbps <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return 0;
+    }
+    const bool went_offline = (enpu_online_ && !enpu_online);
+    enpu_online_            = enpu_online;
+    skin_temp_c_            = skin_temp_c;
+    cfg_.pcie_bw_gbps       = pcie_bw_gbps;
+
+    uint32_t actions = 0;
+    if (went_offline) {
+        // Invalidate lost eNPU VRAM copies; blocks mirrored in HOST_DRAM or SOC_CDSP survive for zero-recompute failover
+        for (auto it = entries_.begin(); it != entries_.end(); ) {
+            if (it->in_enpu) {
+                it->in_enpu = false;
+                actions++;
+            }
+            if (!it->in_soc && !it->in_host) {
+                it = entries_.erase(it);
+                stats_.n_evictions++;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // Orion 42 C thermal guard: demote unpinned SoC KV blocks to HOST_DRAM when skin >= limit - 2 C
+    if (skin_temp_c_ >= cfg_.skin_limit_c - 2.0) {
+        for (auto & e : entries_) {
+            if (e.in_soc && !e.desc.pin_active) {
+                if (!e.in_host && make_room(HTP_EXT_KV_TIER_HOST_DRAM, e.desc.wire_bytes, e.desc.block_hash)) {
+                    e.in_host = true;
+                }
+                if (e.in_host) {
+                    e.in_soc = false;
+                    stats_.n_thermal_demotions++;
+                    actions++;
+                }
+            }
+        }
+    }
+    return actions;
+}
