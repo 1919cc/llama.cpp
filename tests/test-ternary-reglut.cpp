@@ -201,6 +201,87 @@ int main() {
         if (speedup > 1.5) ++suites_passed; else ++fails;
     }
 
-    std::printf("TERNARY_REGLUT_SUITES_PASSED=%d/4 FAILS=%d\n", suites_passed, fails);
+    // Suite 5: T-SAR NEON in-register SIMD LUT builder exactness + zero-heap GEMV (M=48 tail & 512x1024 decode)
+    {
+        std::mt19937 rng(12705);
+        std::uniform_int_distribution<int> d_q(-127, 127);
+        std::uniform_int_distribution<int> d_trit(-1, 1);
+        std::uniform_real_distribution<float> d_sc(0.02f, 0.25f);
+
+        // 5a. Bit-exact LUT equivalence vs scalar builder across 1024 random Q8_0 blocks (incl. -128..+127 corners)
+        int lut_exact = 1;
+        std::vector<reglut_act_q8_128> acts(1024);
+        for (uint32_t b = 0; b < 1024; ++b) {
+            acts[b].d = 0.05f;
+            for (uint32_t i = 0; i < QK_REGLUT; ++i) {
+                acts[b].qs[i] = (b == 0) ? (int8_t) ((i & 1u) ? -128 : 127) : (int8_t) d_q(rng);
+            }
+            reglut_act_luts_128 l_sc{}, l_ne{};
+            reglut_build_act_luts_128_scalar(&acts[b], &l_sc);
+            reglut_build_act_luts_128(&acts[b], &l_ne);
+            if (std::memcmp(&l_sc, &l_ne, sizeof(l_sc)) != 0) {
+                lut_exact = 0;
+            }
+        }
+
+        // Benchmark LUT construction speed: scalar vs NEON SIMD
+        std::vector<reglut_act_luts_128> l_bench(1024);
+        auto lt0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 20; ++it) {
+            for (uint32_t b = 0; b < 1024; ++b) reglut_build_act_luts_128_scalar(&acts[b], &l_bench[b]);
+        }
+        auto lt1 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 20; ++it) {
+            for (uint32_t b = 0; b < 1024; ++b) reglut_build_act_luts_128(&acts[b], &l_bench[b]);
+        }
+        auto lt2 = std::chrono::steady_clock::now();
+        const double lut_sc_us = std::chrono::duration<double, std::micro>(lt1 - lt0).count() / 20.0;
+        const double lut_ne_us = std::chrono::duration<double, std::micro>(lt2 - lt1).count() / 20.0;
+        const double lut_speedup = lut_sc_us / (lut_ne_us + 1e-9);
+
+        // 5b. Zero-heap L1D-tiled T-SAR GEMV accuracy on M=48 (K=1536, non-multiple of KB_TILE=8) & 512x4096 decode
+        double max_rel = 0.0;
+        for (const auto & shape : std::vector<std::pair<uint32_t, uint32_t>>{ { 48u, 1536u }, { 512u, 4096u } }) {
+            const uint32_t M = shape.first;
+            const uint32_t K = shape.second;
+            const uint32_t n_mt = M / REGLUT_M_TILE;
+            const uint32_t n_kb = K / QK_REGLUT;
+            std::vector<reglut_tile_16x128> w_tiles((size_t) n_mt * n_kb);
+            for (uint32_t mt = 0; mt < n_mt; ++mt) {
+                for (uint32_t kb = 0; kb < n_kb; ++kb) {
+                    int8_t trits[REGLUT_M_TILE * QK_REGLUT];
+                    float scales[REGLUT_M_TILE];
+                    for (uint32_t m = 0; m < REGLUT_M_TILE; ++m) {
+                        scales[m] = d_sc(rng);
+                        for (uint32_t i = 0; i < QK_REGLUT; ++i) trits[m * QK_REGLUT + i] = (int8_t) d_trit(rng);
+                    }
+                    reglut_pack_tile_16x128(trits, scales, &w_tiles[(size_t) mt * n_kb + kb]);
+                }
+            }
+            std::vector<float> out_ref(M, 0.0f), out_tsar(M, 0.0f);
+            reglut_gemm_batched(w_tiles.data(), acts.data(), M, K, 1, out_ref.data());
+            reglut_tsar_gemv(w_tiles.data(), acts.data(), M, K, out_tsar.data());
+            for (uint32_t m = 0; m < M; ++m) {
+                const double rel = std::fabs((double) out_tsar[m] - (double) out_ref[m]) / (std::fabs((double) out_ref[m]) + 1e-6);
+                if (rel > max_rel) max_rel = rel;
+            }
+            if (M == 512u) {
+                constexpr int ITERS = 40;
+                auto g0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < ITERS; ++it) reglut_gemm_batched(w_tiles.data(), acts.data(), M, K, 1, out_ref.data());
+                auto g1 = std::chrono::steady_clock::now();
+                for (int it = 0; it < ITERS; ++it) reglut_tsar_gemv(w_tiles.data(), acts.data(), M, K, out_tsar.data());
+                auto g2 = std::chrono::steady_clock::now();
+                const double mat_us  = std::chrono::duration<double, std::micro>(g1 - g0).count() / ITERS;
+                const double tsar_us = std::chrono::duration<double, std::micro>(g2 - g1).count() / ITERS;
+                std::printf("Suite 5 (T-SAR NEON LUT & L1D zero-heap GEMV 512x4096): exact=%d lut_build=%.1f->%.1f us (%.2fx) gemv_n1=%.1f->%.1f us (%.2fx) max_rel=%.2e sink=%.2f\n",
+                            lut_exact, lut_sc_us, lut_ne_us, lut_speedup, mat_us, tsar_us, mat_us / (tsar_us + 1e-9), max_rel, out_tsar[0] + (float) l_bench[0].grp[0].lo[0]);
+            }
+        }
+        const bool speed_ok = (HTP_REGLUT_ARM64_NEON ? (lut_speedup > 2.0) : true);
+        if (lut_exact && max_rel < 1e-5 && speed_ok) ++suites_passed; else ++fails;
+    }
+
+    std::printf("TERNARY_REGLUT_SUITES_PASSED=%d/5 FAILS=%d\n", suites_passed, fails);
     return fails ? 1 : 0;
 }

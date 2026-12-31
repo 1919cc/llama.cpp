@@ -232,7 +232,7 @@ struct alignas(16) reglut_lut32_pair {
     int8_t  hi[32];
 };
 
-static inline void reglut_build_lut32(int32_t a0, int32_t a1, int32_t a2, reglut_lut32_pair * out) {
+static inline void reglut_build_lut32_scalar(int32_t a0, int32_t a1, int32_t a2, reglut_lut32_pair * out) {
     // Unrolled additive gray/step construction (zero multiplications!)
     const int32_t v0[3] = { -a0, 0, a0 };
     const int32_t v1[3] = { -a1, 0, a1 };
@@ -255,17 +255,122 @@ static inline void reglut_build_lut32(int32_t a0, int32_t a1, int32_t a2, reglut
     }
 }
 
+#if HTP_REGLUT_ARM64_NEON
+// T-SAR in-register 3-trit basis tables for 32-entry split-byte LUT construction (idx 27..31 = 0)
+alignas(16) static constexpr int8_t REGLUT_BASIS_T0[32] = {
+    -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1,
+     0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1,  0, 0, 0, 0,  0
+};
+alignas(16) static constexpr int8_t REGLUT_BASIS_T1[32] = {
+    -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1,
+     1,  1, -1, -1, -1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0
+};
+alignas(16) static constexpr int8_t REGLUT_BASIS_T2[32] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0,
+     0,  0,  1,  1,  1,  1,  1,  1,  1, 1, 1, 0, 0, 0, 0, 0
+};
+
+// Build split-byte 32-entry LUT directly into NEON registers (12 vmull/vmlal + 4 vuzp, 0 memory traffic)
+static inline void reglut_build_lut32_neon_regs(
+        int8_t a0, int8_t a1, int8_t a2,
+        int8x16_t b0_lo, int8x16_t b0_hi,
+        int8x16_t b1_lo, int8x16_t b1_hi,
+        int8x16_t b2_lo, int8x16_t b2_hi,
+        uint8x16x2_t & t_lo,
+        int8x16x2_t  & t_hi) {
+    const int8x16_t va0 = vdupq_n_s8(a0);
+    const int8x16_t va1 = vdupq_n_s8(a1);
+    const int8x16_t va2 = vdupq_n_s8(a2);
+
+    const int16x8_t s0 = vmlal_s8(vmlal_s8(vmull_s8(vget_low_s8(va0), vget_low_s8(b0_lo)),
+                                           vget_low_s8(va1), vget_low_s8(b1_lo)),
+                                  vget_low_s8(va2), vget_low_s8(b2_lo));
+    const int16x8_t s1 = vmlal_high_s8(vmlal_high_s8(vmull_high_s8(va0, b0_lo), va1, b1_lo), va2, b2_lo);
+    const int16x8_t s2 = vmlal_s8(vmlal_s8(vmull_s8(vget_low_s8(va0), vget_low_s8(b0_hi)),
+                                           vget_low_s8(va1), vget_low_s8(b1_hi)),
+                                  vget_low_s8(va2), vget_low_s8(b2_hi));
+    const int16x8_t s3 = vmlal_high_s8(vmlal_high_s8(vmull_high_s8(va0, b0_hi), va1, b1_hi), va2, b2_hi);
+
+    t_lo.val[0] = vuzp1q_u8(vreinterpretq_u8_s16(s0), vreinterpretq_u8_s16(s1));
+    t_hi.val[0] = vuzp2q_s8(vreinterpretq_s8_s16(s0), vreinterpretq_s8_s16(s1));
+    t_lo.val[1] = vuzp1q_u8(vreinterpretq_u8_s16(s2), vreinterpretq_u8_s16(s3));
+    t_hi.val[1] = vuzp2q_s8(vreinterpretq_s8_s16(s2), vreinterpretq_s8_s16(s3));
+}
+
+static inline void reglut_build_lut32_neon(int8_t a0, int8_t a1, int8_t a2, reglut_lut32_pair * out) {
+    const int8x16_t b0_lo = vld1q_s8(REGLUT_BASIS_T0);
+    const int8x16_t b0_hi = vld1q_s8(REGLUT_BASIS_T0 + 16);
+    const int8x16_t b1_lo = vld1q_s8(REGLUT_BASIS_T1);
+    const int8x16_t b1_hi = vld1q_s8(REGLUT_BASIS_T1 + 16);
+    const int8x16_t b2_lo = vld1q_s8(REGLUT_BASIS_T2);
+    const int8x16_t b2_hi = vld1q_s8(REGLUT_BASIS_T2 + 16);
+    uint8x16x2_t t_lo;
+    int8x16x2_t  t_hi;
+    reglut_build_lut32_neon_regs(a0, a1, a2, b0_lo, b0_hi, b1_lo, b1_hi, b2_lo, b2_hi, t_lo, t_hi);
+    vst1q_u8(out->lo,      t_lo.val[0]);
+    vst1q_u8(out->lo + 16, t_lo.val[1]);
+    vst1q_s8(out->hi,      t_hi.val[0]);
+    vst1q_s8(out->hi + 16, t_hi.val[1]);
+}
+#endif
+
+static inline void reglut_build_lut32(int32_t a0, int32_t a1, int32_t a2, reglut_lut32_pair * out) {
+#if HTP_REGLUT_ARM64_NEON
+    if (a0 >= -128 && a0 <= 127 && a1 >= -128 && a1 <= 127 && a2 >= -128 && a2 <= 127) {
+        reglut_build_lut32_neon((int8_t) a0, (int8_t) a1, (int8_t) a2, out);
+        return;
+    }
+#endif
+    reglut_build_lut32_scalar(a0, a1, a2, out);
+}
+
 struct reglut_act_luts_128 {
     float             d;
     reglut_lut32_pair grp[REGLUT_GROUPS];
 };
 
-static inline void reglut_build_act_luts_128(const reglut_act_q8_128 * act, reglut_act_luts_128 * out) {
+static inline void reglut_build_act_luts_128_scalar(const reglut_act_q8_128 * act, reglut_act_luts_128 * out) {
     out->d = act->d;
     for (uint32_t g = 0; g < 42; ++g) {
-        reglut_build_lut32(act->qs[3 * g], act->qs[3 * g + 1], act->qs[3 * g + 2], &out->grp[g]);
+        reglut_build_lut32_scalar(act->qs[3 * g], act->qs[3 * g + 1], act->qs[3 * g + 2], &out->grp[g]);
     }
-    reglut_build_lut32(act->qs[126], act->qs[127], 0, &out->grp[42]);
+    reglut_build_lut32_scalar(act->qs[126], act->qs[127], 0, &out->grp[42]);
+}
+
+static inline void reglut_build_act_luts_128(const reglut_act_q8_128 * act, reglut_act_luts_128 * out) {
+#if HTP_REGLUT_ARM64_NEON
+    out->d = act->d;
+    const int8x16_t b0_lo = vld1q_s8(REGLUT_BASIS_T0);
+    const int8x16_t b0_hi = vld1q_s8(REGLUT_BASIS_T0 + 16);
+    const int8x16_t b1_lo = vld1q_s8(REGLUT_BASIS_T1);
+    const int8x16_t b1_hi = vld1q_s8(REGLUT_BASIS_T1 + 16);
+    const int8x16_t b2_lo = vld1q_s8(REGLUT_BASIS_T2);
+    const int8x16_t b2_hi = vld1q_s8(REGLUT_BASIS_T2 + 16);
+    for (uint32_t g = 0; g < 42; ++g) {
+        uint8x16x2_t t_lo;
+        int8x16x2_t  t_hi;
+        reglut_build_lut32_neon_regs(
+            act->qs[3 * g], act->qs[3 * g + 1], act->qs[3 * g + 2],
+            b0_lo, b0_hi, b1_lo, b1_hi, b2_lo, b2_hi, t_lo, t_hi);
+        vst1q_u8(out->grp[g].lo,      t_lo.val[0]);
+        vst1q_u8(out->grp[g].lo + 16, t_lo.val[1]);
+        vst1q_s8(out->grp[g].hi,      t_hi.val[0]);
+        vst1q_s8(out->grp[g].hi + 16, t_hi.val[1]);
+    }
+    {
+        uint8x16x2_t t_lo;
+        int8x16x2_t  t_hi;
+        reglut_build_lut32_neon_regs(
+            act->qs[126], act->qs[127], 0,
+            b0_lo, b0_hi, b1_lo, b1_hi, b2_lo, b2_hi, t_lo, t_hi);
+        vst1q_u8(out->grp[42].lo,      t_lo.val[0]);
+        vst1q_u8(out->grp[42].lo + 16, t_lo.val[1]);
+        vst1q_s8(out->grp[42].hi,      t_hi.val[0]);
+        vst1q_s8(out->grp[42].hi + 16, t_hi.val[1]);
+    }
+#else
+    reglut_build_act_luts_128_scalar(act, out);
+#endif
 }
 
 // --- 4. Multiply-Free Register-Blocked Batched GEMV/GEMM (n = 1..4) ---
@@ -442,6 +547,46 @@ static inline void reglut_tile_gemm_16xN(
         std::memcpy(dst_cols[n], f_acc[n], REGLUT_M_TILE * sizeof(float));
     }
 #endif
+}
+
+// T-SAR zero-heap L1D-tiled NEON GEMV (N = 1): builds NEON split-byte LUTs into a
+// fixed 22 KiB L1D-resident stack tile (KB_TILE = 8 blocks = 1024 weights) once per
+// K-tile, eliminating heap allocation and L1D thrashing for arbitrary K while keeping
+// weight reads contiguous and register pressure spill-free.
+static inline void reglut_tsar_gemv(
+        const reglut_tile_16x128 * w_tiles, // [M/16][K/128]
+        const reglut_act_q8_128  * a_q8,    // [K/128]
+        uint32_t M,
+        uint32_t K,
+        float * dst) {                      // [M]
+    static constexpr uint32_t KB_TILE = 8;
+    const uint32_t n_mt = M / REGLUT_M_TILE;
+    const uint32_t n_kb = K / QK_REGLUT;
+    reglut_act_luts_128 l1_luts[KB_TILE];
+
+    for (uint32_t kb0 = 0; kb0 < n_kb; kb0 += KB_TILE) {
+        const uint32_t kb_cnt = (kb0 + KB_TILE <= n_kb) ? KB_TILE : (n_kb - kb0);
+        for (uint32_t j = 0; j < kb_cnt; ++j) {
+            reglut_build_act_luts_128(&a_q8[kb0 + j], &l1_luts[j]);
+        }
+        const reglut_act_luts_128 * al[1] = { l1_luts };
+
+        for (uint32_t mt = 0; mt < n_mt; ++mt) {
+            const reglut_tile_16x128 * wt = w_tiles + (size_t) mt * n_kb + kb0;
+            float * out = dst + (size_t) mt * REGLUT_M_TILE;
+            if (kb0 == 0) {
+                float * dc[1] = { out };
+                reglut_tile_gemm_16xN<1>(wt, al, kb_cnt, dc);
+            } else {
+                float partial[REGLUT_M_TILE];
+                float * dc[1] = { partial };
+                reglut_tile_gemm_16xN<1>(wt, al, kb_cnt, dc);
+                for (uint32_t m = 0; m < REGLUT_M_TILE; ++m) {
+                    out[m] += partial[m];
+                }
+            }
+        }
+    }
 }
 
 // Matrix-level wrapper: M must be a multiple of 16, K a multiple of 128, N in [1, 4].
