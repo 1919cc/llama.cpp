@@ -395,6 +395,50 @@ static bool test_suite_6_gdn2_decoupled_gates_and_ftz(void) {
     return (max_eq_diff < 1e-5 && avg_cos >= 0.9995 && win.n_leaps == 2u && write_zero_ok && finite_ok);
 }
 
+static bool test_suite_7_nan_inf_and_overflow_sanitization(void) {
+    // 1. Extreme values / NaN / Inf in round_clamp_s8 and ftz_f32 must never trigger UB or non-finite output
+    if (htp_gdn_lq_round_clamp_s8(NAN) != 0 ||
+        htp_gdn_lq_round_clamp_s8(INFINITY) != 0 ||
+        htp_gdn_lq_round_clamp_s8(-INFINITY) != 0 ||
+        htp_gdn_lq_round_clamp_s8(1e30f) != 127 ||
+        htp_gdn_lq_round_clamp_s8(-1e30f) != -127 ||
+        htp_gdn_lq_ftz_f32(NAN) != 0.0f ||
+        htp_gdn_lq_ftz_f32(INFINITY) != 0.0f ||
+        htp_gdn_lq_ftz_f32(-INFINITY) != 0.0f) {
+        return false;
+    }
+
+    // 2. Quantize & dequantize state poisoned with NaN/Inf/subnormals -> 100% finite output
+    const uint32_t n = HTP_GDN_LQ_SK * HTP_GDN_LQ_SV;
+    std::vector<float> s_bad(n, 0.25f);
+    std::vector<float> s_out(n, 0.0f);
+    s_bad[0]    = NAN;
+    s_bad[37]   = INFINITY;
+    s_bad[1024] = -INFINITY;
+    s_bad[2048] = 1e-39f;
+
+    htp_gdn_lq_state_t st;
+    std::memset(&st, 0, sizeof(st));
+    htp_gdn_lq_quant_state_scalar(s_bad.data(), &st, HTP_GDN_LQ_MAX_COMP);
+    htp_gdn_lq_dequant_state_scalar(&st, s_out.data());
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!std::isfinite(s_out[i])) {
+            return false;
+        }
+    }
+
+    // 3. DeltaS Frobenius drift with NaN/Inf inputs stays finite and bounded
+    std::vector<float> s_after = s_bad;
+    s_after[512] = 1.0f;
+    const float drift = htp_gdn_deltas_drift_f32(s_bad.data(), s_after.data(), n);
+    if (!std::isfinite(drift) || drift <= 0.0f) {
+        return false;
+    }
+
+    std::printf("  [Suite 7] NaN/Inf/1e30 clamp, FTZ, quant/dequant & DeltaS sanitization OK (drift=%.5f)\n", drift);
+    return true;
+}
+
 int main(void) {
     std::printf("=== HVX-GDN-LeapQuant Unit & Recurrence Verification ===\n");
     const bool s1 = test_suite_1_footprint_and_outliers();
@@ -403,10 +447,12 @@ int main(void) {
     const bool s4 = test_suite_4_prefix_checkpoint_resume();
     const bool s5 = test_suite_5_deltas_state_drift();
     const bool s6 = test_suite_6_gdn2_decoupled_gates_and_ftz();
-    if (s1 && s2 && s3 && s4 && s5 && s6) {
-        std::printf("ALL 6 HVX-GDN-LEAPQUANT SUITES PASSED\n");
+    const bool s7 = test_suite_7_nan_inf_and_overflow_sanitization();
+    if (s1 && s2 && s3 && s4 && s5 && s6 && s7) {
+        std::printf("ALL 7 HVX-GDN-LEAPQUANT SUITES PASSED\n");
         return 0;
     }
-    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d s5=%d s6=%d\n", (int) s1, (int) s2, (int) s3, (int) s4, (int) s5, (int) s6);
+    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d s5=%d s6=%d s7=%d\n",
+                (int) s1, (int) s2, (int) s3, (int) s4, (int) s5, (int) s6, (int) s7);
     return 1;
 }
