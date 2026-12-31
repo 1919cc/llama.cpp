@@ -3100,6 +3100,81 @@ static int test_predictive_moe_expert_cache_prefetch_thermal_and_aer() {
     return 0;
 }
 
+// Suite 46: Phase 26 Context-Parallel Ring Attention & Zero-Copy Compressed KV-Shard Overlap
+static int test_ring_attention_kv_shard_overlap_thermal_and_aer_heal() {
+    htp_ext_ring_attn_config cfg;
+    cfg.n_enpus           = 2;
+    cfg.include_soc       = true;
+    cfg.soc_kv_cap_bytes  = 2400ULL * 1024ULL * 1024ULL;
+    cfg.enpu_kv_cap_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.p2p_link_bw_gbps  = 13.5;
+    cfg.skin_limit_c      = 42.0;
+    htp_ext_ring_attn_sched sched(cfg);
+
+    // 1. 64K long-context prefill with QJL-2bit compressed KV ring across SoC + 2 eNPUs
+    htp_ext_ring_attn_req req;
+    req.seq_len    = 65536;
+    req.n_q_heads  = 32;
+    req.n_kv_heads = 8;
+    req.head_dim   = 128;
+    req.n_layers   = 32;
+    req.is_prefill = true;
+    req.wire_fmt   = HTP_EXT_RING_KV_QJL_2BIT;
+
+    auto p_qjl = sched.plan_ring_attention(req);
+    CHECK(p_qjl.ok);
+    CHECK(p_qjl.active_ranks == 3u);
+    CHECK(p_qjl.tokens_on_soc > 0u);
+    CHECK(p_qjl.tokens_per_enpu > p_qjl.tokens_on_soc); // higher-TFLOPS eNPU holds larger shard
+    CHECK(p_qjl.soc_kv_bytes <= cfg.soc_kv_cap_bytes);
+    CHECK(p_qjl.overlap_hiding_ratio > 0.70);
+    CHECK(p_qjl.step_latency_ms < p_qjl.naive_gather_latency_ms);
+    CHECK(p_qjl.estimated_mj_per_layer < p_qjl.naive_mj_per_layer);
+    CHECK(!p_qjl.thermal_offloaded_soc);
+    CHECK(!p_qjl.aer_ring_healed);
+
+    // Compare QJL-2bit vs FP16 wire traffic: QJL-2bit saves 4x link bytes
+    htp_ext_ring_attn_req req_f16 = req;
+    req_f16.wire_fmt = HTP_EXT_RING_KV_FP16;
+    auto p_f16 = sched.plan_ring_attention(req_f16);
+    CHECK(p_f16.ok);
+    CHECK(p_qjl.wire_bytes_per_layer * 4u == p_f16.wire_bytes_per_layer);
+    CHECK(sched.stats().total_wire_bytes_saved > 0u);
+
+    // 2. Orion 42 C thermal guard: at 40.5 C, offload SoC shard completely onto 2 healthy eNPUs
+    CHECK(sched.set_thermal_and_link(40.5, 13.5));
+    auto p_hot = sched.plan_ring_attention(req);
+    CHECK(p_hot.ok);
+    CHECK(p_hot.thermal_offloaded_soc);
+    CHECK(p_hot.active_ranks == 2u);
+    CHECK(p_hot.tokens_on_soc == 0u);
+    CHECK(p_hot.soc_kv_bytes == 0u);
+    CHECK(sched.stats().n_thermal_offloads == 1u);
+
+    // 3. PCIe AER fault on eNPU 1 while cooled back to 35 C -> ring heals to 2 ranks (SoC + eNPU 0)
+    CHECK(sched.set_thermal_and_link(35.0, 13.5));
+    CHECK(sched.set_enpu_health(1, false));
+    CHECK(sched.healthy_enpu_count() == 1u);
+    auto p_heal = sched.plan_ring_attention(req);
+    CHECK(p_heal.ok);
+    CHECK(p_heal.aer_ring_healed);
+    CHECK(p_heal.active_ranks == 2u);
+    CHECK(p_heal.soc_kv_bytes <= htp_ext_ring_attn_sched::SOC_HARD_CEILING_BYTES);
+    CHECK(sched.stats().n_aer_faults == 1u);
+    CHECK(sched.stats().n_ring_heals == 1u);
+
+    // 4. Fail-closed invalid inputs: OOB eNPU, NaN temp, zero BW, invalid head counts
+    CHECK(!sched.set_enpu_health(9, false));
+    CHECK(!sched.set_thermal_and_link(std::numeric_limits<double>::quiet_NaN(), 13.5));
+    CHECK(!sched.set_thermal_and_link(35.0, 0.0));
+    htp_ext_ring_attn_req bad_req = req;
+    bad_req.n_kv_heads = bad_req.n_q_heads + 1u;
+    CHECK(!sched.plan_ring_attention(bad_req).ok);
+    CHECK(sched.stats().n_invalid_rejects == 4u);
+    CHECK(sched.stats().peak_soc_kv_bytes <= cfg.soc_kv_cap_bytes);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3146,6 +3221,7 @@ int main() {
     if (test_adaptive_kv_tier_router_vmem_thermal_and_aer() != 0) return 1;
     if (test_hierarchical_prefix_kv_pool_prefetch_thermal_and_aer() != 0) return 1;
     if (test_predictive_moe_expert_cache_prefetch_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 45 SUITES PASSED\n");
+    if (test_ring_attention_kv_shard_overlap_thermal_and_aer_heal() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 46 SUITES PASSED\n");
     return 0;
 }

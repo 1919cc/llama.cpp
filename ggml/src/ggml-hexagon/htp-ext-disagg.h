@@ -1048,3 +1048,88 @@ private:
     std::vector<expert_entry> entries_;
     htp_ext_moe_cache_stats   stats_;
 };
+
+// Phase 26: Context-Parallel Ring Attention & Zero-Copy Compressed KV-Shard Overlap Scheduler
+// for 32K..128K long-context prefill/decode across SoC SM8975 + 1..4 discrete PCIe/MHI eNPUs.
+enum htp_ext_ring_kv_wire {
+    HTP_EXT_RING_KV_FP16     = 0,
+    HTP_EXT_RING_KV_SPLITZIP = 1,
+    HTP_EXT_RING_KV_QJL_2BIT = 2,
+};
+
+struct htp_ext_ring_attn_config {
+    uint32_t n_enpus            = 2;
+    bool     include_soc        = true;
+    uint64_t soc_kv_cap_bytes   = 2400ULL * 1024ULL * 1024ULL;
+    uint64_t enpu_kv_cap_bytes  = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    double   p2p_link_bw_gbps   = 13.5;
+    double   p2p_hop_overhead_us = 14.0;
+    double   soc_hmx_tflops     = 24.0;
+    double   enpu_hmx_tflops    = 64.0;
+    double   link_pj_per_byte   = 42.0;
+    double   soc_pj_per_flop    = 0.08;
+    double   enpu_pj_per_flop   = 0.05;
+    double   skin_limit_c       = 42.0;
+};
+
+struct htp_ext_ring_attn_req {
+    uint32_t             seq_len    = 32768;
+    uint32_t             n_q_heads  = 32;
+    uint32_t             n_kv_heads = 8;
+    uint32_t             head_dim   = 128;
+    uint32_t             n_layers   = 32;
+    bool                 is_prefill = true;
+    htp_ext_ring_kv_wire wire_fmt   = HTP_EXT_RING_KV_QJL_2BIT;
+};
+
+struct htp_ext_ring_attn_plan {
+    bool     ok                      = false;
+    uint32_t active_ranks            = 0;
+    uint32_t ring_steps              = 0;
+    uint32_t tokens_on_soc           = 0;
+    uint32_t tokens_per_enpu         = 0;
+    uint64_t soc_kv_bytes            = 0;
+    uint64_t enpu_kv_bytes           = 0;
+    uint64_t wire_bytes_per_layer    = 0;
+    double   overlap_hiding_ratio    = 0.0;
+    double   step_latency_ms         = 0.0;
+    double   naive_gather_latency_ms = 0.0;
+    double   estimated_mj_per_layer  = 0.0;
+    double   naive_mj_per_layer      = 0.0;
+    bool     thermal_offloaded_soc   = false;
+    bool     aer_ring_healed         = false;
+};
+
+struct htp_ext_ring_attn_stats {
+    uint64_t n_plans                = 0;
+    uint64_t n_aer_faults           = 0;
+    uint64_t n_ring_heals           = 0;
+    uint64_t n_thermal_offloads     = 0;
+    uint64_t n_invalid_rejects      = 0;
+    uint64_t peak_soc_kv_bytes      = 0;
+    uint64_t total_wire_bytes_saved = 0;
+};
+
+class htp_ext_ring_attn_sched {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+
+    explicit htp_ext_ring_attn_sched(const htp_ext_ring_attn_config & cfg = htp_ext_ring_attn_config{});
+
+    bool                    set_enpu_health(uint32_t enpu_idx, bool online);
+    bool                    set_thermal_and_link(double skin_temp_c, double p2p_link_bw_gbps);
+    htp_ext_ring_attn_plan  plan_ring_attention(const htp_ext_ring_attn_req & req);
+    uint32_t                healthy_enpu_count() const;
+    const htp_ext_ring_attn_stats & stats() const { return stats_; }
+    void                    reset();
+
+private:
+    bool   valid_cfg(const htp_ext_ring_attn_config & c) const;
+    double wire_bytes_per_elem(htp_ext_ring_kv_wire fmt) const;
+
+    htp_ext_ring_attn_config cfg_;
+    std::vector<bool>        enpu_online_;
+    double                   skin_temp_c_ = 34.0;
+    bool                     any_faulted_ = false;
+    htp_ext_ring_attn_stats  stats_;
+};

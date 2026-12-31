@@ -2896,3 +2896,204 @@ uint32_t htp_ext_moe_expert_cache::set_device_state(bool enpu_online, double ski
     }
     return actions;
 }
+
+// -----------------------------------------------------------------------------
+// Phase 26: Context-Parallel Ring Attention & Zero-Copy KV-Shard Overlap
+// -----------------------------------------------------------------------------
+
+bool htp_ext_ring_attn_sched::valid_cfg(const htp_ext_ring_attn_config & c) const {
+    return c.n_enpus >= 1u && c.n_enpus <= 4u &&
+           std::isfinite(c.p2p_link_bw_gbps) && c.p2p_link_bw_gbps > 0.0 &&
+           std::isfinite(c.p2p_hop_overhead_us) && c.p2p_hop_overhead_us >= 0.0 &&
+           std::isfinite(c.soc_hmx_tflops) && c.soc_hmx_tflops > 0.0 &&
+           std::isfinite(c.enpu_hmx_tflops) && c.enpu_hmx_tflops > 0.0 &&
+           std::isfinite(c.link_pj_per_byte) && c.link_pj_per_byte >= 0.0 &&
+           std::isfinite(c.soc_pj_per_flop) && c.soc_pj_per_flop >= 0.0 &&
+           std::isfinite(c.enpu_pj_per_flop) && c.enpu_pj_per_flop >= 0.0 &&
+           std::isfinite(c.skin_limit_c) && c.skin_limit_c >= 25.0 && c.skin_limit_c <= 65.0;
+}
+
+htp_ext_ring_attn_sched::htp_ext_ring_attn_sched(const htp_ext_ring_attn_config & cfg) {
+    if (valid_cfg(cfg)) {
+        cfg_ = cfg;
+    } else {
+        cfg_ = htp_ext_ring_attn_config{};
+    }
+    if (cfg_.soc_kv_cap_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_kv_cap_bytes = SOC_HARD_CEILING_BYTES;
+    }
+    enpu_online_.assign(cfg_.n_enpus, true);
+}
+
+void htp_ext_ring_attn_sched::reset() {
+    enpu_online_.assign(cfg_.n_enpus, true);
+    skin_temp_c_ = 34.0;
+    any_faulted_ = false;
+    stats_       = htp_ext_ring_attn_stats{};
+}
+
+uint32_t htp_ext_ring_attn_sched::healthy_enpu_count() const {
+    uint32_t cnt = 0;
+    for (bool ok : enpu_online_) {
+        if (ok) cnt++;
+    }
+    return cnt;
+}
+
+double htp_ext_ring_attn_sched::wire_bytes_per_elem(htp_ext_ring_kv_wire fmt) const {
+    switch (fmt) {
+        case HTP_EXT_RING_KV_FP16:     return 2.0;
+        case HTP_EXT_RING_KV_SPLITZIP: return 1.50;
+        case HTP_EXT_RING_KV_QJL_2BIT: return 0.50;
+    }
+    return 2.0;
+}
+
+bool htp_ext_ring_attn_sched::set_enpu_health(uint32_t enpu_idx, bool online) {
+    if (enpu_idx >= enpu_online_.size()) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    if (enpu_online_[enpu_idx] && !online) {
+        stats_.n_aer_faults++;
+        any_faulted_ = true;
+    }
+    enpu_online_[enpu_idx] = online;
+    return true;
+}
+
+bool htp_ext_ring_attn_sched::set_thermal_and_link(double skin_temp_c, double p2p_link_bw_gbps) {
+    if (!std::isfinite(skin_temp_c) || !std::isfinite(p2p_link_bw_gbps) || p2p_link_bw_gbps <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    skin_temp_c_          = skin_temp_c;
+    cfg_.p2p_link_bw_gbps = p2p_link_bw_gbps;
+    return true;
+}
+
+htp_ext_ring_attn_plan htp_ext_ring_attn_sched::plan_ring_attention(const htp_ext_ring_attn_req & req) {
+    htp_ext_ring_attn_plan plan;
+    if (req.seq_len == 0u || req.n_q_heads == 0u || req.n_kv_heads == 0u ||
+        req.n_kv_heads > req.n_q_heads || req.head_dim == 0u || req.n_layers == 0u) {
+        stats_.n_invalid_rejects++;
+        return plan;
+    }
+
+    const uint32_t n_enpu_ok = healthy_enpu_count();
+    const bool hot_skin      = (skin_temp_c_ >= cfg_.skin_limit_c - 2.0);
+    bool use_soc             = cfg_.include_soc;
+
+    // Under Orion 42 C thermal stress, offload SoC KV shard completely onto healthy eNPUs
+    if (use_soc && hot_skin && n_enpu_ok > 0u) {
+        use_soc                    = false;
+        plan.thermal_offloaded_soc = true;
+        stats_.n_thermal_offloads++;
+    }
+
+    const uint32_t ranks = n_enpu_ok + (use_soc ? 1u : 0u);
+    if (ranks == 0u) {
+        return plan;
+    }
+
+    // Per-token KV bytes across all layers (K + V = 2 * n_kv_heads * head_dim * wire_bpe * n_layers)
+    const double   wire_bpe          = wire_bytes_per_elem(req.wire_fmt);
+    const double   kv_b_per_tok_1lyr = 2.0 * (double) req.n_kv_heads * (double) req.head_dim * wire_bpe;
+    const double   kv_b_per_tok_all  = kv_b_per_tok_1lyr * (double) req.n_layers;
+    const double   fp16_b_per_tok_1l = 2.0 * (double) req.n_kv_heads * (double) req.head_dim * 2.0;
+
+    // Weight token shards by compute capacity (SoC vs eNPU) while capping SoC <= soc_kv_cap_bytes
+    uint32_t tok_soc  = 0u;
+    uint32_t tok_enpu = 0u;
+    if (use_soc && n_enpu_ok > 0u) {
+        const double total_tflops = cfg_.soc_hmx_tflops + (double) n_enpu_ok * cfg_.enpu_hmx_tflops;
+        uint32_t raw_soc = (uint32_t) ((double) req.seq_len * (cfg_.soc_hmx_tflops / total_tflops));
+        const uint32_t max_soc_tok = (kv_b_per_tok_all > 0.0)
+            ? (uint32_t) ((double) cfg_.soc_kv_cap_bytes / kv_b_per_tok_all)
+            : req.seq_len;
+        if (raw_soc > max_soc_tok) raw_soc = max_soc_tok;
+        if (raw_soc > req.seq_len) raw_soc = req.seq_len;
+        tok_soc  = raw_soc;
+        tok_enpu = (req.seq_len - tok_soc + n_enpu_ok - 1u) / n_enpu_ok;
+    } else if (use_soc) {
+        tok_soc  = req.seq_len;
+        tok_enpu = 0u;
+    } else {
+        tok_soc  = 0u;
+        tok_enpu = (req.seq_len + n_enpu_ok - 1u) / n_enpu_ok;
+    }
+
+    const uint64_t soc_kv_total  = (uint64_t) std::ceil((double) tok_soc  * kv_b_per_tok_all);
+    const uint64_t enpu_kv_total = (uint64_t) std::ceil((double) tok_enpu * kv_b_per_tok_all);
+    if (soc_kv_total > cfg_.soc_kv_cap_bytes || enpu_kv_total > cfg_.enpu_kv_cap_bytes) {
+        return plan;
+    }
+
+    // Ring steps: 1 local step + (ranks - 1) overlapped P2P KV-shard hops
+    const uint32_t hops       = (ranks > 1u) ? (ranks - 1u) : 0u;
+    const uint32_t q_shard    = req.is_prefill ? ((tok_enpu > tok_soc) ? tok_enpu : tok_soc) : 1u;
+    const uint32_t kv_shard   = (tok_enpu > tok_soc) ? tok_enpu : tok_soc;
+    const uint64_t hop_bytes  = (uint64_t) std::ceil((double) kv_shard * kv_b_per_tok_1lyr);
+    const uint64_t fp16_bytes = (uint64_t) std::ceil((double) kv_shard * fp16_b_per_tok_1l);
+
+    // Per-step FlashAttention FLOPs: 4 * q_shard * kv_shard * n_q_heads * head_dim (Q*K^T + P*V)
+    const double step_flops   = 4.0 * (double) q_shard * (double) kv_shard * (double) req.n_q_heads * (double) req.head_dim;
+    const double bottleneck_tf = (use_soc && tok_soc > 0u) ? cfg_.soc_hmx_tflops : cfg_.enpu_hmx_tflops;
+    const double step_cmp_us  = (step_flops / (bottleneck_tf * 1e12)) * 1e6;
+    const double hop_comm_us  = (hops > 0u)
+        ? (cfg_.p2p_hop_overhead_us + (double) hop_bytes / (cfg_.p2p_link_bw_gbps * 1e3))
+        : 0.0;
+
+    // Overlapped ring execution: each of `hops` hops overlaps with step compute; final step is compute-only
+    const double overlapped_hop_us = (step_cmp_us > hop_comm_us) ? step_cmp_us : hop_comm_us;
+    const double total_ring_us     = step_cmp_us + (double) hops * overlapped_hop_us;
+    const double hidden_comm_us    = (hops > 0u)
+        ? (double) hops * ((step_cmp_us < hop_comm_us) ? step_cmp_us : hop_comm_us)
+        : 0.0;
+    const double total_comm_us     = (double) hops * hop_comm_us;
+
+    // Naive baseline: un-overlapped full FP16 KV gather over PCIe + serial compute
+    const double naive_fp16_gather_bytes = (double) req.seq_len * fp16_b_per_tok_1l;
+    const double naive_comm_us = (ranks > 1u)
+        ? ((double) ranks * cfg_.p2p_hop_overhead_us + naive_fp16_gather_bytes / (cfg_.p2p_link_bw_gbps * 1e3))
+        : 0.0;
+    const double naive_total_us = (double) ranks * step_cmp_us + naive_comm_us;
+
+    // Energy per layer (mJ)
+    const double total_flops_1lyr = 4.0 * (double) (req.is_prefill ? req.seq_len : 1u) *
+                                    (double) req.seq_len * (double) req.n_q_heads * (double) req.head_dim;
+    const double soc_frac  = (double) tok_soc / (double) req.seq_len;
+    const double cmp_pjpf  = soc_frac * cfg_.soc_pj_per_flop + (1.0 - soc_frac) * cfg_.enpu_pj_per_flop;
+    const double cmp_mj    = total_flops_1lyr * cmp_pjpf * 1e-9;
+    const uint64_t wire_total_1l = (uint64_t) hops * (uint64_t) ranks * hop_bytes;
+    const double link_mj   = (double) wire_total_1l * cfg_.link_pj_per_byte * 1e-9;
+    const double naive_mj  = total_flops_1lyr * cfg_.soc_pj_per_flop * 1e-9 +
+                             naive_fp16_gather_bytes * (double) ranks * cfg_.link_pj_per_byte * 1e-9;
+
+    plan.ok                      = true;
+    plan.active_ranks            = ranks;
+    plan.ring_steps              = ranks;
+    plan.tokens_on_soc           = tok_soc;
+    plan.tokens_per_enpu         = tok_enpu;
+    plan.soc_kv_bytes            = soc_kv_total;
+    plan.enpu_kv_bytes           = enpu_kv_total;
+    plan.wire_bytes_per_layer    = wire_total_1l;
+    plan.overlap_hiding_ratio    = (total_comm_us > 0.0) ? (hidden_comm_us / total_comm_us) : 1.0;
+    plan.step_latency_ms         = total_ring_us * 1e-3;
+    plan.naive_gather_latency_ms = naive_total_us * 1e-3;
+    plan.estimated_mj_per_layer  = cmp_mj + link_mj;
+    plan.naive_mj_per_layer      = naive_mj;
+    plan.aer_ring_healed         = (any_faulted_ && n_enpu_ok < cfg_.n_enpus);
+
+    stats_.n_plans++;
+    if (plan.aer_ring_healed) {
+        stats_.n_ring_heals++;
+    }
+    if (soc_kv_total > stats_.peak_soc_kv_bytes) {
+        stats_.peak_soc_kv_bytes = soc_kv_total;
+    }
+    if (fp16_bytes > hop_bytes && hops > 0u) {
+        stats_.total_wire_bytes_saved += (uint64_t) hops * (uint64_t) ranks * (fp16_bytes - hop_bytes);
+    }
+    return plan;
+}
