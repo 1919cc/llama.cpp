@@ -2837,6 +2837,103 @@ static int test_live_splitzip_lossless_kv_wire_and_p2p_fabric() {
     return 0;
 }
 
+// Suite 43: Adaptive sensitivity-aware KV tier router (SplitZip / Kitty / QJL / TurboQuant)
+static int test_adaptive_kv_tier_router_vmem_thermal_and_aer() {
+    htp_ext_kv_tier_router router;
+
+    // 1. Nominal 32-layer 8K-ctx model on Gen5 x4 (13.5 GB/s): sink + high-entropy layers get lossless SplitZip,
+    // high-outlier middle layers get Kitty, bulk layers get QJL+Turbo, cutting handoff mJ > 70% vs FP16
+    htp_ext_kv_tier_request req{};
+    req.n_layers                   = 32;
+    req.seq_len                    = 8192;
+    req.kv_elems_per_layer_per_tok = 2048; // 1024 K + 1024 V per layer per token
+    req.use_bf16_splitzip          = true;
+    req.enpu_online                = true;
+    req.soc_vmem_cap_bytes         = 3865470566ULL; // 3.60 GiB
+    req.soc_non_kv_bytes           = 2000ULL * 1024 * 1024;
+    req.pcie_bw_gbps               = 13.5;
+    req.pcie_link_power_w          = 1.2;
+    req.skin_temp_c                = 34.0;
+    req.max_handoff_ms             = 30.0;
+    for (uint32_t i = 0; i < req.n_layers; ++i) {
+        htp_ext_kv_layer_profile p{};
+        p.layer_idx     = i;
+        p.is_sink_layer = (i == 0 || i == 31);
+        p.entropy_score = (i == 0 || i == 31 || i == 15) ? 0.90 : 0.25;
+        p.outlier_score = (i >= 4 && i <= 9) ? 0.60 : 0.15;
+        req.layers.push_back(p);
+    }
+
+    auto p1 = router.plan(req);
+    CHECK(p1.feasible && p1.vmem_cap_ok && p1.handoff_slo_ok && !p1.enpu_failover_active);
+    CHECK(p1.decisions.size() == 32u);
+    CHECK(p1.decisions[0].k_mode  == HTP_EXT_COMP_KV_SPLITZIP);
+    CHECK(p1.decisions[15].k_mode == HTP_EXT_COMP_KV_SPLITZIP);
+    CHECK(p1.decisions[31].k_mode == HTP_EXT_COMP_KV_SPLITZIP);
+    CHECK(p1.decisions[5].k_mode  == HTP_EXT_COMP_KV2_KITTY);
+    CHECK(p1.decisions[20].k_mode == HTP_EXT_COMP_KV2_QJL);
+    CHECK(p1.decisions[20].v_mode == HTP_EXT_COMP_KV2_TURBO);
+    CHECK(p1.n_splitzip_layers == 3u && p1.n_kitty_layers == 6u && p1.n_qjl_turbo_layers == 23u);
+    CHECK(p1.avg_comp_ratio_vs_f16 > 3.5);
+    CHECK(p1.energy_saved_pct > 70.0);
+
+    // 2. PCIe AER degrade to Gen3 x1 (0.85 GB/s) + tight 260 ms SLO: demotes non-sink SplitZip/Kitty layers
+    // while strictly preserving pinned sink layers 0 and 31
+    auto req_aer = req;
+    req_aer.pcie_bw_gbps   = 0.85;
+    req_aer.max_handoff_ms = 260.0;
+    auto p2 = router.plan(req_aer);
+    CHECK(p2.feasible && p2.vmem_cap_ok && p2.handoff_slo_ok);
+    CHECK(p2.n_link_demotions > 0);
+    CHECK(p2.decisions[0].k_mode  == HTP_EXT_COMP_KV_SPLITZIP);
+    CHECK(p2.decisions[31].k_mode == HTP_EXT_COMP_KV_SPLITZIP);
+    CHECK(p2.decisions[15].k_mode != HTP_EXT_COMP_KV_SPLITZIP);
+    CHECK(p2.total_tier_bytes < p1.total_tier_bytes);
+
+    // 3. eNPU offline failover onto SoC under tight 3.60 GiB vmem headroom (210 MiB KV budget):
+    // demotes layers to fit strictly inside SoC CDSP vmem without OOM
+    auto req_fo = req;
+    req_fo.enpu_online      = false;
+    req_fo.soc_non_kv_bytes = req_fo.soc_vmem_cap_bytes - 210ULL * 1024 * 1024;
+    auto p3 = router.plan(req_fo);
+    CHECK(p3.feasible && p3.vmem_cap_ok && p3.enpu_failover_active);
+    CHECK(p3.n_vmem_demotions > 0);
+    CHECK(p3.total_tier_bytes <= 210ULL * 1024 * 1024);
+    CHECK(p3.est_handoff_ms == 0.0 && p3.est_link_energy_mj == 0.0);
+
+    // 4. Impossible vmem budget (16 MiB for 32 layers x 8K ctx): must fail closed
+    auto req_oom = req_fo;
+    req_oom.soc_non_kv_bytes = req_oom.soc_vmem_cap_bytes - 16ULL * 1024 * 1024;
+    auto p4 = router.plan(req_oom);
+    CHECK(!p4.feasible && !p4.vmem_cap_ok);
+
+    // 5. Orion 42 C thermal tightening reduces SplitZip/Kitty footprint automatically vs 34 C baseline
+    auto req_hot = req;
+    req_hot.skin_temp_c = 40.8;
+    req_hot.layers[15].entropy_score = 0.78; // above nominal 0.72, below thermal-tightened 0.84
+    auto p5 = router.plan(req_hot);
+    CHECK(p5.feasible && p5.decisions[15].k_mode != HTP_EXT_COMP_KV_SPLITZIP);
+
+    // 6. Fail-closed NaN / bad-layer / invalid-config rejection
+    auto req_nan = req;
+    req_nan.pcie_bw_gbps = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!router.plan(req_nan).feasible);
+
+    auto req_bad_layer = req;
+    req_bad_layer.layers[2].outlier_score = 1.5;
+    CHECK(!router.plan(req_bad_layer).feasible);
+
+    auto req_zero = req;
+    req_zero.n_layers = 0;
+    CHECK(!router.plan(req_zero).feasible);
+
+    CHECK(router.stats().n_plans == 5u);
+    CHECK(router.stats().n_invalid_rejects == 3u);
+    CHECK(router.stats().n_infeasible == 1u);
+    CHECK(router.stats().n_failover_plans == 2u);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2880,6 +2977,7 @@ int main() {
     if (test_pcie_link_speed_width_mj_governor_and_aer_degrade() != 0) return 1;
     if (test_orion_thermal_capacity_broker_and_priority_preemption() != 0) return 1;
     if (test_live_splitzip_lossless_kv_wire_and_p2p_fabric() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 42 SUITES PASSED\n");
+    if (test_adaptive_kv_tier_router_vmem_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 43 SUITES PASSED\n");
     return 0;
 }

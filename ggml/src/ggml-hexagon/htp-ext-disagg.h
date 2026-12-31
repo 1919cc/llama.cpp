@@ -759,3 +759,86 @@ private:
     uint32_t                      last_preempted_     = 0;
     htp_ext_capacity_broker_stats stats_;
 };
+
+// Adaptive per-layer KV compression tier router (SplitZip / Kitty / QJL / TurboQuant):
+// protects sink and high-sensitivity layers with lossless SplitZip while demoting middle layers
+// under Orion 3.60 GiB CDSP vmem, 42 C thermal, PCIe AER link-degrade, or eNPU failover pressure.
+struct htp_ext_kv_layer_profile {
+    uint32_t layer_idx     = 0;
+    double   outlier_score = 0.0;   // [0, 1] channel outlier intensity
+    double   entropy_score = 0.0;   // [0, 1] attention-sink / reasoning sensitivity
+    bool     is_sink_layer = false; // pinned lossless unless hard vmem emergency
+};
+
+struct htp_ext_kv_tier_request {
+    uint32_t                              n_layers                   = 0;
+    uint32_t                              seq_len                    = 0;
+    uint32_t                              kv_elems_per_layer_per_tok = 0; // total K+V elements per layer per token
+    bool                                  use_bf16_splitzip          = false;
+    bool                                  enpu_online                = true;
+    uint64_t                              soc_vmem_cap_bytes         = 3865470566ULL; // 3.60 GiB CDSP cap
+    uint64_t                              soc_non_kv_bytes           = 0;
+    uint64_t                              enpu_vram_avail_bytes      = 8ULL * 1024 * 1024 * 1024;
+    double                                pcie_bw_gbps               = 13.5;
+    double                                pcie_link_power_w          = 1.2;
+    double                                skin_temp_c                = 34.0;
+    double                                skin_limit_c               = 42.0;
+    double                                max_handoff_ms             = 5.0;
+    double                                splitzip_sensitivity_thr   = 0.72;
+    double                                kitty_outlier_thr          = 0.42;
+    std::vector<htp_ext_kv_layer_profile> layers;
+};
+
+struct htp_ext_kv_layer_decision {
+    uint32_t          layer_idx        = 0;
+    htp_ext_comp_mode k_mode           = HTP_EXT_COMP_KV2_QJL;
+    htp_ext_comp_mode v_mode           = HTP_EXT_COMP_KV2_TURBO;
+    uint64_t          raw_f16_bytes    = 0;
+    uint64_t          tier_bytes       = 0;
+    bool              demoted_for_vmem = false;
+    bool              demoted_for_link = false;
+};
+
+struct htp_ext_kv_tier_plan {
+    bool                                   feasible              = false;
+    bool                                   vmem_cap_ok           = false;
+    bool                                   handoff_slo_ok        = false;
+    bool                                   enpu_failover_active  = false;
+    uint32_t                               n_splitzip_layers     = 0;
+    uint32_t                               n_kitty_layers        = 0;
+    uint32_t                               n_qjl_turbo_layers    = 0;
+    uint32_t                               n_vmem_demotions      = 0;
+    uint32_t                               n_link_demotions      = 0;
+    uint64_t                               total_raw_f16_bytes   = 0;
+    uint64_t                               total_tier_bytes      = 0;
+    double                                 avg_comp_ratio_vs_f16 = 1.0;
+    double                                 est_handoff_ms        = 0.0;
+    double                                 est_link_energy_mj    = 0.0;
+    double                                 baseline_f16_mj       = 0.0;
+    double                                 energy_saved_pct      = 0.0;
+    std::vector<htp_ext_kv_layer_decision> decisions;
+};
+
+struct htp_ext_kv_tier_stats {
+    uint64_t n_plans           = 0;
+    uint64_t n_invalid_rejects = 0;
+    uint64_t n_vmem_demotions  = 0;
+    uint64_t n_link_demotions  = 0;
+    uint64_t n_failover_plans  = 0;
+    uint64_t n_infeasible      = 0;
+};
+
+class htp_ext_kv_tier_router {
+public:
+    static constexpr uint32_t MAX_LAYERS = 256;
+
+    htp_ext_kv_tier_plan plan(const htp_ext_kv_tier_request & req);
+
+    static uint64_t estimate_mode_bytes(uint64_t n_elems, htp_ext_comp_mode mode, bool use_bf16_splitzip);
+
+    const htp_ext_kv_tier_stats & stats() const { return stats_; }
+    void reset() { stats_ = {}; }
+
+private:
+    htp_ext_kv_tier_stats stats_;
+};

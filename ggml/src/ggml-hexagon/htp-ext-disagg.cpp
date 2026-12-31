@@ -1980,3 +1980,210 @@ double htp_ext_thermal_capacity_broker::workload_granted_power_w(uint32_t worklo
     }
     return 0.0;
 }
+
+uint64_t htp_ext_kv_tier_router::estimate_mode_bytes(uint64_t n_elems, htp_ext_comp_mode mode, bool use_bf16_splitzip) {
+    if (n_elems == 0) {
+        return 0;
+    }
+    switch (mode) {
+        case HTP_EXT_COMP_NONE:
+            return n_elems * 4ULL;
+        case HTP_EXT_COMP_F16:
+            return n_elems * 2ULL;
+        case HTP_EXT_COMP_Q8_0:
+            return ((n_elems + 31ULL) / 32ULL) * 34ULL;
+        case HTP_EXT_COMP_W158A4:
+            return ((n_elems + 31ULL) / 32ULL) * 20ULL;
+        case HTP_EXT_COMP_KV_SPLITZIP: {
+            // SplitZip lossless expected wire footprint: ~1.14x vs FP16, ~1.43x vs BF16 + 32B frame header
+            const uint64_t raw = n_elems * 2ULL;
+            const uint64_t div = use_bf16_splitzip ? 143ULL : 114ULL;
+            return (raw * 100ULL + div - 1ULL) / div + 32ULL;
+        }
+        case HTP_EXT_COMP_KV2_KITTY:
+            return ((n_elems + 63ULL) / 64ULL) * 26ULL;
+        case HTP_EXT_COMP_KV2_QJL:
+            return ((n_elems + 31ULL) / 32ULL) * 16ULL;
+        case HTP_EXT_COMP_KV2_TURBO:
+            return ((n_elems + 31ULL) / 32ULL) * 10ULL;
+        default:
+            return n_elems * 2ULL;
+    }
+}
+
+htp_ext_kv_tier_plan htp_ext_kv_tier_router::plan(const htp_ext_kv_tier_request & req) {
+    htp_ext_kv_tier_plan out{};
+
+    if (req.n_layers == 0 || req.n_layers > MAX_LAYERS || req.seq_len == 0 ||
+        req.kv_elems_per_layer_per_tok < 2 || (req.kv_elems_per_layer_per_tok & 1u) != 0u ||
+        !std::isfinite(req.pcie_bw_gbps) || req.pcie_bw_gbps <= 0.0 ||
+        !std::isfinite(req.pcie_link_power_w) || req.pcie_link_power_w < 0.0 ||
+        !std::isfinite(req.skin_temp_c) || !std::isfinite(req.skin_limit_c) || req.skin_limit_c <= 0.0 ||
+        !std::isfinite(req.max_handoff_ms) || req.max_handoff_ms <= 0.0 ||
+        !std::isfinite(req.splitzip_sensitivity_thr) || req.splitzip_sensitivity_thr < 0.0 || req.splitzip_sensitivity_thr > 1.0 ||
+        !std::isfinite(req.kitty_outlier_thr) || req.kitty_outlier_thr < 0.0 || req.kitty_outlier_thr > 1.0 ||
+        req.soc_vmem_cap_bytes == 0 || req.soc_non_kv_bytes > req.soc_vmem_cap_bytes) {
+        stats_.n_invalid_rejects++;
+        return out;
+    }
+
+    std::vector<htp_ext_kv_layer_profile> profs(req.n_layers);
+    for (uint32_t i = 0; i < req.n_layers; ++i) {
+        profs[i].layer_idx     = i;
+        profs[i].outlier_score = 0.20;
+        profs[i].entropy_score = (i == 0 || i + 1u == req.n_layers) ? 0.95 : 0.25;
+        profs[i].is_sink_layer = (i == 0 || i + 1u == req.n_layers);
+    }
+    for (const auto & p : req.layers) {
+        if (p.layer_idx >= req.n_layers || !std::isfinite(p.outlier_score) || !std::isfinite(p.entropy_score) ||
+            p.outlier_score < 0.0 || p.outlier_score > 1.0 || p.entropy_score < 0.0 || p.entropy_score > 1.0) {
+            stats_.n_invalid_rejects++;
+            return out;
+        }
+        profs[p.layer_idx] = p;
+    }
+
+    const uint64_t half_elems = (uint64_t) req.seq_len * (uint64_t) (req.kv_elems_per_layer_per_tok / 2u);
+    const uint64_t raw_layer  = (uint64_t) req.seq_len * (uint64_t) req.kv_elems_per_layer_per_tok * 2ULL;
+
+    auto layer_bytes = [&](htp_ext_comp_mode km, htp_ext_comp_mode vm) -> uint64_t {
+        return estimate_mode_bytes(half_elems, km, req.use_bf16_splitzip) +
+               estimate_mode_bytes(half_elems, vm, req.use_bf16_splitzip);
+    };
+
+    // Under high skin temp (>= limit - 2 C), tighten thresholds to trim DRAM and wire bytes
+    const bool   thermal_tight = (req.skin_temp_c >= req.skin_limit_c - 2.0);
+    const double sz_thr        = thermal_tight ? std::min(1.0, req.splitzip_sensitivity_thr + 0.12) : req.splitzip_sensitivity_thr;
+    const double kt_thr        = thermal_tight ? std::min(1.0, req.kitty_outlier_thr + 0.10) : req.kitty_outlier_thr;
+
+    out.decisions.resize(req.n_layers);
+    for (uint32_t i = 0; i < req.n_layers; ++i) {
+        auto & d       = out.decisions[i];
+        d.layer_idx    = i;
+        d.raw_f16_bytes = raw_layer;
+        const double sens = std::max(profs[i].entropy_score, profs[i].outlier_score);
+        if (profs[i].is_sink_layer || sens >= sz_thr) {
+            d.k_mode = HTP_EXT_COMP_KV_SPLITZIP;
+            d.v_mode = HTP_EXT_COMP_KV_SPLITZIP;
+        } else if (profs[i].outlier_score >= kt_thr) {
+            d.k_mode = HTP_EXT_COMP_KV2_KITTY;
+            d.v_mode = HTP_EXT_COMP_KV2_KITTY;
+        } else {
+            d.k_mode = HTP_EXT_COMP_KV2_QJL;
+            d.v_mode = HTP_EXT_COMP_KV2_TURBO;
+        }
+        d.tier_bytes = layer_bytes(d.k_mode, d.v_mode);
+    }
+
+    auto sum_tier_bytes = [&]() -> uint64_t {
+        uint64_t s = 0;
+        for (const auto & d : out.decisions) s += d.tier_bytes;
+        return s;
+    };
+
+    const bool     failover     = !req.enpu_online;
+    const uint64_t soc_kv_cap   = req.soc_vmem_cap_bytes - req.soc_non_kv_bytes;
+    const uint64_t mem_cap      = failover ? soc_kv_cap : std::min(soc_kv_cap, req.enpu_vram_avail_bytes);
+    out.enpu_failover_active    = failover;
+
+    // Order candidates for demotion: non-sink first, ascending sensitivity score
+    std::vector<uint32_t> order(req.n_layers);
+    for (uint32_t i = 0; i < req.n_layers; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        if (profs[a].is_sink_layer != profs[b].is_sink_layer) {
+            return !profs[a].is_sink_layer;
+        }
+        const double sa = std::max(profs[a].entropy_score, profs[a].outlier_score);
+        const double sb = std::max(profs[b].entropy_score, profs[b].outlier_score);
+        if (sa != sb) return sa < sb;
+        return a < b;
+    });
+
+    auto demote_one_step = [&](htp_ext_kv_layer_decision & d) -> bool {
+        if (d.k_mode == HTP_EXT_COMP_KV_SPLITZIP) {
+            d.k_mode     = HTP_EXT_COMP_KV2_KITTY;
+            d.v_mode     = HTP_EXT_COMP_KV2_KITTY;
+            d.tier_bytes = layer_bytes(d.k_mode, d.v_mode);
+            return true;
+        }
+        if (d.k_mode == HTP_EXT_COMP_KV2_KITTY) {
+            d.k_mode     = HTP_EXT_COMP_KV2_QJL;
+            d.v_mode     = HTP_EXT_COMP_KV2_TURBO;
+            d.tier_bytes = layer_bytes(d.k_mode, d.v_mode);
+            return true;
+        }
+        if (d.k_mode == HTP_EXT_COMP_KV2_QJL) {
+            d.k_mode     = HTP_EXT_COMP_KV2_TURBO;
+            d.v_mode     = HTP_EXT_COMP_KV2_TURBO;
+            d.tier_bytes = layer_bytes(d.k_mode, d.v_mode);
+            return true;
+        }
+        return false;
+    };
+
+    // Pass 1: enforce hard memory ceiling (3.60 GiB CDSP vmem / eNPU VRAM / failover cap)
+    while (sum_tier_bytes() > mem_cap) {
+        bool progress = false;
+        for (uint32_t idx : order) {
+            if (demote_one_step(out.decisions[idx])) {
+                out.decisions[idx].demoted_for_vmem = true;
+                out.n_vmem_demotions++;
+                progress = true;
+                if (sum_tier_bytes() <= mem_cap) break;
+            }
+        }
+        if (!progress) break;
+    }
+
+    // Pass 2: when eNPU is online, enforce PCIe handoff wire latency SLO (demote non-sink layers first)
+    const double bytes_per_ms = req.pcie_bw_gbps * 1.0e6; // GB/s -> B/ms
+    if (!failover) {
+        while ((double) sum_tier_bytes() / bytes_per_ms > req.max_handoff_ms) {
+            bool progress = false;
+            for (uint32_t idx : order) {
+                if (profs[idx].is_sink_layer) continue; // preserve sink lossless under wire pressure when vmem fits
+                if (demote_one_step(out.decisions[idx])) {
+                    out.decisions[idx].demoted_for_link = true;
+                    out.n_link_demotions++;
+                    progress = true;
+                    if ((double) sum_tier_bytes() / bytes_per_ms <= req.max_handoff_ms) break;
+                }
+            }
+            if (!progress) break;
+        }
+    }
+
+    uint64_t total_raw  = 0;
+    uint64_t total_tier = 0;
+    for (const auto & d : out.decisions) {
+        total_raw  += d.raw_f16_bytes;
+        total_tier += d.tier_bytes;
+        if (d.k_mode == HTP_EXT_COMP_KV_SPLITZIP) {
+            out.n_splitzip_layers++;
+        } else if (d.k_mode == HTP_EXT_COMP_KV2_KITTY) {
+            out.n_kitty_layers++;
+        } else {
+            out.n_qjl_turbo_layers++;
+        }
+    }
+
+    out.total_raw_f16_bytes   = total_raw;
+    out.total_tier_bytes      = total_tier;
+    out.avg_comp_ratio_vs_f16 = total_tier > 0 ? (double) total_raw / (double) total_tier : 1.0;
+    out.vmem_cap_ok           = (total_tier <= mem_cap);
+    out.est_handoff_ms        = failover ? 0.0 : ((double) total_tier / bytes_per_ms);
+    out.handoff_slo_ok        = failover || (out.est_handoff_ms <= req.max_handoff_ms + 1e-9);
+    out.est_link_energy_mj    = out.est_handoff_ms * req.pcie_link_power_w;
+    out.baseline_f16_mj       = failover ? 0.0 : (((double) total_raw / bytes_per_ms) * req.pcie_link_power_w);
+    out.energy_saved_pct      = (out.baseline_f16_mj > 1e-9)
+        ? (1.0 - out.est_link_energy_mj / out.baseline_f16_mj) * 100.0
+        : 0.0;
+    out.feasible              = out.vmem_cap_ok;
+
+    stats_.n_plans++;
+    stats_.n_vmem_demotions += out.n_vmem_demotions;
+    stats_.n_link_demotions += out.n_link_demotions;
+    if (failover) stats_.n_failover_plans++;
+    if (!out.feasible) stats_.n_infeasible++;
+    return out;
+}
