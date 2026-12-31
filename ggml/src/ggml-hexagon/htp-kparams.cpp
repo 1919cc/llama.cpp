@@ -119,6 +119,10 @@ bool htp_kparams_solve_allreduce(
     bool is_shard_ok,
     struct htp_allreduce_kernel_params * kparams
 ) {
+    if (!sess || !dst || !kparams || n_ranks == 0 || rank >= n_ranks) {
+        return false;
+    }
+
     memset(kparams, 0, sizeof(*kparams));
     kparams->rank         = (int32_t) rank;
     kparams->n_ranks      = (int32_t) n_ranks;
@@ -126,24 +130,35 @@ bool htp_kparams_solve_allreduce(
         kparams->flags |= HTP_ALLREDUCE_FLAG_ROW_BCAST;
     }
 
-    const uint32_t max_hvx     = htp_session_n_hvx(sess);
-    const size_t   vtcm_size   = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx   = htp_session_n_hvx(sess);
+    const size_t   vtcm_size = htp_session_vtcm_size(sess);
+    if (max_hvx == 0 || vtcm_size == 0) {
+        return false;
+    }
 
-    const uint32_t nelem     = (uint32_t) ggml_nelements(dst);
+    const int64_t nelem_i64 = ggml_nelements(dst);
+    const int64_t ne0_i64   = dst->ne[0];
+    const int64_t ne1_i64   = ggml_nrows(dst);
+    if (nelem_i64 <= 0 || ne0_i64 <= 0 || ne1_i64 <= 0 ||
+        nelem_i64 > INT32_MAX || ne0_i64 > INT32_MAX || ne1_i64 > INT32_MAX) {
+        return false;
+    }
+
+    const uint32_t nelem     = (uint32_t) nelem_i64;
     const uint32_t elem_size = (dst->type == GGML_TYPE_F16) ? sizeof(ggml_fp16_t) : sizeof(float);
     const bool is_contiguous = ggml_is_contiguous(dst);
 
-    const uint32_t ne0 = (uint32_t) dst->ne[0];
-    const uint32_t ne1 = (uint32_t) ggml_nrows(dst);
+    const uint32_t ne0 = (uint32_t) ne0_i64;
+    const uint32_t ne1 = (uint32_t) ne1_i64;
     kparams->ne0 = (int32_t) ne0;
 
     const bool use_1d = is_contiguous && !(has_add && is_row_bcast && ne1 > 1);
 
     if (has_add) {
         if (opt_ar_scatter && is_shard_ok && use_1d && !is_row_bcast) {
-            const uint32_t rank_chunk_elems = hex_round_up((nelem + n_ranks - 1) / n_ranks, 128);
-            const uint32_t rank_elem_start  = (std::min)(rank * rank_chunk_elems, nelem);
-            const uint32_t rank_elem_end    = (std::min)(rank_elem_start + rank_chunk_elems, nelem);
+            const uint64_t rank_chunk_elems = hex_round_up(((uint64_t) nelem + n_ranks - 1u) / n_ranks, (uint64_t) 128u);
+            const uint64_t rank_elem_start  = (std::min)((uint64_t) rank * rank_chunk_elems, (uint64_t) nelem);
+            const uint64_t rank_elem_end    = (std::min)(rank_elem_start + rank_chunk_elems, (uint64_t) nelem);
             kparams->n_dsts          = (int32_t) n_ranks;
             kparams->rank_elem_start = (int32_t) rank_elem_start;
             kparams->rank_nelem      = (int32_t) (rank_elem_end - rank_elem_start);
@@ -159,17 +174,17 @@ bool htp_kparams_solve_allreduce(
     } else {
         kparams->n_dsts = (int32_t) n_ranks;
         if (use_1d) {
-            const uint32_t rank_chunk_elems = hex_round_up((nelem + n_ranks - 1) / n_ranks, 128);
-            const uint32_t rank_elem_start  = (std::min)(rank * rank_chunk_elems, nelem);
-            const uint32_t rank_elem_end    = (std::min)(rank_elem_start + rank_chunk_elems, nelem);
-            const uint32_t rank_nelem       = rank_elem_end - rank_elem_start;
+            const uint64_t rank_chunk_elems = hex_round_up(((uint64_t) nelem + n_ranks - 1u) / n_ranks, (uint64_t) 128u);
+            const uint64_t rank_elem_start  = (std::min)((uint64_t) rank * rank_chunk_elems, (uint64_t) nelem);
+            const uint64_t rank_elem_end    = (std::min)(rank_elem_start + rank_chunk_elems, (uint64_t) nelem);
+            const uint64_t rank_nelem       = rank_elem_end - rank_elem_start;
             kparams->rank_elem_start        = (int32_t) rank_elem_start;
             kparams->rank_nelem             = (int32_t) rank_nelem;
         } else {
-            const uint32_t rank_chunk_rows = (ne1 + n_ranks - 1) / n_ranks;
-            const uint32_t rank_r0         = (std::min)(rank * rank_chunk_rows, ne1);
-            const uint32_t rank_r1         = (std::min)(rank_r0 + rank_chunk_rows, ne1);
-            const uint32_t rank_nrows      = rank_r1 - rank_r0;
+            const uint64_t rank_chunk_rows = ((uint64_t) ne1 + n_ranks - 1u) / n_ranks;
+            const uint64_t rank_r0         = (std::min)((uint64_t) rank * rank_chunk_rows, (uint64_t) ne1);
+            const uint64_t rank_r1         = (std::min)(rank_r0 + rank_chunk_rows, (uint64_t) ne1);
+            const uint64_t rank_nrows      = rank_r1 - rank_r0;
             kparams->rank_elem_start       = (int32_t) rank_r0;
             kparams->rank_nelem            = (int32_t) rank_nrows;
         }
@@ -182,8 +197,11 @@ bool htp_kparams_solve_allreduce(
     if (use_1d) {
         const uint32_t rank_nelem = (uint32_t) kparams->rank_nelem;
         const uint32_t n_hvx      = (std::min)(max_hvx, (std::max)(1u, rank_nelem / 128));
-        kparams->n_hvx = n_hvx;
+        kparams->n_hvx = (int32_t) n_hvx;
         const size_t n_vtcm_buffers = htp_allreduce_vtcm_buffer_count(n_ranks, n_hvx, has_add, is_row_bcast);
+        if (n_vtcm_buffers == 0) {
+            return false;
+        }
 
         uint32_t block_elems = 65536;
         if (block_elems > rank_nelem / n_hvx && rank_nelem / n_hvx > 128) {
@@ -191,63 +209,82 @@ bool htp_kparams_solve_allreduce(
         }
         block_elems = (std::max)(128u, block_elems);
 
-        kparams->block_elems          = block_elems;
-        kparams->vtcm_size_per_hvx    = 2 * block_elems * elem_size;
-        kparams->vtcm_size            = n_vtcm_buffers * kparams->vtcm_size_per_hvx;
+        // use 64-bit arithmetic to avoid int32 overflow on large VTCM sizing
+        uint64_t per_hvx_bytes = 2ULL * block_elems * elem_size;
+        uint64_t total_vtcm    = (uint64_t) n_vtcm_buffers * per_hvx_bytes;
 
-        while ((size_t) kparams->vtcm_size > vtcm_size && block_elems > 128) {
-            const size_t max_bytes_per_buf = vtcm_size / (n_vtcm_buffers * 2);
+        while ((total_vtcm > (uint64_t) vtcm_size || total_vtcm > (uint64_t) INT32_MAX) && block_elems > 128) {
+            const uint64_t max_bytes_per_buf = (uint64_t) vtcm_size / ((uint64_t) n_vtcm_buffers * 2ULL);
             block_elems = (uint32_t) hex_align_down((size_t) (max_bytes_per_buf / elem_size), 128);
             if (block_elems < 128) break;
-            kparams->block_elems          = block_elems;
-            kparams->vtcm_size_per_hvx    = 2 * block_elems * elem_size;
-            kparams->vtcm_size            = n_vtcm_buffers * kparams->vtcm_size_per_hvx;
+            per_hvx_bytes = 2ULL * block_elems * elem_size;
+            total_vtcm    = (uint64_t) n_vtcm_buffers * per_hvx_bytes;
         }
 
-        if (vtcm_size < (size_t) kparams->vtcm_size || block_elems < 128) {
-            HEX_VERBOSE("ggml-hex: %s allreduce 1D solver failed to fit VTCM (%d > %zu)\n",
-                        htp_session_name(sess), kparams->vtcm_size, vtcm_size);
+        if (total_vtcm > (uint64_t) vtcm_size || total_vtcm > (uint64_t) INT32_MAX || block_elems < 128) {
+            HEX_VERBOSE("ggml-hex: %s allreduce 1D solver failed to fit VTCM (%llu > %zu)\n",
+                        htp_session_name(sess), (unsigned long long) total_vtcm, vtcm_size);
             return false;
         }
 
-        kparams->elems_per_hvx    = hex_round_up((rank_nelem + n_hvx - 1) / n_hvx, block_elems);
-        kparams->kernel_type      = HTP_ALLREDUCE_KERNEL_DMA_1D;
+        kparams->block_elems       = (int32_t) block_elems;
+        kparams->vtcm_size_per_hvx = (int32_t) per_hvx_bytes;
+        kparams->vtcm_size         = (int32_t) total_vtcm;
+        const uint64_t elems_per_hvx = hex_round_up(((uint64_t) rank_nelem + n_hvx - 1u) / n_hvx, (uint64_t) block_elems);
+        if (elems_per_hvx > (uint64_t) INT32_MAX) {
+            return false;
+        }
+        kparams->elems_per_hvx     = (int32_t) elems_per_hvx;
+        kparams->kernel_type       = HTP_ALLREDUCE_KERNEL_DMA_1D;
         return true;
     } else {
         const uint32_t rank_nrows = (uint32_t) kparams->rank_nelem;
         const uint32_t n_hvx      = (std::min)(max_hvx, (std::max)(1u, rank_nrows));
-        kparams->n_hvx = n_hvx;
+        kparams->n_hvx = (int32_t) n_hvx;
         const size_t n_vtcm_buffers = htp_allreduce_vtcm_buffer_count(n_ranks, n_hvx, has_add, is_row_bcast);
-
-        const uint32_t row_bytes = ne0 * elem_size;
-        const uint32_t row_size_aligned = (uint32_t) hex_align_up(row_bytes, 128);
-        kparams->row_size_aligned = row_size_aligned;
-
-        const uint32_t nrows_per_hvx = (rank_nrows + n_hvx - 1) / n_hvx;
-        uint32_t block_rows = (std::min)(128u, nrows_per_hvx);
-        block_rows = (std::max)(1u, block_rows);
-        kparams->block_elems = block_rows;
-
-        kparams->vtcm_size_per_hvx = 2 * (block_rows * row_size_aligned);
-        kparams->vtcm_size         = n_vtcm_buffers * kparams->vtcm_size_per_hvx;
-
-        while ((size_t) kparams->vtcm_size > vtcm_size && block_rows > 1) {
-            const size_t max_rows_per_buf = vtcm_size / (n_vtcm_buffers * 2 * row_size_aligned);
-            block_rows = (std::max)(1u, (uint32_t) max_rows_per_buf);
-            kparams->block_elems          = block_rows;
-            kparams->vtcm_size_per_hvx    = 2 * (block_rows * row_size_aligned);
-            kparams->vtcm_size            = n_vtcm_buffers * kparams->vtcm_size_per_hvx;
-            if (max_rows_per_buf == 0) break;
-        }
-
-        if (vtcm_size < (size_t) kparams->vtcm_size || block_rows < 1) {
-            HEX_VERBOSE("ggml-hex: %s allreduce 2D solver failed to fit VTCM (%d > %zu)\n",
-                        htp_session_name(sess), kparams->vtcm_size, vtcm_size);
+        if (n_vtcm_buffers == 0) {
             return false;
         }
 
-        kparams->elems_per_hvx    = nrows_per_hvx;
-        kparams->kernel_type      = HTP_ALLREDUCE_KERNEL_DMA_2D;
+        const uint64_t row_bytes        = (uint64_t) ne0 * elem_size;
+        const uint64_t row_size_aligned = hex_align_up(row_bytes, (uint64_t) 128u);
+        if (row_size_aligned == 0 || row_size_aligned > (uint64_t) INT32_MAX) {
+            return false;
+        }
+        kparams->row_size_aligned = (int32_t) row_size_aligned;
+
+        const uint32_t nrows_per_hvx = (uint32_t) (((uint64_t) rank_nrows + n_hvx - 1u) / n_hvx);
+        uint32_t block_rows = (std::min)(128u, nrows_per_hvx);
+        block_rows = (std::max)(1u, block_rows);
+
+        const uint64_t bytes_per_row_all = (uint64_t) n_vtcm_buffers * 2ULL * row_size_aligned;
+        if (bytes_per_row_all == 0 || bytes_per_row_all > (uint64_t) vtcm_size || bytes_per_row_all > (uint64_t) INT32_MAX) {
+            HEX_VERBOSE("ggml-hex: %s allreduce 2D solver failed to fit VTCM (%llu > %zu)\n",
+                        htp_session_name(sess), (unsigned long long) bytes_per_row_all, vtcm_size);
+            return false;
+        }
+
+        const uint64_t max_rows_vtcm = (uint64_t) (std::min)((uint64_t) vtcm_size, (uint64_t) INT32_MAX) / bytes_per_row_all;
+        if (max_rows_vtcm < 1) {
+            return false;
+        }
+        if ((uint64_t) block_rows > max_rows_vtcm) {
+            block_rows = (uint32_t) max_rows_vtcm;
+        }
+
+        const uint64_t per_hvx_bytes = 2ULL * block_rows * row_size_aligned;
+        const uint64_t total_vtcm    = (uint64_t) n_vtcm_buffers * per_hvx_bytes;
+        if (total_vtcm > (uint64_t) vtcm_size || total_vtcm > (uint64_t) INT32_MAX || block_rows < 1) {
+            HEX_VERBOSE("ggml-hex: %s allreduce 2D solver failed to fit VTCM (%llu > %zu)\n",
+                        htp_session_name(sess), (unsigned long long) total_vtcm, vtcm_size);
+            return false;
+        }
+
+        kparams->block_elems       = (int32_t) block_rows;
+        kparams->vtcm_size_per_hvx = (int32_t) per_hvx_bytes;
+        kparams->vtcm_size         = (int32_t) total_vtcm;
+        kparams->elems_per_hvx     = (int32_t) nrows_per_hvx;
+        kparams->kernel_type       = HTP_ALLREDUCE_KERNEL_DMA_2D;
         return true;
     }
 }

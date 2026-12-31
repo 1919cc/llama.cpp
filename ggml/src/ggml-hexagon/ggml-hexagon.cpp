@@ -2398,7 +2398,9 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     if (!op_queue->push(req, dbuf, op_batch, seq)) {
         flush_pending(false);
-        op_queue->push(req, dbuf, op_batch, seq);
+        if (!op_queue->push(req, dbuf, op_batch, seq)) {
+            GGML_ABORT("ggml-hex: %s op_queue push failed after flush (n_ops=%u)\n", this->c_name(), batch_n_ops);
+        }
     }
     this->pending_batch_n_ops.push_back(batch_n_ops);
 
@@ -2414,7 +2416,9 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
         if (!sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq)) {
             sub->flush_pending(false);
-            sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq);
+            if (!sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq)) {
+                GGML_ABORT("ggml-hex: %s sub op_queue push failed after flush (n_ops=%u)\n", sub->c_name(), batch_n_ops);
+            }
         }
         sub->pending_batch_n_ops.push_back(batch_n_ops);
 
@@ -2439,6 +2443,9 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool fusable) {
     auto register_tensor = [&](const ggml_tensor * t) {
         if (!t) return;
+        if (!t->buffer || !t->buffer->context) {
+            GGML_ABORT("ggml-hex: %s tensor '%s' has null buffer context\n", c_name(), t->name);
+        }
         auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
         if (sbuf->sess == this && sbuf->mapped && this->mdev.sessions.empty()) {
             return;
@@ -2460,7 +2467,10 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool fusable) {
 
     // the extended maps of weights are read-only for the DSP: map the buffer again if the graph writes it
     auto register_output = [&](const ggml_tensor * t) {
-        if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        if (t && t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            if (!t->buffer->context) {
+                GGML_ABORT("ggml-hex: %s output tensor '%s' has null buffer context\n", c_name(), t->name);
+            }
             auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
             if (!sbuf->written && sbuf->sess == this && sbuf->mem->clones.empty()) {
                 if (sbuf->extended) {
@@ -2583,9 +2593,11 @@ void ggml_hexagon_session::enqueue_allreduce(
         ar_node.outputs.push_back(src_tensors[i]);
     }
 
-    htp_kparams_solve_allreduce(
-        this, dst, rank, n_ranks, false, false, /*is_shard_ok=*/ false,
-        ar_node.kparams<htp_allreduce_kernel_params>());
+    if (!htp_kparams_solve_allreduce(
+            this, dst, rank, n_ranks, false, false, /*is_shard_ok=*/ false,
+            ar_node.kparams<htp_allreduce_kernel_params>())) {
+        GGML_ABORT("ggml-hex: %s allreduce kparams solver failed (rank=%u/%u)\n", c_name(), rank, n_ranks);
+    }
 
     this->enqueue_op(ar_node, /*fusable=*/ true);
 }
@@ -4458,9 +4470,21 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
 
     opt_opfilter  = str_opfilter ? new std::regex(str_opfilter, RE_ICASE) : NULL;
     opt_verbose   = str_verbose  ? atoi(str_verbose)                      : 0;
-    opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
-    opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
-    opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
+    if (str_opbatch) {
+        unsigned long v = strtoul(str_opbatch, NULL, 0);
+        opt_opbatch = (v < 1UL) ? 1 : (v > 65536UL ? 65536 : (int) v);
+    }
+    if (str_opqueue) {
+        unsigned long v = strtoul(str_opqueue, NULL, 0);
+        opt_opqueue = (v < 1UL) ? 1 : (v > 256UL ? 256 : (int) v);
+    }
+    if (str_optrace) {
+        unsigned long v = strtoul(str_optrace, NULL, 0);
+        opt_optrace = (v > (unsigned long) INT32_MAX) ? INT32_MAX : (int) v;
+    } else {
+        uint64_t def_trace = (uint64_t) opt_opbatch * (uint64_t) HTP_TRACE_MAX_EVENTS + 131072ULL;
+        opt_optrace = (def_trace > (uint64_t) INT32_MAX) ? INT32_MAX : (int) def_trace;
+    }
     // Avoid host spin-poll and big-core uclamp boost in adaptive/balanced/low-power modes to save CPU power.
     opt_oppoll      = str_oppoll ? atoi(str_oppoll) : ((block_wait_mode || !htpdrv_has_read_noblock()) ? 0 : -1);
     opt_host_uclamp = str_uclamp ? atoi(str_uclamp) :
