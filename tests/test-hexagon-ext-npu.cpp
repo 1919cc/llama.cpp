@@ -3286,6 +3286,84 @@ static int test_vc_qos_arbiter_preemption_thermal_and_aer() {
     return 0;
 }
 
+// Suite 48: Phase 28 Continuous Batching, Chunked-Prefill/Decode Piggybacking, KV-Slab Defrag & AER Migration
+static int test_cont_batch_chunked_prefill_defrag_thermal_and_aer() {
+    htp_ext_cb_config cfg;
+    cfg.max_batch_slots       = 6;
+    cfg.kv_page_tokens        = 16;
+    cfg.max_chunk_tokens      = 512;
+    cfg.min_chunk_tokens      = 64;
+    cfg.kv_bytes_per_page     = 2ULL * 1024ULL * 1024ULL; // 2 MiB / 16-tok page
+    cfg.soc_kv_cap_bytes      = 256ULL * 1024ULL * 1024ULL; // 256 MiB SoC test slice (<= 3.60 GiB)
+    cfg.enpu_kv_cap_bytes     = 1024ULL * 1024ULL * 1024ULL;
+    cfg.soc_power_budget_w    = 2.2;
+    cfg.soc_busy_floor_w      = 0.8;
+    cfg.skin_limit_c          = 42.0;
+    cfg.tpot_sla_ms           = 25.0;
+    cfg.defrag_frag_threshold = 0.25;
+
+    htp_ext_cont_batch_sched sched(cfg);
+
+    // 1. Admit seq 1 (64-tok prompt, 4 gen toks) and complete prefill in 1 step -> transitions to DECODE
+    CHECK(sched.admit_request({ 1, 64, 4, true }));
+    auto s1 = sched.schedule_step();
+    CHECK(s1.ok && s1.n_prefill_seqs == 1u && s1.prefill_chunk_tokens == 64u && !s1.piggybacked);
+
+    // 2. Admit long seq 2 (600-tok prompt) while seq 1 is decoding -> piggybacked chunked prefill + decode!
+    CHECK(sched.admit_request({ 2, 600, 4, true }));
+    auto s2 = sched.schedule_step();
+    CHECK(s2.ok && s2.piggybacked && s2.n_decode_seqs == 1u && s2.n_prefill_seqs == 1u);
+    CHECK(s2.prefill_chunk_tokens == 511u && s2.total_batch_tokens == 512u);
+    CHECK(s2.tpot_sla_met);
+
+    // Verify batch-amortized mJ/token is much lower during piggyback than single-token decode step
+    auto s3 = sched.schedule_step(); // finishes remaining 89 prefill toks + 1 decode tok
+    CHECK(s3.ok && s3.piggybacked && s3.prefill_chunk_tokens == 89u);
+    auto s4 = sched.schedule_step(); // pure decode (2 seqs)
+    CHECK(s4.ok && !s4.piggybacked && s4.n_decode_seqs == 2u);
+    CHECK(s2.est_mj_per_tok < s4.est_mj_per_tok);
+
+    // 3. Create paged KV fragmentation on eNPU by finishing seq 1 (low page IDs freed, seq 2 holds higher IDs)
+    CHECK(sched.finish_request(1));
+    CHECK(sched.admit_request({ 3, 256, 3, true }));
+    CHECK(sched.fragmentation_ratio(true) > 0.0);
+    // Finish seq 2 to widen gap further (> 25% threshold) -> next step auto-triggers KV-slab compaction
+    CHECK(sched.finish_request(2));
+    CHECK(sched.fragmentation_ratio(true) >= cfg.defrag_frag_threshold);
+    auto s_defrag = sched.schedule_step();
+    CHECK(s_defrag.ok && s_defrag.defrag_triggered && s_defrag.pages_compacted > 0u);
+    CHECK(sched.fragmentation_ratio(true) == 0.0);
+    CHECK(sched.stats().n_defrag_runs >= 1u);
+
+    // 4. Orion 42 C thermal & 0.8 W busy-rail throttling clamps chunk budget 512 -> 128
+    CHECK(sched.set_device_state(true, 40.5, 0.8));
+    CHECK(sched.admit_request({ 4, 300, 3, true }));
+    auto s_hot = sched.schedule_step();
+    CHECK(s_hot.ok && s_hot.thermal_chunk_throttled);
+    CHECK(s_hot.total_batch_tokens <= 128u);
+    CHECK(sched.stats().n_thermal_throttles >= 1u);
+
+    // 5. PCIe AER fatal failover: active eNPU sequences migrate cleanly onto SoC within <= 3.60 GiB cap
+    CHECK(sched.set_device_state(false, 35.0, 2.2));
+    CHECK(sched.used_kv_bytes(true) == 0u);
+    CHECK(sched.used_kv_bytes(false) > 0u);
+    CHECK(sched.used_kv_bytes(false) <= cfg.soc_kv_cap_bytes);
+    auto s_aer = sched.schedule_step();
+    CHECK(s_aer.ok && s_aer.aer_migrated_to_soc);
+    CHECK(sched.stats().n_aer_migrations >= 2u);
+
+    // 6. Fail-closed NaN / duplicate / zero-id / zero-token rejection
+    CHECK(!sched.set_device_state(false, std::numeric_limits<double>::quiet_NaN(), 2.2));
+    CHECK(!sched.set_device_state(false, 35.0, 0.0));
+    CHECK(!sched.admit_request({ 0, 64, 4, false }));
+    CHECK(!sched.admit_request({ 4, 64, 4, false })); // duplicate active req_id
+    CHECK(!sched.admit_request({ 99, 0, 4, false }));
+    CHECK(!sched.finish_request(0));
+    CHECK(sched.stats().n_invalid_rejects == 6u);
+    CHECK(sched.stats().peak_soc_kv_bytes <= htp_ext_cont_batch_sched::SOC_HARD_CEILING_BYTES);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3334,6 +3412,7 @@ int main() {
     if (test_predictive_moe_expert_cache_prefetch_thermal_and_aer() != 0) return 1;
     if (test_ring_attention_kv_shard_overlap_thermal_and_aer_heal() != 0) return 1;
     if (test_vc_qos_arbiter_preemption_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 47 SUITES PASSED\n");
+    if (test_cont_batch_chunked_prefill_defrag_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 48 SUITES PASSED\n");
     return 0;
 }

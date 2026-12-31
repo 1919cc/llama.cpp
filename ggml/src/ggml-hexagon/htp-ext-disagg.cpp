@@ -3358,3 +3358,352 @@ htp_ext_vc_decision htp_ext_vc_qos_arbiter::submit_job(const htp_ext_vc_job & jo
     }
     return dec;
 }
+
+// -----------------------------------------------------------------------------
+// Phase 28: Continuous Batching & Chunked-Prefill / Decode Piggyback Scheduler
+// -----------------------------------------------------------------------------
+
+bool htp_ext_cont_batch_sched::valid_cfg(const htp_ext_cb_config & c) const {
+    return c.max_batch_slots > 0u && c.kv_page_tokens > 0u &&
+           c.min_chunk_tokens > 0u && c.max_chunk_tokens >= c.min_chunk_tokens &&
+           c.kv_bytes_per_page > 0u && c.soc_kv_cap_bytes >= c.kv_bytes_per_page &&
+           c.enpu_kv_cap_bytes >= c.kv_bytes_per_page &&
+           std::isfinite(c.soc_power_budget_w) && c.soc_power_budget_w > 0.0 &&
+           std::isfinite(c.soc_busy_floor_w) && c.soc_busy_floor_w > 0.0 &&
+           std::isfinite(c.skin_limit_c) && c.skin_limit_c >= 25.0 && c.skin_limit_c <= 65.0 &&
+           std::isfinite(c.pcie_bw_gbps) && c.pcie_bw_gbps > 0.0 &&
+           std::isfinite(c.tpot_sla_ms) && c.tpot_sla_ms > 0.0 &&
+           std::isfinite(c.defrag_frag_threshold) && c.defrag_frag_threshold > 0.0 && c.defrag_frag_threshold < 1.0;
+}
+
+htp_ext_cont_batch_sched::htp_ext_cont_batch_sched(const htp_ext_cb_config & cfg) {
+    cfg_ = valid_cfg(cfg) ? cfg : htp_ext_cb_config{};
+    if (cfg_.soc_kv_cap_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_kv_cap_bytes = SOC_HARD_CEILING_BYTES;
+    }
+}
+
+void htp_ext_cont_batch_sched::reset() {
+    seqs_.clear();
+    next_soc_page_  = 0;
+    next_enpu_page_ = 0;
+    skin_temp_c_    = 34.0;
+    enpu_online_    = true;
+    aer_pending_    = false;
+    stats_          = htp_ext_cb_stats{};
+}
+
+uint32_t htp_ext_cont_batch_sched::active_count() const {
+    return (uint32_t) seqs_.size();
+}
+
+uint64_t htp_ext_cont_batch_sched::used_kv_bytes(bool on_enpu) const {
+    uint64_t total_pages = 0;
+    for (const auto & s : seqs_) {
+        if (s.on_enpu == on_enpu) {
+            total_pages += (uint64_t) s.pages.size();
+        }
+    }
+    return total_pages * cfg_.kv_bytes_per_page;
+}
+
+void htp_ext_cont_batch_sched::update_peaks() {
+    const uint64_t soc_b  = used_kv_bytes(false);
+    const uint64_t enpu_b = used_kv_bytes(true);
+    if (soc_b > stats_.peak_soc_kv_bytes) {
+        stats_.peak_soc_kv_bytes = soc_b;
+    }
+    if (enpu_b > stats_.peak_enpu_kv_bytes) {
+        stats_.peak_enpu_kv_bytes = enpu_b;
+    }
+}
+
+double htp_ext_cont_batch_sched::fragmentation_ratio(bool on_enpu) const {
+    uint32_t alloc_pages = 0;
+    uint32_t max_page    = 0;
+    bool     has_any     = false;
+    for (const auto & s : seqs_) {
+        if (s.on_enpu != on_enpu) continue;
+        for (uint32_t p : s.pages) {
+            alloc_pages++;
+            if (!has_any || p > max_page) {
+                max_page = p;
+                has_any  = true;
+            }
+        }
+    }
+    if (!has_any || alloc_pages == 0u) {
+        return 0.0;
+    }
+    const uint32_t span = max_page + 1u;
+    if (span <= alloc_pages) {
+        return 0.0;
+    }
+    return (double)(span - alloc_pages) / (double) span;
+}
+
+uint32_t htp_ext_cont_batch_sched::compact_kv_slabs(bool on_enpu) {
+    uint32_t cursor = 0;
+    uint32_t moved  = 0;
+    for (auto & s : seqs_) {
+        if (s.on_enpu != on_enpu) continue;
+        for (uint32_t & p : s.pages) {
+            if (p != cursor) {
+                p = cursor;
+                moved++;
+            }
+            cursor++;
+        }
+    }
+    if (on_enpu) {
+        next_enpu_page_ = cursor;
+    } else {
+        next_soc_page_ = cursor;
+    }
+    if (moved > 0u) {
+        stats_.n_defrag_runs++;
+        stats_.n_pages_compacted += moved;
+    }
+    return moved;
+}
+
+bool htp_ext_cont_batch_sched::alloc_pages(seq_slot & slot, uint32_t needed_pages) {
+    if (needed_pages <= (uint32_t) slot.pages.size()) {
+        return true;
+    }
+    const uint32_t add = needed_pages - (uint32_t) slot.pages.size();
+    const uint64_t cap = slot.on_enpu ? cfg_.enpu_kv_cap_bytes : cfg_.soc_kv_cap_bytes;
+    const uint64_t add_bytes = (uint64_t) add * cfg_.kv_bytes_per_page;
+    const uint64_t cur_bytes = used_kv_bytes(slot.on_enpu);
+    if (cur_bytes > cap || add_bytes > cap - cur_bytes) {
+        stats_.n_vmem_rejects++;
+        return false;
+    }
+    uint32_t & next_p = slot.on_enpu ? next_enpu_page_ : next_soc_page_;
+    for (uint32_t i = 0u; i < add; ++i) {
+        slot.pages.push_back(next_p++);
+    }
+    update_peaks();
+    return true;
+}
+
+uint32_t htp_ext_cont_batch_sched::effective_chunk_cap(bool * throttled_out) const {
+    uint32_t cap = cfg_.max_chunk_tokens;
+    bool throttled = false;
+    if (skin_temp_c_ >= cfg_.skin_limit_c - 2.0 || cfg_.soc_power_budget_w <= cfg_.soc_busy_floor_w + 1e-6) {
+        cap = std::min(cap, std::max(cfg_.min_chunk_tokens, 128u));
+        throttled = true;
+    } else if (skin_temp_c_ >= cfg_.skin_limit_c - 4.0 || cfg_.soc_power_budget_w < 1.5) {
+        cap = std::min(cap, std::max(cfg_.min_chunk_tokens, 256u));
+        throttled = true;
+    }
+    if (throttled_out) {
+        *throttled_out = throttled;
+    }
+    return cap;
+}
+
+bool htp_ext_cont_batch_sched::set_device_state(bool enpu_online, double skin_temp_c, double soc_power_budget_w) {
+    if (!std::isfinite(skin_temp_c) || skin_temp_c < -20.0 || skin_temp_c > 120.0 ||
+        !std::isfinite(soc_power_budget_w) || soc_power_budget_w <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    const bool went_offline = (enpu_online_ && !enpu_online);
+    enpu_online_            = enpu_online;
+    skin_temp_c_            = skin_temp_c;
+    cfg_.soc_power_budget_w = soc_power_budget_w;
+
+    if (went_offline) {
+        // Migrate active eNPU sequences onto SoC CDSP within the hard <= 3.60 GiB cap
+        uint64_t soc_used = used_kv_bytes(false);
+        for (auto it = seqs_.begin(); it != seqs_.end(); ) {
+            if (!it->on_enpu) {
+                ++it;
+                continue;
+            }
+            const uint64_t seq_bytes = (uint64_t) it->pages.size() * cfg_.kv_bytes_per_page;
+            if (seq_bytes <= cfg_.soc_kv_cap_bytes && soc_used <= cfg_.soc_kv_cap_bytes - seq_bytes) {
+                it->on_enpu = false;
+                for (uint32_t & p : it->pages) {
+                    p = next_soc_page_++;
+                }
+                soc_used += seq_bytes;
+                stats_.n_aer_migrations++;
+                aer_pending_ = true;
+                ++it;
+            } else {
+                stats_.n_vmem_rejects++;
+                it = seqs_.erase(it);
+            }
+        }
+        next_enpu_page_ = 0;
+        update_peaks();
+    }
+    return true;
+}
+
+bool htp_ext_cont_batch_sched::admit_request(const htp_ext_cb_request & req) {
+    if (req.req_id == 0u || req.prompt_tokens == 0u || req.max_gen_tokens == 0u) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    if ((uint32_t) seqs_.size() >= cfg_.max_batch_slots) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    for (const auto & s : seqs_) {
+        if (s.req_id == req.req_id) {
+            stats_.n_invalid_rejects++;
+            return false;
+        }
+    }
+
+    const bool use_enpu = req.prefer_enpu && enpu_online_;
+    // Reserve at least 1 initial KV page on admission so OOM fails closed immediately
+    const uint32_t init_toks  = std::min(req.prompt_tokens, cfg_.kv_page_tokens);
+    const uint32_t init_pages = (init_toks + cfg_.kv_page_tokens - 1u) / cfg_.kv_page_tokens;
+
+    seq_slot slot;
+    slot.req_id         = req.req_id;
+    slot.state          = HTP_EXT_CB_PREFILL;
+    slot.on_enpu        = use_enpu;
+    slot.prompt_tokens  = req.prompt_tokens;
+    slot.max_gen_tokens = req.max_gen_tokens;
+
+    if (!alloc_pages(slot, init_pages)) {
+        return false;
+    }
+    seqs_.push_back(std::move(slot));
+    stats_.n_admitted++;
+    return true;
+}
+
+bool htp_ext_cont_batch_sched::finish_request(uint64_t req_id) {
+    if (req_id == 0u) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    for (auto it = seqs_.begin(); it != seqs_.end(); ++it) {
+        if (it->req_id == req_id) {
+            seqs_.erase(it);
+            stats_.n_completed++;
+            return true;
+        }
+    }
+    return false;
+}
+
+htp_ext_cb_step_plan htp_ext_cont_batch_sched::schedule_step() {
+    htp_ext_cb_step_plan plan;
+    if (seqs_.empty()) {
+        return plan;
+    }
+
+    // Compact fragmented paged KV slabs automatically on either tier before allocating new pages
+    if (fragmentation_ratio(false) >= cfg_.defrag_frag_threshold) {
+        const uint32_t moved = compact_kv_slabs(false);
+        if (moved > 0u) {
+            plan.defrag_triggered = true;
+            plan.pages_compacted += moved;
+        }
+    }
+    if (enpu_online_ && fragmentation_ratio(true) >= cfg_.defrag_frag_threshold) {
+        const uint32_t moved = compact_kv_slabs(true);
+        if (moved > 0u) {
+            plan.defrag_triggered = true;
+            plan.pages_compacted += moved;
+        }
+    }
+
+    bool chunk_throttled = false;
+    uint32_t chunk_budget = effective_chunk_cap(&chunk_throttled);
+    if (chunk_throttled) {
+        plan.thermal_chunk_throttled = true;
+        stats_.n_thermal_throttles++;
+    }
+    if (aer_pending_) {
+        plan.aer_migrated_to_soc = true;
+        aer_pending_ = false;
+    }
+
+    // 1. Schedule all active decode sequences first (1 token/seq) to protect TPOT SLA
+    for (auto & s : seqs_) {
+        if (s.state != HTP_EXT_CB_DECODE) continue;
+        const uint32_t next_toks  = s.prompt_tokens + s.gen_done + 1u;
+        const uint32_t need_pages = (next_toks + cfg_.kv_page_tokens - 1u) / cfg_.kv_page_tokens;
+        if (!alloc_pages(s, need_pages)) {
+            continue;
+        }
+        s.gen_done++;
+        plan.n_decode_seqs++;
+        if (s.gen_done >= s.max_gen_tokens) {
+            s.state = HTP_EXT_CB_COMPLETE;
+        }
+    }
+
+    // 2. Piggyback chunked prefill tokens within remaining chunk_budget
+    uint32_t rem_chunk = (chunk_budget > plan.n_decode_seqs) ? (chunk_budget - plan.n_decode_seqs) : 0u;
+    for (auto & s : seqs_) {
+        if (s.state != HTP_EXT_CB_PREFILL || rem_chunk == 0u) continue;
+        const uint32_t left  = s.prompt_tokens - s.prefill_done;
+        const uint32_t take  = std::min(left, rem_chunk);
+        const uint32_t total = s.prefill_done + take;
+        const uint32_t need_pages = (total + cfg_.kv_page_tokens - 1u) / cfg_.kv_page_tokens;
+        if (!alloc_pages(s, need_pages)) {
+            continue;
+        }
+        s.prefill_done += take;
+        rem_chunk      -= take;
+        plan.n_prefill_seqs++;
+        plan.prefill_chunk_tokens += take;
+        if (s.prefill_done >= s.prompt_tokens) {
+            s.state = HTP_EXT_CB_DECODE;
+        }
+    }
+
+    // Reap completed sequences cleanly
+    for (auto it = seqs_.begin(); it != seqs_.end(); ) {
+        if (it->state == HTP_EXT_CB_COMPLETE) {
+            it = seqs_.erase(it);
+            stats_.n_completed++;
+        } else {
+            ++it;
+        }
+    }
+
+    plan.total_batch_tokens = plan.n_decode_seqs + plan.prefill_chunk_tokens;
+    if (plan.total_batch_tokens == 0u) {
+        return plan;
+    }
+
+    plan.ok          = true;
+    plan.piggybacked = (plan.n_decode_seqs > 0u && plan.prefill_chunk_tokens > 0u);
+    if (plan.piggybacked) {
+        stats_.n_piggyback_steps++;
+    }
+
+    // Weight-read amortization energy & latency model:
+    // Fixed per-step weight-fetch cost (~11.5 ms on SoC, ~4.2 ms on eNPU) + small per-token compute cost
+    bool any_enpu = false;
+    for (const auto & s : seqs_) {
+        if (s.on_enpu) {
+            any_enpu = true;
+            break;
+        }
+    }
+    const double base_step_ms  = (any_enpu && enpu_online_) ? 4.2 : 11.5;
+    const double per_tok_ms    = (any_enpu && enpu_online_) ? 0.025 : 0.055;
+    const double rail_w        = (any_enpu && enpu_online_) ? 3.2 : std::min(cfg_.soc_power_budget_w, 2.2);
+    const double defrag_ms     = (double) plan.pages_compacted * ((double) cfg_.kv_bytes_per_page / (cfg_.pcie_bw_gbps * 1e6)) * 0.25;
+
+    plan.est_step_ms    = base_step_ms + per_tok_ms * (double) plan.total_batch_tokens + defrag_ms;
+    plan.est_step_mj    = plan.est_step_ms * rail_w;
+    plan.est_mj_per_tok = plan.est_step_mj / (double) plan.total_batch_tokens;
+    plan.tpot_sla_met   = (plan.est_step_ms <= cfg_.tpot_sla_ms);
+
+    stats_.n_steps++;
+    stats_.total_tokens_processed += plan.total_batch_tokens;
+    stats_.total_energy_mj        += plan.est_step_mj;
+    return plan;
+}

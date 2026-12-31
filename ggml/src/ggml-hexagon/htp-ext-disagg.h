@@ -1229,3 +1229,113 @@ private:
     bool                  enpu_online_ = true;
     htp_ext_vc_qos_stats  stats_;
 };
+
+// Phase 28: Continuous Batching & Chunked-Prefill / Decode Piggyback Scheduler + Paged KV-Slab Defragmenter
+// Amortizes LPDDR5X weight-read mJ/token across active decode waves and chunked prefill while enforcing
+// Orion 2.2 W / 0.8 W rail & 42 C skin chunk throttling, <= 3.60 GiB SoC CDSP ceiling, and PCIe AER migration.
+enum htp_ext_cb_req_state {
+    HTP_EXT_CB_PREFILL  = 0,
+    HTP_EXT_CB_DECODE   = 1,
+    HTP_EXT_CB_COMPLETE = 2,
+};
+
+struct htp_ext_cb_config {
+    uint32_t max_batch_slots       = 8;
+    uint32_t kv_page_tokens        = 16;
+    uint32_t max_chunk_tokens      = 512;
+    uint32_t min_chunk_tokens      = 64;
+    uint64_t kv_bytes_per_page     = 2ULL * 1024ULL * 1024ULL;
+    uint64_t soc_kv_cap_bytes      = 2400ULL * 1024ULL * 1024ULL;
+    uint64_t enpu_kv_cap_bytes     = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    double   soc_power_budget_w    = 2.2;
+    double   soc_busy_floor_w      = 0.8;
+    double   skin_limit_c          = 42.0;
+    double   pcie_bw_gbps          = 13.5;
+    double   tpot_sla_ms           = 25.0;
+    double   defrag_frag_threshold = 0.25;
+};
+
+struct htp_ext_cb_request {
+    uint64_t req_id         = 0;
+    uint32_t prompt_tokens  = 0;
+    uint32_t max_gen_tokens = 64;
+    bool     prefer_enpu    = true;
+};
+
+struct htp_ext_cb_step_plan {
+    bool     ok                      = false;
+    uint32_t n_decode_seqs           = 0;
+    uint32_t n_prefill_seqs          = 0;
+    uint32_t prefill_chunk_tokens    = 0;
+    uint32_t total_batch_tokens      = 0;
+    bool     piggybacked             = false;
+    bool     thermal_chunk_throttled = false;
+    bool     defrag_triggered        = false;
+    uint32_t pages_compacted         = 0;
+    bool     aer_migrated_to_soc     = false;
+    double   est_step_ms             = 0.0;
+    double   est_step_mj             = 0.0;
+    double   est_mj_per_tok          = 0.0;
+    bool     tpot_sla_met            = false;
+};
+
+struct htp_ext_cb_stats {
+    uint64_t n_admitted             = 0;
+    uint64_t n_completed            = 0;
+    uint64_t n_steps                = 0;
+    uint64_t n_piggyback_steps      = 0;
+    uint64_t n_thermal_throttles    = 0;
+    uint64_t n_defrag_runs          = 0;
+    uint64_t n_pages_compacted      = 0;
+    uint64_t n_aer_migrations       = 0;
+    uint64_t n_vmem_rejects         = 0;
+    uint64_t n_invalid_rejects      = 0;
+    uint64_t peak_soc_kv_bytes      = 0;
+    uint64_t peak_enpu_kv_bytes     = 0;
+    uint64_t total_tokens_processed = 0;
+    double   total_energy_mj        = 0.0;
+};
+
+class htp_ext_cont_batch_sched {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+
+    explicit htp_ext_cont_batch_sched(const htp_ext_cb_config & cfg = htp_ext_cb_config{});
+
+    bool                   set_device_state(bool enpu_online, double skin_temp_c, double soc_power_budget_w);
+    bool                   admit_request(const htp_ext_cb_request & req);
+    bool                   finish_request(uint64_t req_id);
+    uint32_t               compact_kv_slabs(bool on_enpu);
+    double                 fragmentation_ratio(bool on_enpu) const;
+    htp_ext_cb_step_plan   schedule_step();
+    uint32_t               active_count() const;
+    uint64_t               used_kv_bytes(bool on_enpu) const;
+    const htp_ext_cb_stats & stats() const { return stats_; }
+    void                   reset();
+
+private:
+    struct seq_slot {
+        uint64_t              req_id         = 0;
+        htp_ext_cb_req_state  state          = HTP_EXT_CB_COMPLETE;
+        bool                  on_enpu        = false;
+        uint32_t              prompt_tokens  = 0;
+        uint32_t              prefill_done   = 0;
+        uint32_t              gen_done       = 0;
+        uint32_t              max_gen_tokens = 0;
+        std::vector<uint32_t> pages;
+    };
+
+    bool     valid_cfg(const htp_ext_cb_config & c) const;
+    uint32_t effective_chunk_cap(bool * throttled_out) const;
+    bool     alloc_pages(seq_slot & slot, uint32_t needed_pages);
+    void     update_peaks();
+
+    htp_ext_cb_config      cfg_;
+    std::vector<seq_slot>  seqs_;
+    uint32_t               next_soc_page_   = 0;
+    uint32_t               next_enpu_page_  = 0;
+    double                 skin_temp_c_     = 34.0;
+    bool                   enpu_online_     = true;
+    bool                   aer_pending_     = false;
+    htp_ext_cb_stats       stats_;
+};
