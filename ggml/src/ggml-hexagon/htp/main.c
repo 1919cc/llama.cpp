@@ -510,9 +510,22 @@ static const struct htp_clocks htp_prefill_cap_clocks = {
     .hmx_gate      = 0,
 };
 
+static inline uint8_t htp_mode_lpm_level(uint32_t power_mode, bool use_mb) {
+    if (power_mode == HTP_POWER_MODE_LOW_POWER_SAVER || power_mode == HTP_POWER_MODE_CAPPED_LOW) {
+        return HAP_DCVS_LPM_ENABLE_ALL;
+    }
+    if (power_mode == HTP_POWER_MODE_POWER_SAVER || power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
+        power_mode == HTP_POWER_MODE_CAPPED || (power_mode == HTP_POWER_MODE_ADAPTIVE && use_mb)) {
+        return HAP_DCVS_LPM_LEVEL2;
+    }
+    return htp_power_profiles[power_mode].sleep_disable;
+}
+
 // Vote for the clocks of the power mode, and power on HVX and HMX
 static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     const struct htp_power_profile * pwr = &htp_power_profiles[power_mode];
+    const uint8_t  sleep_dis = htp_mode_lpm_level(power_mode, false);
+    const uint32_t hmx_perf  = (pwr->hmx_target_corner == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
 
     HAP_power_request_t request;
     int err;
@@ -530,7 +543,7 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
     request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
     request.dcvs_v3.set_sleep_disable         = TRUE;
-    request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
+    request.dcvs_v3.sleep_disable             = sleep_dis;
 #if (__HEXAGON_ARCH__ >= 79)
     HAP_set_dcvs_v3_protected_bus_corners(&request, pwr->protected_bus);
     HAP_set_ddr_perf_mode(&request, pwr->ddr_perf);
@@ -557,7 +570,7 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     request.hmx_v2.target_corner = pwr->hmx_target_corner;
     request.hmx_v2.min_corner    = pwr->hmx_min_corner;
     request.hmx_v2.max_corner    = pwr->hmx_max_corner;
-    request.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
+    request.hmx_v2.perf_mode     = hmx_perf;
 #else
     request.type         = HAP_power_set_HMX;
     request.hmx.power_up = TRUE;
@@ -580,12 +593,12 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     ctx->clk_hmx_min   = pwr->hmx_min_corner;
     ctx->clk_hmx_max   = pwr->hmx_max_corner;
     ctx->clk_hmx_tgt   = pwr->hmx_target_corner;
-    ctx->clk_hmx_perf  = pwr->hmx_perf_mode;
+    ctx->clk_hmx_perf  = hmx_perf;
     ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_HIGH;
     ctx->clk_core_perf = HAP_DCVS_CLK_PERF_HIGH;
     ctx->clk_prot_bus  = pwr->protected_bus;
     ctx->clk_ddr_perf  = pwr->ddr_perf;
-    ctx->clk_sleep_dis = pwr->sleep_disable;
+    ctx->clk_sleep_dis = sleep_dis;
     return AEE_SUCCESS;
 }
 
@@ -653,7 +666,9 @@ static void power_down(struct htp_context * ctx) {
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to drop the clock votes : 0x%08x", (unsigned) err);
     }
-    ctx->clk_valid = false;
+    ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_HIGH;
+    ctx->clk_core_perf = HAP_DCVS_CLK_PERF_HIGH;
+    ctx->clk_valid     = false;
 }
 
 // Power on HVX only when waking from idle; set_batch_clocks votes the exact phase clocks and HMX state
@@ -698,22 +713,23 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     uint32_t hmx_min  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_min_corner);
     uint32_t hmx_max  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_max_corner);
     uint32_t hmx_tgt  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_target_corner);
-    uint32_t hmx_perf = (use_mb && hmx_tgt == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
+    const bool low_power_mode =
+        ctx->power_mode == HTP_POWER_MODE_LOW_POWER_SAVER ||
+        ctx->power_mode == HTP_POWER_MODE_POWER_SAVER ||
+        ctx->power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
+        ctx->power_mode == HTP_POWER_MODE_CAPPED ||
+        ctx->power_mode == HTP_POWER_MODE_CAPPED_LOW;
+    uint32_t hmx_perf = (hmx_tgt == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
     uint8_t  prot_bus = use_cap ? htp_prefill_cap_clocks.protected_bus : (use_mb ? mbc->protected_bus : pwr->protected_bus);
     uint8_t  ddr_perf = use_cap ? htp_prefill_cap_clocks.ddr_perf      : (use_mb ? mbc->ddr_perf      : pwr->ddr_perf);
-    uint8_t  hmx_gate = use_mb ? mbc->hmx_gate : 0;
+    uint8_t  hmx_gate = (use_mb || (no_hmx && low_power_mode)) ? mbc->hmx_gate : 0;
     uint32_t bus_perf = HAP_DCVS_CLK_PERF_HIGH;
-    const bool low_core_decode = use_mb &&
-                                 ctx->power_mode != HTP_POWER_MODE_BURST &&
-                                 ctx->power_mode != HTP_POWER_MODE_HIGH_PERFORMANCE;
-    uint32_t core_perf = low_core_decode ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
-    uint8_t  sleep_dis = pwr->sleep_disable;
-    if (ctx->power_mode == HTP_POWER_MODE_LOW_POWER_SAVER || ctx->power_mode == HTP_POWER_MODE_CAPPED_LOW) {
-        sleep_dis = HAP_DCVS_LPM_ENABLE_ALL;
-    } else if (ctx->power_mode == HTP_POWER_MODE_POWER_SAVER || ctx->power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
-               ctx->power_mode == HTP_POWER_MODE_CAPPED || (ctx->power_mode == HTP_POWER_MODE_ADAPTIVE && use_mb)) {
-        sleep_dis = HAP_DCVS_LPM_LEVEL2;
-    }
+    const bool low_core_perf =
+        (use_mb && ctx->power_mode != HTP_POWER_MODE_BURST && ctx->power_mode != HTP_POWER_MODE_HIGH_PERFORMANCE) ||
+        ctx->power_mode == HTP_POWER_MODE_LOW_POWER_SAVER ||
+        ctx->power_mode == HTP_POWER_MODE_CAPPED_LOW;
+    uint32_t core_perf = low_core_perf ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
+    uint8_t  sleep_dis = htp_mode_lpm_level(ctx->power_mode, use_mb);
 
     if (has_ovr) {
         const uint32_t ov_core  = HTP_CLK_OVR_CORE(clk_ovr);
@@ -755,7 +771,7 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     }
 
     const bool want_hmx_power = !(no_hmx && hmx_gate != 0);
-    if (!want_hmx_power || (no_hmx && use_mb)) {
+    if (!want_hmx_power || (no_hmx && (use_mb || low_power_mode))) {
         hmx_min = hmx_max = hmx_tgt = HAP_DCVS_EXP_VCORNER_MIN_SVS;
         hmx_perf = HAP_CLK_PERF_LOW;
     }
@@ -1876,8 +1892,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     mdev_group_init(ctx, req);
 
-    work_queue_wakeup(ctx->hvx_queue);
-    // Defer HMX lock until an op actually pushes to hmx_queue so pure-HVX decode batches skip HMX lock/unlock.
+    // Defer HVX worker wakeup until work_queue_run sees n > 1, and defer HMX lock until an op pushes to hmx_queue.
     const uint32_t hmx_iw0 = ctx->hmx_queue ? hmx_queue_write_idx(ctx->hmx_queue) : 0;
 
     int op_status = HTP_STATUS_OK;
