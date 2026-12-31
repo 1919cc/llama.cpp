@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 static uint32_t xorshift32(uint32_t & s) {
@@ -170,6 +171,67 @@ int main() {
                (int) ok, fp16_mb, q8_mb, kv2_mb, fp16_mb / kv2_mb, q8_mb / kv2_mb);
     }
 
-    printf("HVX_KV_2BIT_SUITES_PASSED=%d/4 FAILS=%d\n", 4 - fails, fails);
+    // Suite 5: NaN/Inf/zero-block reliability guards + 4-token batched dot4/accum4 exactness
+    {
+        float zeros[32] = {0.0f};
+        float poison[32];
+        for (int i = 0; i < 32; ++i) poison[i] = (i % 4 == 0) ? std::numeric_limits<float>::quiet_NaN()
+                                               : ((i % 4 == 1) ? std::numeric_limits<float>::infinity() : rand_normal(rng));
+        kv2_fwht32_block b_zero, b_poison, b_bad_d;
+        kv2_quantize_block_f32_scalar(zeros, &b_zero);
+        kv2_quantize_block_f32_scalar(poison, &b_poison);
+        b_bad_d.d_f16 = 0x7E00u; // fp16 NaN
+        for (int i = 0; i < 8; ++i) b_bad_d.qs[i] = 0xAAu;
+
+        float rec_zero[32], rec_poison[32], rec_bad[32];
+        kv2_dequantize_block_f32_scalar(&b_zero, rec_zero);
+        kv2_dequantize_block_f32_scalar(&b_poison, rec_poison);
+        kv2_dequantize_block_f32_scalar(&b_bad_d, rec_bad);
+
+        bool safe_ok = (b_zero.d_f16 == 0u);
+        for (int i = 0; i < 32; ++i) {
+            if (rec_zero[i] != 0.0f || rec_bad[i] != 0.0f || !std::isfinite(rec_poison[i])) {
+                safe_ok = false;
+            }
+        }
+
+        // 4-token batched dot4 and accum4 vs 4x single-token exactness (D=128 -> NB=4)
+        constexpr uint32_t NB = 4;
+        float q_rot[NB * 32];
+        kv2_fwht32_block ks[4][NB], vs[4][NB];
+        for (uint32_t i = 0; i < NB * 32; ++i) q_rot[i] = rand_normal(rng);
+        for (int t = 0; t < 4; ++t) {
+            for (uint32_t nb = 0; nb < NB; ++nb) {
+                float tmp[32];
+                for (int i = 0; i < 32; ++i) tmp[i] = rand_normal(rng);
+                kv2_quantize_block_f32_scalar(tmp, &ks[t][nb]);
+                for (int i = 0; i < 32; ++i) tmp[i] = rand_normal(rng);
+                kv2_quantize_block_f32_scalar(tmp, &vs[t][nb]);
+            }
+        }
+        float dots4[4] = {0};
+        kv2_dot4_qrot_k2_scalar(q_rot, ks[0], ks[1], ks[2], ks[3], NB, dots4);
+        double max_dot_err = 0.0;
+        for (int t = 0; t < 4; ++t) {
+            const float ref = kv2_dot_qrot_k2_scalar(q_rot, ks[t], NB);
+            max_dot_err = std::fmax(max_dot_err, std::fabs((double) dots4[t] - (double) ref));
+        }
+
+        const float w[4] = { 0.42f, 0.31f, 0.18f, 0.09f };
+        float acc_ref[NB * 32] = {0}, acc_4[NB * 32] = {0};
+        for (int t = 0; t < 4; ++t) kv2_accum_pv_rot_scalar(w[t], vs[t], NB, acc_ref);
+        kv2_accum4_pv_rot_scalar(w, vs[0], vs[1], vs[2], vs[3], NB, acc_4);
+        double max_pv_err = 0.0;
+        for (uint32_t i = 0; i < NB * 32; ++i) {
+            max_pv_err = std::fmax(max_pv_err, std::fabs((double) acc_4[i] - (double) acc_ref[i]));
+        }
+
+        const bool ok = safe_ok && (max_dot_err == 0.0) && (max_pv_err == 0.0);
+        if (!ok) ++fails;
+        printf("Suite 5 (NaN/zero guard + 4-tok batched dot4/accum4): ok=%d safe=%d dot_err=%.2e pv_err=%.2e\n",
+               (int) ok, (int) safe_ok, max_dot_err, max_pv_err);
+    }
+
+    printf("HVX_KV_2BIT_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
     return fails ? 1 : 0;
 }
