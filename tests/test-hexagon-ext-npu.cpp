@@ -2467,6 +2467,99 @@ static int test_multimodel_voice_llm_resident_mgr_and_failover() {
     return 0;
 }
 
+// Suite 39: Pipelined speculative draft-on-SoC / verify-on-eNPU controller (mJ/tok, rollback, NaN, AER)
+static int test_spec_disagg_soc_draft_enpu_verify_controller() {
+    htp_ext_spec_disagg_config cfg{};
+    cfg.max_gamma               = 6;
+    cfg.initial_alpha           = 0.85;
+    cfg.alpha_ema_beta          = 0.30;
+    cfg.soc_power_budget_w      = 2.2; // Orion quiet screen
+    cfg.tpot_slo_ms             = 55.0;
+    htp_ext_spec_disagg_controller ctrl(cfg);
+
+    // 1. High acceptance (alpha=0.85): chooses deep draft gamma* >= 4 with >35% mJ/token cut vs gamma=0
+    const auto p_high = ctrl.select_gamma();
+    CHECK(p_high.ok && !p_high.soc_standalone && p_high.vmem_cap_respected);
+    CHECK(p_high.gamma >= 4u);
+    CHECK(p_high.est_soc_avg_power_w <= cfg.soc_power_budget_w + 1e-6);
+    CHECK(p_high.est_total_mj_per_tok < p_high.baseline_mj_per_tok * 0.65);
+
+    // 2. Execute 30 mixed accept/reject rounds and verify exact SoC==eNPU KV position sync + rollback accounting
+    uint64_t expected_pos = 0;
+    for (uint32_t step = 0; step < 30u; ++step) {
+        const auto plan = ctrl.select_gamma();
+        CHECK(plan.ok);
+        const uint32_t g = plan.gamma;
+        std::vector<int32_t> d_tok(g);
+        std::vector<float>   d_log(g, 0.25f);
+        std::vector<int32_t> t_tok(g + 1u);
+        std::vector<float>   t_log(g + 1u, 0.30f);
+        // Simulate partial acceptance: mismatch at position (step % (g + 1))
+        const uint32_t match_n = (g == 0) ? 0u : (step % (g + 1u));
+        for (uint32_t i = 0; i < g; ++i) {
+            d_tok[i] = (int32_t) (100u + step * 10u + i);
+            t_tok[i] = (i < match_n) ? d_tok[i] : (d_tok[i] + 777);
+        }
+        t_tok[g] = (int32_t) (9000u + step);
+
+        const auto r = ctrl.execute_round(d_tok, d_log, t_tok, t_log);
+        CHECK(r.ok && !r.nan_aborted && !r.soc_standalone);
+        CHECK(r.matched_draft == match_n);
+        CHECK(r.accepted_tokens == match_n + 1u);
+        CHECK(r.kv_rollback_tokens == g - match_n);
+        expected_pos += r.accepted_tokens;
+        CHECK(r.soc_kv_pos == expected_pos && r.enpu_kv_pos == expected_pos);
+    }
+    CHECK(ctrl.stats().total_energy_mj < ctrl.stats().baseline_energy_mj);
+    CHECK(ctrl.stats().total_rollbacks > 0u);
+
+    // 3. Fail-closed NaN/Inf logit quarantine must preserve exact KV positions
+    const uint64_t pos_before_nan = ctrl.soc_kv_pos();
+    const auto r_nan = ctrl.execute_round(
+        { 1, 2 }, { 0.1f, std::numeric_limits<float>::quiet_NaN() },
+        { 1, 2, 3 }, { 0.1f, 0.2f, 0.3f });
+    CHECK(!r_nan.ok && r_nan.nan_aborted);
+    CHECK(ctrl.soc_kv_pos() == pos_before_nan && ctrl.enpu_kv_pos() == pos_before_nan);
+    const auto r_inf = ctrl.execute_round(
+        { 1, 2 }, { 0.1f, 0.2f },
+        { 1, 2, 3 }, { 0.1f, std::numeric_limits<float>::infinity(), 0.3f });
+    CHECK(!r_inf.ok && r_inf.nan_aborted);
+    CHECK(ctrl.stats().n_nan_aborts == 2u);
+
+    // 4. Low acceptance drives gamma* down automatically to avoid wasted draft/PCIe energy
+    for (uint32_t i = 0; i < 15u; ++i) {
+        const auto r = ctrl.execute_round({ 1, 2, 3, 4 }, { 0.1f, 0.1f, 0.1f, 0.1f },
+                                          { 9, 9, 9, 9, 9 }, { 0.1f, 0.1f, 0.1f, 0.1f, 0.1f });
+        CHECK(r.ok && r.matched_draft == 0u && r.kv_rollback_tokens == 4u);
+    }
+    const auto p_low = ctrl.select_gamma();
+    CHECK(p_low.ok && p_low.gamma <= 1u);
+
+    // 5. Busy-device 0.8 W thermal budget clamps SoC average power <= 0.8 W
+    ctrl.reset();
+    ctrl.set_soc_power_budget_w(0.8);
+    const auto p_busy = ctrl.select_gamma();
+    CHECK(p_busy.ok && p_busy.est_soc_avg_power_w <= 0.8 + 1e-6);
+
+    // 6. PCIe AER failover -> standalone SoC decode, then clean recovery re-syncing eNPU KV pos
+    ctrl.set_enpu_online(false);
+    const auto p_aer = ctrl.select_gamma();
+    CHECK(p_aer.ok && p_aer.soc_standalone && p_aer.gamma == 0u);
+    const auto r_aer = ctrl.execute_round({}, {}, { 42 }, { 1.0f });
+    CHECK(r_aer.ok && r_aer.soc_standalone && r_aer.accepted_tokens == 1u && r_aer.soc_kv_pos == 1u);
+    ctrl.set_enpu_online(true);
+    CHECK(ctrl.enpu_kv_pos() == ctrl.soc_kv_pos());
+
+    // 7. Hard 3.60 GiB SoC cap violation forces target-only gamma=0 (vmem_cap_respected=false)
+    auto oom_cfg = cfg;
+    oom_cfg.soc_draft_model_bytes = 3000ULL * 1024 * 1024; // 1.43 + 3.00 > 3.60 GiB
+    htp_ext_spec_disagg_controller oom_ctrl(oom_cfg);
+    const auto p_oom = oom_ctrl.select_gamma();
+    CHECK(!p_oom.vmem_cap_respected && p_oom.gamma == 0u);
+
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2506,6 +2599,7 @@ int main() {
     if (test_aspm_l1_power_gating_and_reduce_scatter_allgather() != 0) return 1;
     if (test_orion_2node_rc_thermal_trajectory_and_pacing() != 0) return 1;
     if (test_multimodel_voice_llm_resident_mgr_and_failover() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 38 SUITES PASSED\n");
+    if (test_spec_disagg_soc_draft_enpu_verify_controller() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 39 SUITES PASSED\n");
     return 0;
 }

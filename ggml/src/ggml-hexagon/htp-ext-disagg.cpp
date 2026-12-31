@@ -1187,3 +1187,258 @@ htp_ext_model_activate_res htp_ext_multimodel_resident_mgr::activate(uint32_t mo
     res.tier = e->tier;
     return res;
 }
+
+// ---------------------------------------------------------------------------
+// Pipelined Speculative Draft-on-SoC / Verify-on-eNPU Controller
+// ---------------------------------------------------------------------------
+
+htp_ext_spec_disagg_controller::htp_ext_spec_disagg_controller(const htp_ext_spec_disagg_config & cfg)
+    : cfg_(cfg) {
+    if (cfg_.max_gamma == 0) {
+        cfg_.max_gamma = 1;
+    } else if (cfg_.max_gamma > 8) {
+        cfg_.max_gamma = 8;
+    }
+    if (cfg_.soc_vmem_budget_bytes > SOC_VMEM_HARD_CAP_BYTES) {
+        cfg_.soc_vmem_budget_bytes = SOC_VMEM_HARD_CAP_BYTES;
+    }
+    if (!std::isfinite(cfg_.alpha_ema_beta) || cfg_.alpha_ema_beta <= 0.0 || cfg_.alpha_ema_beta > 1.0) {
+        cfg_.alpha_ema_beta = 0.25;
+    }
+    if (!std::isfinite(cfg_.initial_alpha) || cfg_.initial_alpha < 0.0 || cfg_.initial_alpha > 1.0) {
+        cfg_.initial_alpha = 0.70;
+    }
+    alpha_ema_ = cfg_.initial_alpha;
+}
+
+void htp_ext_spec_disagg_controller::set_enpu_online(bool online) {
+    enpu_online_ = online;
+    if (online) {
+        // Re-sync eNPU KV position with SoC timeline on link recovery
+        enpu_kv_pos_ = soc_kv_pos_;
+    }
+}
+
+void htp_ext_spec_disagg_controller::set_soc_power_budget_w(double budget_w) {
+    if (std::isfinite(budget_w) && budget_w > 0.0) {
+        cfg_.soc_power_budget_w = budget_w;
+    }
+}
+
+void htp_ext_spec_disagg_controller::reset() {
+    alpha_ema_   = cfg_.initial_alpha;
+    enpu_online_ = true;
+    soc_kv_pos_  = 0;
+    enpu_kv_pos_ = 0;
+    stats_       = {};
+}
+
+double htp_ext_spec_disagg_controller::expected_tokens_for(double alpha, uint32_t gamma) {
+    if (gamma == 0) {
+        return 1.0;
+    }
+    const double a = std::max(0.0, std::min(1.0, alpha));
+    if (1.0 - a < 1e-6) {
+        return (double) (gamma + 1u);
+    }
+    return (1.0 - std::pow(a, (double) (gamma + 1u))) / (1.0 - a);
+}
+
+void htp_ext_spec_disagg_controller::eval_candidate(
+        uint32_t gamma, double alpha,
+        double & round_ms, double & round_mj,
+        double & soc_avg_w, double & tpot_ms,
+        double & mj_per_tok, double & exp_acc) const {
+    exp_acc = expected_tokens_for(alpha, gamma);
+    const double draft_ms  = (double) gamma * cfg_.soc_draft_tok_ms;
+    const double xfer_ms   = (gamma > 0) ? (cfg_.pcie_handoff_base_ms + (double) gamma * cfg_.pcie_handoff_per_tok_ms) : 0.0;
+    const double verify_ms = cfg_.enpu_verify_base_ms + (double) gamma * cfg_.enpu_verify_per_tok_ms;
+
+    round_ms = draft_ms + xfer_ms + verify_ms;
+    const double soc_mj  = draft_ms * cfg_.soc_draft_power_w + (xfer_ms + verify_ms) * cfg_.soc_idle_aspm_w;
+    const double pcie_mj = xfer_ms * cfg_.pcie_power_w;
+    const double enpu_mj = verify_ms * cfg_.enpu_verify_power_w;
+    round_mj   = soc_mj + pcie_mj + enpu_mj;
+    soc_avg_w  = (round_ms > 0.0) ? (soc_mj / round_ms) : 0.0;
+    tpot_ms    = round_ms / exp_acc;
+    mj_per_tok = round_mj / exp_acc;
+}
+
+htp_ext_spec_disagg_plan htp_ext_spec_disagg_controller::select_gamma() const {
+    htp_ext_spec_disagg_plan best{};
+
+    // Validate SoC hard 3.60 GiB vmem cap (pinned voice + draft model)
+    const bool overflow = cfg_.soc_draft_model_bytes > std::numeric_limits<uint64_t>::max() - cfg_.soc_pinned_voice_bytes;
+    const uint64_t soc_needed = overflow ? std::numeric_limits<uint64_t>::max()
+                                         : (cfg_.soc_pinned_voice_bytes + cfg_.soc_draft_model_bytes);
+    best.vmem_cap_respected = (soc_needed <= cfg_.soc_vmem_budget_bytes);
+
+    double b_ms = 0.0, b_mj = 0.0, b_soc_w = 0.0, b_tpot = 0.0, b_mj_tok = 0.0, b_acc = 1.0;
+    eval_candidate(0, alpha_ema_, b_ms, b_mj, b_soc_w, b_tpot, b_mj_tok, b_acc);
+    best.baseline_mj_per_tok = b_mj_tok;
+
+    if (!enpu_online_) {
+        // PCIe AER / link-down failover: standalone SoC decode
+        const double eff_power_w = std::min(cfg_.soc_standalone_power_w, cfg_.soc_power_budget_w);
+        const double slow_scale  = (eff_power_w > 0.0) ? (cfg_.soc_standalone_power_w / eff_power_w) : 1.0;
+        best.ok                   = best.vmem_cap_respected;
+        best.soc_standalone       = true;
+        best.gamma                = 0;
+        best.expected_accepted    = 1.0;
+        best.est_tpot_ms          = cfg_.soc_standalone_tok_ms * slow_scale;
+        best.est_soc_avg_power_w  = eff_power_w;
+        best.est_total_mj_per_tok = best.est_tpot_ms * eff_power_w;
+        return best;
+    }
+
+    // If SoC vmem cap cannot host draft alongside pinned voice, run target-only gamma=0 on eNPU
+    const uint32_t max_g = best.vmem_cap_respected ? cfg_.max_gamma : 0u;
+    bool have_feasible = false;
+    double best_score  = std::numeric_limits<double>::infinity();
+
+    for (uint32_t g = 0; g <= max_g; ++g) {
+        double r_ms = 0.0, r_mj = 0.0, s_w = 0.0, tpot = 0.0, mj_tok = 0.0, acc = 1.0;
+        eval_candidate(g, alpha_ema_, r_ms, r_mj, s_w, tpot, mj_tok, acc);
+        const bool power_ok = (s_w <= cfg_.soc_power_budget_w + 1e-9);
+        const bool slo_ok   = (tpot <= cfg_.tpot_slo_ms + 1e-9);
+        if (power_ok && slo_ok) {
+            if (!have_feasible || mj_tok < best_score - 1e-9) {
+                have_feasible             = true;
+                best_score                = mj_tok;
+                best.ok                   = true;
+                best.gamma                = g;
+                best.expected_accepted    = acc;
+                best.est_tpot_ms          = tpot;
+                best.est_total_mj_per_tok = mj_tok;
+                best.est_soc_avg_power_w  = s_w;
+            }
+        }
+    }
+
+    if (!have_feasible) {
+        // Fallback: minimize total mJ/token among power-respecting candidates (or gamma=0)
+        for (uint32_t g = 0; g <= max_g; ++g) {
+            double r_ms = 0.0, r_mj = 0.0, s_w = 0.0, tpot = 0.0, mj_tok = 0.0, acc = 1.0;
+            eval_candidate(g, alpha_ema_, r_ms, r_mj, s_w, tpot, mj_tok, acc);
+            if (g == 0 || (s_w <= cfg_.soc_power_budget_w + 1e-9 && mj_tok < best_score)) {
+                best_score                = mj_tok;
+                best.ok                   = true;
+                best.gamma                = g;
+                best.expected_accepted    = acc;
+                best.est_tpot_ms          = tpot;
+                best.est_total_mj_per_tok = mj_tok;
+                best.est_soc_avg_power_w  = s_w;
+            }
+        }
+    }
+
+    return best;
+}
+
+htp_ext_spec_disagg_step_res htp_ext_spec_disagg_controller::execute_round(
+        const std::vector<int32_t> & draft_tokens,
+        const std::vector<float> &   draft_logits,
+        const std::vector<int32_t> & target_tokens,
+        const std::vector<float> &   target_logits) {
+    htp_ext_spec_disagg_step_res res{};
+    stats_.n_rounds++;
+
+    auto has_nonfinite = [](const std::vector<float> & v) -> bool {
+        for (float x : v) {
+            if (!std::isfinite(x)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Fail-closed NaN/Inf logit quarantine: do not advance or corrupt either KV sequence position
+    if (has_nonfinite(draft_logits) || has_nonfinite(target_logits)) {
+        stats_.n_nan_aborts++;
+        res.ok          = false;
+        res.nan_aborted = true;
+        res.soc_kv_pos  = soc_kv_pos_;
+        res.enpu_kv_pos = enpu_kv_pos_;
+        return res;
+    }
+
+    const uint32_t gamma = (uint32_t) draft_tokens.size();
+    if (!enpu_online_) {
+        // Standalone SoC single-token step
+        if (target_tokens.empty()) {
+            res.soc_kv_pos  = soc_kv_pos_;
+            res.enpu_kv_pos = enpu_kv_pos_;
+            return res;
+        }
+        const double eff_w = std::min(cfg_.soc_standalone_power_w, cfg_.soc_power_budget_w);
+        const double ms    = cfg_.soc_standalone_tok_ms * ((eff_w > 0.0) ? (cfg_.soc_standalone_power_w / eff_w) : 1.0);
+        const double mj    = ms * eff_w;
+        soc_kv_pos_       += 1;
+        stats_.n_standalone_rounds++;
+        stats_.total_accepted    += 1;
+        stats_.total_latency_ms  += ms;
+        stats_.total_energy_mj   += mj;
+        stats_.baseline_energy_mj += mj;
+
+        res.ok              = true;
+        res.soc_standalone  = true;
+        res.accepted_tokens = 1;
+        res.soc_kv_pos      = soc_kv_pos_;
+        res.enpu_kv_pos     = enpu_kv_pos_;
+        res.step_latency_ms = ms;
+        res.step_energy_mj  = mj;
+        res.step_mj_per_tok = mj;
+        return res;
+    }
+
+    // Require gamma + 1 verified target tokens (draft verification + bonus/correction token)
+    if (gamma > cfg_.max_gamma || target_tokens.size() < (size_t) gamma + 1u) {
+        res.soc_kv_pos  = soc_kv_pos_;
+        res.enpu_kv_pos = enpu_kv_pos_;
+        return res;
+    }
+
+    uint32_t matched = 0;
+    while (matched < gamma && draft_tokens[matched] == target_tokens[matched]) {
+        matched++;
+    }
+    const uint32_t accepted = matched + 1u; // matched draft prefix + 1 verified/bonus token
+    const uint32_t rollback = gamma - matched;
+
+    // Speculatively advance SoC KV by gamma, then apply exact rollback and commit accepted tokens on both sides
+    const uint64_t next_pos = soc_kv_pos_ + (uint64_t) accepted;
+    soc_kv_pos_             = next_pos;
+    enpu_kv_pos_            = next_pos;
+
+    double obs_alpha = alpha_ema_;
+    if (gamma > 0) {
+        obs_alpha  = (double) matched / (double) gamma;
+        alpha_ema_ = (1.0 - cfg_.alpha_ema_beta) * alpha_ema_ + cfg_.alpha_ema_beta * obs_alpha;
+        stats_.n_spec_rounds++;
+    }
+
+    double r_ms = 0.0, r_mj = 0.0, s_w = 0.0, tpot = 0.0, mj_tok_est = 0.0, exp_acc = 1.0;
+    eval_candidate(gamma, alpha_ema_, r_ms, r_mj, s_w, tpot, mj_tok_est, exp_acc);
+    double b_ms = 0.0, b_mj = 0.0, b_sw = 0.0, b_tpot = 0.0, b_mjt = 0.0, b_acc = 1.0;
+    eval_candidate(0, alpha_ema_, b_ms, b_mj, b_sw, b_tpot, b_mjt, b_acc);
+
+    stats_.total_drafted      += gamma;
+    stats_.total_accepted     += accepted;
+    stats_.total_rollbacks    += rollback;
+    stats_.total_latency_ms   += r_ms;
+    stats_.total_energy_mj    += r_mj;
+    stats_.baseline_energy_mj += b_mj * (double) accepted;
+
+    res.ok                 = true;
+    res.drafted            = gamma;
+    res.matched_draft      = matched;
+    res.accepted_tokens    = accepted;
+    res.kv_rollback_tokens = rollback;
+    res.soc_kv_pos         = soc_kv_pos_;
+    res.enpu_kv_pos        = enpu_kv_pos_;
+    res.observed_alpha     = obs_alpha;
+    res.step_latency_ms    = r_ms;
+    res.step_energy_mj     = r_mj;
+    res.step_mj_per_tok    = r_mj / (double) accepted;
+    return res;
+}

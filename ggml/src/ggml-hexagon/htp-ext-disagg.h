@@ -434,3 +434,109 @@ private:
     std::vector<entry>       models_;
     htp_ext_multimodel_stats stats_;
 };
+
+// Pipelined heterogeneous speculative decoding controller:
+// 2-bit/ternary draft model on SoC HTP0 (<= 3.60 GiB hard cap alongside pinned voice) +
+// target verifier on discrete PCIe eNPU with mJ/token-optimal adaptive draft depth gamma*,
+// exact KV prefix rollback, NaN/Inf logit quarantine, and PCIe AER standalone SoC failover.
+struct htp_ext_spec_disagg_config {
+    uint32_t max_gamma               = 6;
+    double   alpha_ema_beta          = 0.25;
+    double   initial_alpha           = 0.70;
+    double   soc_draft_tok_ms        = 5.0;
+    double   soc_draft_power_w       = 1.8;
+    double   pcie_handoff_base_ms    = 0.45;
+    double   pcie_handoff_per_tok_ms = 0.08;
+    double   pcie_power_w            = 0.6;
+    double   enpu_verify_base_ms     = 24.0;
+    double   enpu_verify_per_tok_ms  = 1.6;
+    double   enpu_verify_power_w     = 6.5;
+    double   soc_idle_aspm_w         = 0.12;
+    double   soc_standalone_tok_ms   = 42.0;
+    double   soc_standalone_power_w  = 2.2;
+    uint64_t soc_vmem_budget_bytes   = 3865470566ULL; // 3.60 GiB CDSP hard cap
+    uint64_t soc_pinned_voice_bytes  = 1430ULL * 1024 * 1024;
+    uint64_t soc_draft_model_bytes   = 1100ULL * 1024 * 1024;
+    double   tpot_slo_ms             = 55.0;
+    double   soc_power_budget_w      = 2.2;
+};
+
+struct htp_ext_spec_disagg_plan {
+    bool     ok                    = false;
+    bool     soc_standalone        = false;
+    bool     vmem_cap_respected    = true;
+    uint32_t gamma                 = 0;
+    double   expected_accepted     = 1.0;
+    double   est_tpot_ms           = 0.0;
+    double   est_total_mj_per_tok  = 0.0;
+    double   est_soc_avg_power_w   = 0.0;
+    double   baseline_mj_per_tok   = 0.0;
+};
+
+struct htp_ext_spec_disagg_step_res {
+    bool     ok                 = false;
+    bool     soc_standalone     = false;
+    bool     nan_aborted        = false;
+    uint32_t drafted            = 0;
+    uint32_t matched_draft      = 0;
+    uint32_t accepted_tokens    = 0;
+    uint32_t kv_rollback_tokens = 0;
+    uint64_t soc_kv_pos         = 0;
+    uint64_t enpu_kv_pos        = 0;
+    double   observed_alpha     = 0.0;
+    double   step_latency_ms    = 0.0;
+    double   step_energy_mj     = 0.0;
+    double   step_mj_per_tok    = 0.0;
+};
+
+struct htp_ext_spec_disagg_stats {
+    uint64_t n_rounds            = 0;
+    uint64_t n_spec_rounds       = 0;
+    uint64_t n_standalone_rounds = 0;
+    uint64_t n_nan_aborts        = 0;
+    uint64_t total_drafted       = 0;
+    uint64_t total_accepted      = 0;
+    uint64_t total_rollbacks     = 0;
+    double   total_latency_ms    = 0.0;
+    double   total_energy_mj     = 0.0;
+    double   baseline_energy_mj  = 0.0;
+};
+
+class htp_ext_spec_disagg_controller {
+public:
+    static constexpr uint64_t SOC_VMEM_HARD_CAP_BYTES = 3865470566ULL; // 3.60 GiB CDSP hard limit
+
+    explicit htp_ext_spec_disagg_controller(const htp_ext_spec_disagg_config & cfg = htp_ext_spec_disagg_config{});
+
+    void set_enpu_online(bool online);
+    void set_soc_power_budget_w(double budget_w);
+
+    htp_ext_spec_disagg_plan select_gamma() const;
+
+    htp_ext_spec_disagg_step_res execute_round(
+        const std::vector<int32_t> & draft_tokens,
+        const std::vector<float> &   draft_logits,
+        const std::vector<int32_t> & target_tokens,
+        const std::vector<float> &   target_logits);
+
+    double   alpha_ema()   const { return alpha_ema_; }
+    uint64_t soc_kv_pos()  const { return soc_kv_pos_; }
+    uint64_t enpu_kv_pos() const { return enpu_kv_pos_; }
+    bool     enpu_online() const { return enpu_online_; }
+    const htp_ext_spec_disagg_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    static double expected_tokens_for(double alpha, uint32_t gamma);
+    void eval_candidate(uint32_t gamma, double alpha,
+                        double & round_ms, double & round_mj,
+                        double & soc_avg_w, double & tpot_ms,
+                        double & mj_per_tok, double & exp_acc) const;
+
+    htp_ext_spec_disagg_config cfg_;
+    double                     alpha_ema_   = 0.70;
+    bool                       enpu_online_ = true;
+    uint64_t                   soc_kv_pos_  = 0;
+    uint64_t                   enpu_kv_pos_ = 0;
+    htp_ext_spec_disagg_stats  stats_;
+};
