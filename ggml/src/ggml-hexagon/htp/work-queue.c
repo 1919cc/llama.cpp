@@ -13,6 +13,8 @@
 #include "HAP_farf.h"
 
 #define LOWEST_USABLE_QURT_PRIO (254)
+// Park excess HVX workers after consecutive narrower jobs to avoid spinning with HVX locked
+#define WORK_QUEUE_IDLE_PARK_OPS (4u)
 
 typedef struct {
     htp_thread_t th;
@@ -36,12 +38,62 @@ struct work_queue_s {
     // Cold metadata (owned by main thread)
     uint64_t          last_seqn;
     unsigned int      awake_workers;
+    unsigned int      low_water_workers;
+    unsigned int      low_water_streak;
     qurt_thread_t     thread[HTP_MAX_NTHREADS];
     worker_context_t  context[HTP_MAX_NTHREADS];
     void *            stack[HTP_MAX_NTHREADS];
     unsigned int      n_threads;
     unsigned int      n_workers;
 };
+
+static bool work_queue_calc_layout(uint32_t n_threads, uint32_t stack_size, size_t * out_stacks, size_t * out_total) {
+    if (n_threads == 0 || n_threads > HTP_MAX_NTHREADS || stack_size == 0) {
+        return false;
+    }
+    const size_t n_workers  = (size_t) (n_threads > 1 ? n_threads - 1 : 0);
+    size_t       raw_stacks = 0;
+    if (__builtin_mul_overflow((size_t) stack_size, n_workers, &raw_stacks)) {
+        return false;
+    }
+    if (raw_stacks > SIZE_MAX - (HEX_L2_LINE_SIZE - 1)) {
+        return false;
+    }
+    const size_t size_stacks = hex_align_up(raw_stacks, HEX_L2_LINE_SIZE);
+    const size_t size_q      = hex_align_up(sizeof(struct work_queue_s), HEX_L2_LINE_SIZE);
+    size_t       total       = 0;
+    if (__builtin_add_overflow(size_stacks, size_q, &total)) {
+        return false;
+    }
+    if (out_stacks) {
+        *out_stacks = size_stacks;
+    }
+    if (out_total) {
+        *out_total = total;
+    }
+    return true;
+}
+
+static inline void work_queue_maybe_park_excess(work_queue_t q, unsigned int need_workers) {
+    if (need_workers < q->awake_workers) {
+        if (q->low_water_streak == 0 || need_workers > q->low_water_workers) {
+            q->low_water_workers = need_workers;
+        }
+        if (++q->low_water_streak >= WORK_QUEUE_IDLE_PARK_OPS) {
+            if (q->low_water_workers < q->awake_workers) {
+                for (unsigned int w = q->low_water_workers; w < q->awake_workers; w++) {
+                    atomic_store_explicit(&q->worker_active[w], 0, memory_order_release);
+                }
+                q->awake_workers = q->low_water_workers;
+            }
+            q->low_water_streak  = 0;
+            q->low_water_workers = 0;
+        }
+    } else {
+        q->low_water_streak  = 0;
+        q->low_water_workers = 0;
+    }
+}
 
 static void work_queue_thread(void * context) {
     worker_context_t * me        = (worker_context_t *) context;
@@ -60,6 +112,9 @@ static void work_queue_thread(void * context) {
                 hex_pause();
             } else {
                 qurt_hvx_unlock();
+                if (atomic_load_explicit(&q->killed, memory_order_seq_cst)) {
+                    break;
+                }
                 qurt_futex_wait(my_active, 0);
             }
             continue;
@@ -74,15 +129,26 @@ static void work_queue_thread(void * context) {
         }
     }
 
+    qurt_hvx_unlock();
     FARF(HIGH, "work-queue: thread %u (tid %u) stopped", id, me->th.tid);
 }
 
 bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigned int n) {
+    if (!q) {
+        return false;
+    }
     if (n == 0) {
         return true;
     }
+    if (!func) {
+        FARF(ERROR, "work-queue: null work function");
+        return false;
+    }
 
     if (n == 1) {
+        if (q->awake_workers > 0) {
+            work_queue_maybe_park_excess(q, 0);
+        }
         func(&q->context[0].th, 1, 0, data);
         return true;
     }
@@ -101,13 +167,17 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
     // publish job first so newly woken workers immediately observe seqn
     atomic_store_explicit(&q->seqn, (++q->last_seqn << 8) | (uint64_t) (n & 0xffu), memory_order_release);
 
-    // wake only the additional HVX workers needed for this job
+    // wake only the additional HVX workers needed for this job, or park excess after hysteresis
     if (need_workers > q->awake_workers) {
+        q->low_water_streak  = 0;
+        q->low_water_workers = 0;
         for (unsigned int w = q->awake_workers; w < need_workers; w++) {
             atomic_store_explicit(&q->worker_active[w], 1, memory_order_release);
             qurt_futex_wake(&q->worker_active[w], 1);
         }
         q->awake_workers = need_workers;
+    } else {
+        work_queue_maybe_park_excess(q, need_workers);
     }
 
     // main thread runs job #0
@@ -121,10 +191,11 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
 }
 
 size_t work_queue_sizeof(uint32_t n_threads, uint32_t stack_size) {
-    uint32_t n_workers   = n_threads > 1 ? n_threads - 1 : 0;
-    size_t   size_stacks = hex_align_up((size_t) stack_size * n_workers, HEX_L2_LINE_SIZE);
-    size_t   size_q      = hex_align_up(sizeof(struct work_queue_s), HEX_L2_LINE_SIZE);
-    return size_stacks + size_q;
+    size_t total = 0;
+    if (!work_queue_calc_layout(n_threads, stack_size, NULL, &total)) {
+        return 0;
+    }
+    return total;
 }
 
 size_t work_queue_alignof(void) {
@@ -132,22 +203,24 @@ size_t work_queue_alignof(void) {
 }
 
 work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    if (n_threads == 0 || n_threads > HTP_MAX_NTHREADS) {
-        FARF(ERROR, "work-queue: invalid n_threads %u (max %u)", n_threads, HTP_MAX_NTHREADS);
+    size_t size_stacks = 0;
+    if (!ptr || !work_queue_calc_layout(n_threads, stack_size, &size_stacks, NULL)) {
+        FARF(ERROR, "work-queue: invalid init params (ptr=%p n_threads=%u stack_size=%u)", ptr, n_threads, stack_size);
         return NULL;
     }
 
-    uint32_t        n_workers   = n_threads > 1 ? n_threads - 1 : 0;
-    size_t          size_stacks = hex_align_up((size_t) stack_size * n_workers, HEX_L2_LINE_SIZE);
-    unsigned char * mem_blob    = (unsigned char *) ptr;
+    uint32_t        n_workers = n_threads > 1 ? n_threads - 1 : 0;
+    unsigned char * mem_blob  = (unsigned char *) ptr;
 
     work_queue_t q = (work_queue_t) (mem_blob + size_stacks);
     memset(q, 0, sizeof(struct work_queue_s));
 
-    q->n_threads     = n_threads;
-    q->n_workers     = n_workers;
-    q->last_seqn     = 0;
-    q->awake_workers = 0;
+    q->n_threads         = n_threads;
+    q->n_workers         = n_workers;
+    q->last_seqn         = 0;
+    q->awake_workers     = 0;
+    q->low_water_workers = 0;
+    q->low_water_streak  = 0;
 
     for (unsigned int i = 0; i < n_threads; i++) {
         htp_thread_init(&q->context[i].th, dma, trace);
@@ -206,22 +279,30 @@ void work_queue_free(work_queue_t q) {
         return;
     }
 
-    atomic_store_explicit(&q->killed, true, memory_order_release);
+    atomic_store_explicit(&q->killed, true, memory_order_seq_cst);
     for (unsigned int i = 0; i < q->n_workers; i++) {
-        atomic_store_explicit(&q->worker_active[i], 1, memory_order_release);
+        atomic_store_explicit(&q->worker_active[i], 1, memory_order_seq_cst);
         qurt_futex_wake(&q->worker_active[i], 1);
     }
-    q->awake_workers = q->n_workers;
+    q->awake_workers     = q->n_workers;
+    q->low_water_streak  = 0;
+    q->low_water_workers = 0;
 
     for (unsigned int i = 0; i < q->n_workers; i++) {
         if (q->thread[i]) {
             int status;
             (void) qurt_thread_join(q->thread[i], &status);
+            q->thread[i] = 0;
         }
     }
 }
 
 void work_queue_wakeup(work_queue_t q) {
+    if (!q) {
+        return;
+    }
+    q->low_water_streak  = 0;
+    q->low_water_workers = 0;
     if (q->awake_workers < q->n_workers) {
         for (unsigned int w = q->awake_workers; w < q->n_workers; w++) {
             atomic_store_explicit(&q->worker_active[w], 1, memory_order_release);
@@ -232,6 +313,11 @@ void work_queue_wakeup(work_queue_t q) {
 }
 
 void work_queue_suspend(work_queue_t q) {
+    if (!q) {
+        return;
+    }
+    q->low_water_streak  = 0;
+    q->low_water_workers = 0;
     if (q->awake_workers > 0) {
         for (unsigned int w = 0; w < q->awake_workers; w++) {
             atomic_store_explicit(&q->worker_active[w], 0, memory_order_release);
