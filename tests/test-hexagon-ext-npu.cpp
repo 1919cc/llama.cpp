@@ -3175,6 +3175,117 @@ static int test_ring_attention_kv_shard_overlap_thermal_and_aer_heal() {
     return 0;
 }
 
+static int test_vc_qos_arbiter_preemption_thermal_and_aer() {
+    htp_ext_vc_qos_config cfg;
+    cfg.soc_power_budget_w   = 2.2;
+    cfg.soc_busy_floor_w     = 0.8;
+    cfg.enpu_power_budget_w  = 4.5;
+    cfg.pcie_bw_gbps         = 13.5;
+    cfg.soc_vmem_cap_bytes   = 3400ULL * 1024ULL * 1024ULL;
+    cfg.skin_limit_c         = 42.0;
+    cfg.voice_sla_ms         = 15.0;
+    cfg.max_starvation_ticks = 3;
+
+    htp_ext_vc_qos_arbiter arb(cfg);
+
+    // 1. Concurrent admission: Async BG on SoC + LLM Interactive on eNPU
+    htp_ext_vc_job bg_job;
+    bg_job.job_id          = 1;
+    bg_job.vc              = HTP_EXT_VC_ASYNC_BG;
+    bg_job.payload_bytes   = 256ULL * 1024ULL;
+    bg_job.vmem_bytes      = 600ULL * 1024ULL * 1024ULL;
+    bg_job.est_power_w     = 0.65;
+    bg_job.est_duration_ms = 20.0;
+    bg_job.deadline_ms     = 100.0;
+    bg_job.prefer_enpu     = false;
+    auto d_bg = arb.submit_job(bg_job);
+    CHECK(d_bg.admitted);
+    CHECK(!d_bg.routed_to_enpu);
+
+    htp_ext_vc_job llm_job;
+    llm_job.job_id          = 2;
+    llm_job.vc              = HTP_EXT_VC_LLM_INTERACTIVE;
+    llm_job.payload_bytes   = 4ULL * 1024ULL * 1024ULL;
+    llm_job.vmem_bytes      = 1200ULL * 1024ULL * 1024ULL;
+    llm_job.est_power_w     = 2.0;
+    llm_job.est_duration_ms = 12.0;
+    llm_job.deadline_ms     = 40.0;
+    llm_job.prefer_enpu     = true;
+    auto d_llm = arb.submit_job(llm_job);
+    CHECK(d_llm.admitted);
+    CHECK(d_llm.routed_to_enpu);
+
+    // 2. Tight 0.8 W busy Orion envelope: Voice RT (0.55 W, <=15 ms SLA) MUST preempt Async BG (0.65 W) on SoC
+    CHECK(arb.set_thermal_and_rail(35.0, 0.8));
+    htp_ext_vc_job voice_job;
+    voice_job.job_id          = 3;
+    voice_job.vc              = HTP_EXT_VC_VOICE_RT;
+    voice_job.payload_bytes   = 64ULL * 1024ULL;
+    voice_job.vmem_bytes      = 400ULL * 1024ULL * 1024ULL;
+    voice_job.est_power_w     = 0.55;
+    voice_job.est_duration_ms = 8.5;
+    voice_job.deadline_ms     = 15.0;
+    voice_job.prefer_enpu     = false;
+    auto d_voice = arb.submit_job(voice_job);
+    CHECK(d_voice.admitted);
+    CHECK(!d_voice.routed_to_enpu);
+    CHECK(d_voice.preempted_low_vc);
+    CHECK(d_voice.preempted_vc == HTP_EXT_VC_ASYNC_BG);
+    CHECK(d_voice.sla_met);
+    CHECK(d_voice.est_latency_ms <= cfg.voice_sla_ms);
+    CHECK(arb.stats().n_preemptions == 1u);
+    CHECK(arb.stats().n_voice_sla_hits == 1u);
+    CHECK(arb.complete_vc(HTP_EXT_VC_VOICE_RT));
+    CHECK(arb.complete_vc(HTP_EXT_VC_LLM_INTERACTIVE));
+
+    // 3. Orion 42 C thermal stress (40.5 C): pause Async BG and offload Vision JEV onto eNPU
+    CHECK(arb.set_thermal_and_rail(40.5, 2.2));
+    auto d_bg_hot = arb.submit_job(bg_job);
+    CHECK(!d_bg_hot.admitted);
+    CHECK(d_bg_hot.throttled_thermal);
+
+    htp_ext_vc_job vis_job;
+    vis_job.job_id          = 4;
+    vis_job.vc              = HTP_EXT_VC_VISION_JEV;
+    vis_job.payload_bytes   = 2ULL * 1024ULL * 1024ULL;
+    vis_job.vmem_bytes      = 800ULL * 1024ULL * 1024ULL;
+    vis_job.est_power_w     = 1.6;
+    vis_job.est_duration_ms = 14.0;
+    vis_job.deadline_ms     = 33.0;
+    vis_job.prefer_enpu     = false;
+    auto d_vis_hot = arb.submit_job(vis_job);
+    CHECK(d_vis_hot.admitted);
+    CHECK(d_vis_hot.routed_to_enpu);
+    CHECK(d_vis_hot.throttled_thermal);
+
+    // 4. PCIe AER fault failover to SoC + CDSP 3.60 GiB hard ceiling enforcement
+    CHECK(arb.set_thermal_and_rail(34.0, 2.2));
+    arb.set_enpu_online(false);
+    auto d_llm_aer = arb.submit_job(llm_job);
+    CHECK(d_llm_aer.admitted);
+    CHECK(!d_llm_aer.routed_to_enpu);
+    CHECK(d_llm_aer.aer_fallback_soc);
+    CHECK(arb.stats().n_aer_failovers == 1u);
+
+    htp_ext_vc_job huge_job = llm_job;
+    huge_job.job_id     = 5;
+    huge_job.vmem_bytes = htp_ext_vc_qos_arbiter::SOC_HARD_CEILING_BYTES + 1024ULL;
+    auto d_huge = arb.submit_job(huge_job);
+    CHECK(!d_huge.admitted);
+    CHECK(arb.stats().n_vmem_rejects == 1u);
+
+    // 5. Fail-closed NaN / negative / OOB guards
+    CHECK(!arb.set_thermal_and_rail(std::numeric_limits<double>::quiet_NaN(), 2.2));
+    CHECK(!arb.set_thermal_and_rail(34.0, -1.0));
+    CHECK(!arb.complete_vc(HTP_EXT_VC_COUNT));
+    htp_ext_vc_job bad_job = voice_job;
+    bad_job.est_power_w = 0.0;
+    CHECK(!arb.submit_job(bad_job).admitted);
+    CHECK(arb.stats().n_invalid_rejects == 4u);
+    CHECK(arb.active_soc_vmem_bytes() <= cfg.soc_vmem_cap_bytes);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3222,6 +3333,7 @@ int main() {
     if (test_hierarchical_prefix_kv_pool_prefetch_thermal_and_aer() != 0) return 1;
     if (test_predictive_moe_expert_cache_prefetch_thermal_and_aer() != 0) return 1;
     if (test_ring_attention_kv_shard_overlap_thermal_and_aer_heal() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 46 SUITES PASSED\n");
+    if (test_vc_qos_arbiter_preemption_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 47 SUITES PASSED\n");
     return 0;
 }

@@ -3097,3 +3097,264 @@ htp_ext_ring_attn_plan htp_ext_ring_attn_sched::plan_ring_attention(const htp_ex
     }
     return plan;
 }
+
+// --- Phase 27: Multi-Model Concurrent PCIe/MHI Virtual-Channel QoS, Power-Rail & Preemption Arbiter ---
+
+bool htp_ext_vc_qos_arbiter::valid_cfg(const htp_ext_vc_qos_config & c) const {
+    return std::isfinite(c.soc_power_budget_w) && c.soc_power_budget_w > 0.0 &&
+           std::isfinite(c.soc_busy_floor_w) && c.soc_busy_floor_w > 0.0 &&
+           c.soc_busy_floor_w <= c.soc_power_budget_w &&
+           std::isfinite(c.enpu_power_budget_w) && c.enpu_power_budget_w > 0.0 &&
+           std::isfinite(c.pcie_bw_gbps) && c.pcie_bw_gbps > 0.0 &&
+           c.soc_vmem_cap_bytes > 0u &&
+           std::isfinite(c.skin_limit_c) && c.skin_limit_c > 20.0 &&
+           std::isfinite(c.voice_sla_ms) && c.voice_sla_ms > 0.0;
+}
+
+htp_ext_vc_qos_arbiter::htp_ext_vc_qos_arbiter(const htp_ext_vc_qos_config & cfg) {
+    cfg_ = valid_cfg(cfg) ? cfg : htp_ext_vc_qos_config{};
+    if (cfg_.soc_vmem_cap_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_vmem_cap_bytes = SOC_HARD_CEILING_BYTES;
+    }
+    reset();
+}
+
+void htp_ext_vc_qos_arbiter::reset() {
+    for (int i = 0; i < HTP_EXT_VC_COUNT; ++i) {
+        slots_[i] = vc_slot{};
+    }
+    skin_temp_c_ = 34.0;
+    enpu_online_ = true;
+    stats_       = htp_ext_vc_qos_stats{};
+}
+
+bool htp_ext_vc_qos_arbiter::set_thermal_and_rail(double skin_temp_c, double soc_power_budget_w) {
+    if (!std::isfinite(skin_temp_c) || skin_temp_c < -20.0 || skin_temp_c > 120.0 ||
+        !std::isfinite(soc_power_budget_w) || soc_power_budget_w <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    skin_temp_c_            = skin_temp_c;
+    cfg_.soc_power_budget_w = soc_power_budget_w;
+    if (cfg_.soc_busy_floor_w > cfg_.soc_power_budget_w) {
+        cfg_.soc_busy_floor_w = cfg_.soc_power_budget_w;
+    }
+    return true;
+}
+
+void htp_ext_vc_qos_arbiter::set_enpu_online(bool online) {
+    enpu_online_ = online;
+    if (!online) {
+        for (int i = 0; i < HTP_EXT_VC_COUNT; ++i) {
+            if (slots_[i].active && slots_[i].on_enpu) {
+                slots_[i] = vc_slot{};
+            }
+        }
+    }
+}
+
+double htp_ext_vc_qos_arbiter::effective_soc_budget_w() const {
+    const double warn_c = cfg_.skin_limit_c - 2.0;
+    if (skin_temp_c_ < warn_c) {
+        return cfg_.soc_power_budget_w;
+    }
+    if (skin_temp_c_ >= cfg_.skin_limit_c) {
+        return cfg_.soc_busy_floor_w;
+    }
+    const double frac = (skin_temp_c_ - warn_c) / 2.0;
+    return cfg_.soc_power_budget_w - frac * (cfg_.soc_power_budget_w - cfg_.soc_busy_floor_w);
+}
+
+double htp_ext_vc_qos_arbiter::active_soc_power_w() const {
+    double sum = 0.0;
+    for (int i = 0; i < HTP_EXT_VC_COUNT; ++i) {
+        if (slots_[i].active && !slots_[i].on_enpu) {
+            sum += slots_[i].power_w;
+        }
+    }
+    return sum;
+}
+
+double htp_ext_vc_qos_arbiter::active_enpu_power_w() const {
+    double sum = 0.0;
+    for (int i = 0; i < HTP_EXT_VC_COUNT; ++i) {
+        if (slots_[i].active && slots_[i].on_enpu) {
+            sum += slots_[i].power_w;
+        }
+    }
+    return sum;
+}
+
+uint64_t htp_ext_vc_qos_arbiter::active_soc_vmem_bytes() const {
+    uint64_t sum = 0;
+    for (int i = 0; i < HTP_EXT_VC_COUNT; ++i) {
+        if (slots_[i].active && !slots_[i].on_enpu) {
+            sum += slots_[i].vmem_bytes;
+        }
+    }
+    return sum;
+}
+
+bool htp_ext_vc_qos_arbiter::complete_vc(htp_ext_vc_id vc) {
+    const int idx = (int) vc;
+    if (idx < 0 || idx >= HTP_EXT_VC_COUNT) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    if (!slots_[idx].active) {
+        return false;
+    }
+    slots_[idx].active     = false;
+    slots_[idx].on_enpu    = false;
+    slots_[idx].power_w    = 0.0;
+    slots_[idx].bw_gbps    = 0.0;
+    slots_[idx].vmem_bytes = 0;
+    return true;
+}
+
+htp_ext_vc_decision htp_ext_vc_qos_arbiter::submit_job(const htp_ext_vc_job & job) {
+    htp_ext_vc_decision dec;
+    const int vc_idx = (int) job.vc;
+    if (vc_idx < 0 || vc_idx >= HTP_EXT_VC_COUNT ||
+        !std::isfinite(job.est_power_w) || job.est_power_w <= 0.0 ||
+        !std::isfinite(job.est_duration_ms) || job.est_duration_ms <= 0.0 ||
+        !std::isfinite(job.deadline_ms) || job.deadline_ms <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return dec;
+    }
+
+    stats_.n_submitted++;
+    const bool hot = (skin_temp_c_ >= cfg_.skin_limit_c - 2.0);
+    const double soc_budget_w = effective_soc_budget_w();
+
+    // Pause background VC3 under thermal stress to protect SoC skin limit
+    if (hot && job.vc == HTP_EXT_VC_ASYNC_BG) {
+        dec.throttled_thermal = true;
+        stats_.n_thermal_throttles++;
+        slots_[vc_idx].skipped_ticks++;
+        return dec;
+    }
+
+    // Check anti-starvation boost for interactive VC1/VC2
+    const bool starved = (job.vc == HTP_EXT_VC_LLM_INTERACTIVE || job.vc == HTP_EXT_VC_VISION_JEV) &&
+                         cfg_.max_starvation_ticks > 0u &&
+                         slots_[vc_idx].skipped_ticks >= cfg_.max_starvation_ticks;
+
+    // Select target rail: Voice RT defaults to lowest-latency SoC unless prefer_enpu;
+    // hot SoC offloads heavy VC1/VC2 onto discrete eNPU when healthy.
+    bool use_enpu = false;
+    if (enpu_online_) {
+        if (job.prefer_enpu && job.vc != HTP_EXT_VC_VOICE_RT) {
+            use_enpu = true;
+        } else if (hot && job.vc != HTP_EXT_VC_VOICE_RT) {
+            use_enpu = true;
+            dec.throttled_thermal = true;
+            stats_.n_thermal_throttles++;
+        } else if (job.prefer_enpu && job.vc == HTP_EXT_VC_VOICE_RT && job.vmem_bytes > cfg_.soc_vmem_cap_bytes) {
+            use_enpu = true;
+        }
+    } else if (job.prefer_enpu) {
+        dec.aer_fallback_soc = true;
+        stats_.n_aer_failovers++;
+    }
+
+    // Enforce CDSP 3.60 GiB hard ceiling on SoC execution
+    if (!use_enpu && job.vmem_bytes > cfg_.soc_vmem_cap_bytes) {
+        if (enpu_online_) {
+            use_enpu = true;
+        } else {
+            stats_.n_vmem_rejects++;
+            slots_[vc_idx].skipped_ticks++;
+            return dec;
+        }
+    }
+
+    auto rail_fits = [&](bool on_enpu) -> bool {
+        if (on_enpu) {
+            const double avail_w = cfg_.enpu_power_budget_w - active_enpu_power_w() +
+                                   (slots_[vc_idx].active && slots_[vc_idx].on_enpu ? slots_[vc_idx].power_w : 0.0);
+            return job.est_power_w <= avail_w + 1e-9;
+        }
+        const double avail_w = soc_budget_w - active_soc_power_w() +
+                               (slots_[vc_idx].active && !slots_[vc_idx].on_enpu ? slots_[vc_idx].power_w : 0.0);
+        const uint64_t used_vmem = active_soc_vmem_bytes() -
+                                   (slots_[vc_idx].active && !slots_[vc_idx].on_enpu ? slots_[vc_idx].vmem_bytes : 0u);
+        return (job.est_power_w <= avail_w + 1e-9) &&
+               (used_vmem + job.vmem_bytes <= cfg_.soc_vmem_cap_bytes);
+    };
+
+    // Preempt strictly lower-priority VCs (highest index first) if needed to admit higher-priority or starved job
+    if (!rail_fits(use_enpu)) {
+        const int min_victim = starved ? (vc_idx + 1) : (vc_idx + 1);
+        for (int v = HTP_EXT_VC_COUNT - 1; v >= min_victim && !rail_fits(use_enpu); --v) {
+            if (slots_[v].active && slots_[v].on_enpu == use_enpu) {
+                slots_[v].active     = false;
+                slots_[v].power_w    = 0.0;
+                slots_[v].bw_gbps    = 0.0;
+                slots_[v].vmem_bytes = 0;
+                dec.preempted_low_vc = true;
+                dec.preempted_vc     = (htp_ext_vc_id) v;
+                stats_.n_preemptions++;
+            }
+        }
+    }
+
+    // If SoC still doesn't fit and eNPU is online, spill to eNPU (except when Voice RT already failed)
+    if (!rail_fits(use_enpu) && !use_enpu && enpu_online_ && rail_fits(true)) {
+        use_enpu = true;
+    }
+
+    if (!rail_fits(use_enpu)) {
+        if (job.vc == HTP_EXT_VC_VOICE_RT) {
+            stats_.n_voice_sla_misses++;
+        }
+        slots_[vc_idx].skipped_ticks++;
+        return dec;
+    }
+
+    // Allocate PCIe/MHI bandwidth proportional to VC priority weight (VC0=50%, VC1=25%, VC2=15%, VC3=10%)
+    static const double k_vc_bw_share[HTP_EXT_VC_COUNT] = { 0.50, 0.25, 0.15, 0.10 };
+    double alloc_bw = use_enpu ? (cfg_.pcie_bw_gbps * k_vc_bw_share[vc_idx]) : cfg_.pcie_bw_gbps;
+    if (use_enpu && job.vc == HTP_EXT_VC_VOICE_RT) {
+        alloc_bw = cfg_.pcie_bw_gbps * 0.70;
+    }
+    if (alloc_bw < 0.5) {
+        alloc_bw = 0.5;
+    }
+
+    const double xfer_ms = use_enpu
+        ? (((double) job.payload_bytes / (alloc_bw * 1e9)) * 1e3 + 0.04)
+        : 0.0;
+    const double total_ms = job.est_duration_ms + xfer_ms;
+    const double link_mj  = use_enpu ? ((double) job.payload_bytes * 42.0 * 1e-9) : 0.0;
+    const double exec_mj  = job.est_power_w * job.est_duration_ms;
+    const double sla_lim  = (job.vc == HTP_EXT_VC_VOICE_RT) ? std::min(job.deadline_ms, cfg_.voice_sla_ms) : job.deadline_ms;
+
+    slots_[vc_idx].active        = true;
+    slots_[vc_idx].on_enpu       = use_enpu;
+    slots_[vc_idx].power_w       = job.est_power_w;
+    slots_[vc_idx].bw_gbps       = use_enpu ? alloc_bw : 0.0;
+    slots_[vc_idx].vmem_bytes    = use_enpu ? 0u : job.vmem_bytes;
+    slots_[vc_idx].skipped_ticks = 0u;
+
+    dec.admitted          = true;
+    dec.routed_to_enpu    = use_enpu;
+    dec.allocated_bw_gbps = alloc_bw;
+    dec.est_latency_ms    = total_ms;
+    dec.est_energy_mj     = exec_mj + link_mj;
+    dec.sla_met           = (total_ms <= sla_lim);
+
+    stats_.n_admitted++;
+    stats_.total_energy_mj += dec.est_energy_mj;
+    if (starved) {
+        stats_.n_starvation_boosts++;
+    }
+    if (job.vc == HTP_EXT_VC_VOICE_RT) {
+        if (dec.sla_met) {
+            stats_.n_voice_sla_hits++;
+        } else {
+            stats_.n_voice_sla_misses++;
+        }
+    }
+    return dec;
+}

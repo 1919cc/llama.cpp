@@ -1133,3 +1133,99 @@ private:
     bool                     any_faulted_ = false;
     htp_ext_ring_attn_stats  stats_;
 };
+
+// Phase 27: Multi-Model Concurrent PCIe/MHI Virtual-Channel QoS, Power-Rail & Preemption Arbiter
+// Arbitrates Voice RT (VC0), LLM Interactive (VC1), Vision/VideoJEV (VC2), and Async BG (VC3)
+// across SoC SM8975 (<= 3.60 GiB CDSP) and discrete PCIe/MHI eNPU under Orion power/thermal budgets.
+enum htp_ext_vc_id {
+    HTP_EXT_VC_VOICE_RT        = 0,
+    HTP_EXT_VC_LLM_INTERACTIVE = 1,
+    HTP_EXT_VC_VISION_JEV      = 2,
+    HTP_EXT_VC_ASYNC_BG        = 3,
+    HTP_EXT_VC_COUNT           = 4,
+};
+
+struct htp_ext_vc_qos_config {
+    double   soc_power_budget_w   = 2.2;
+    double   soc_busy_floor_w     = 0.8;
+    double   enpu_power_budget_w  = 4.5;
+    double   pcie_bw_gbps         = 13.5;
+    uint64_t soc_vmem_cap_bytes   = 3400ULL * 1024ULL * 1024ULL;
+    double   skin_limit_c         = 42.0;
+    double   voice_sla_ms         = 15.0;
+    uint32_t max_starvation_ticks = 4;
+};
+
+struct htp_ext_vc_job {
+    uint64_t      job_id          = 0;
+    htp_ext_vc_id vc              = HTP_EXT_VC_LLM_INTERACTIVE;
+    uint64_t      payload_bytes   = 0;
+    uint64_t      vmem_bytes      = 0;
+    double        est_power_w     = 0.5;
+    double        est_duration_ms = 5.0;
+    double        deadline_ms     = 50.0;
+    bool          prefer_enpu     = true;
+};
+
+struct htp_ext_vc_decision {
+    bool          admitted          = false;
+    bool          preempted_low_vc  = false;
+    bool          routed_to_enpu    = false;
+    bool          aer_fallback_soc  = false;
+    bool          throttled_thermal = false;
+    bool          sla_met           = false;
+    htp_ext_vc_id preempted_vc      = HTP_EXT_VC_ASYNC_BG;
+    double        allocated_bw_gbps = 0.0;
+    double        est_latency_ms    = 0.0;
+    double        est_energy_mj     = 0.0;
+};
+
+struct htp_ext_vc_qos_stats {
+    uint64_t n_submitted           = 0;
+    uint64_t n_admitted            = 0;
+    uint64_t n_preemptions         = 0;
+    uint64_t n_voice_sla_hits      = 0;
+    uint64_t n_voice_sla_misses    = 0;
+    uint64_t n_thermal_throttles   = 0;
+    uint64_t n_aer_failovers       = 0;
+    uint64_t n_starvation_boosts   = 0;
+    uint64_t n_vmem_rejects        = 0;
+    uint64_t n_invalid_rejects     = 0;
+    double   total_energy_mj       = 0.0;
+};
+
+class htp_ext_vc_qos_arbiter {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+
+    explicit htp_ext_vc_qos_arbiter(const htp_ext_vc_qos_config & cfg = htp_ext_vc_qos_config{});
+
+    bool                 set_thermal_and_rail(double skin_temp_c, double soc_power_budget_w);
+    void                 set_enpu_online(bool online);
+    htp_ext_vc_decision  submit_job(const htp_ext_vc_job & job);
+    bool                 complete_vc(htp_ext_vc_id vc);
+    double               active_soc_power_w() const;
+    double               active_enpu_power_w() const;
+    uint64_t             active_soc_vmem_bytes() const;
+    const htp_ext_vc_qos_stats & stats() const { return stats_; }
+    void                 reset();
+
+private:
+    struct vc_slot {
+        bool     active        = false;
+        bool     on_enpu       = false;
+        double   power_w       = 0.0;
+        double   bw_gbps       = 0.0;
+        uint64_t vmem_bytes    = 0;
+        uint32_t skipped_ticks = 0;
+    };
+
+    bool   valid_cfg(const htp_ext_vc_qos_config & c) const;
+    double effective_soc_budget_w() const;
+
+    htp_ext_vc_qos_config cfg_;
+    vc_slot               slots_[HTP_EXT_VC_COUNT];
+    double                skin_temp_c_ = 34.0;
+    bool                  enpu_online_ = true;
+    htp_ext_vc_qos_stats  stats_;
+};
