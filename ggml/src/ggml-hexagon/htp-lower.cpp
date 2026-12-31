@@ -5,26 +5,77 @@
 #include "htp-opnode.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
+static inline bool htp_mul_size_checked(size_t a, size_t b, size_t * out) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+}
+
+static inline bool htp_mul_i64_checked(int64_t a, int64_t b, int64_t * out) {
+    if (a <= 0 || b <= 0) {
+        return false;
+    }
+    if (a > std::numeric_limits<int64_t>::max() / b) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+}
+
+static inline bool htp_prod3_i64_checked(int64_t a, int64_t b, int64_t c, int64_t * out) {
+    int64_t ab = 0;
+    return htp_mul_i64_checked(a, b, &ab) && htp_mul_i64_checked(ab, c, out);
+}
+
 bool htp_rows_stride(const int64_t * ne, const size_t * nb, size_t * stride) {
+    if (!ne || !nb || !stride) {
+        return false;
+    }
     size_t s = 0, next = 0;
     for (int i = 1; i < GGML_MAX_DIMS; i++) {
+        if (ne[i] <= 0) {
+            return false;
+        }
         if (ne[i] == 1) continue;
-        if (s == 0) { s = nb[i]; next = s * ne[i]; continue; }
+        if (s == 0) {
+            s = nb[i];
+            if (!htp_mul_size_checked(s, (size_t) ne[i], &next)) {
+                return false;
+            }
+            continue;
+        }
         if (nb[i] != next) return false;
-        next *= ne[i];
+        if (!htp_mul_size_checked(next, (size_t) ne[i], &next)) {
+            return false;
+        }
     }
     *stride = s ? s : nb[1];
     return true;
 }
 
 bool htp_matmul_can_collapse(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * dst) {
+    if (!src0 || !src1 || !dst) {
+        return false;
+    }
+    int64_t src1_b = 0;
+    int64_t src1_r = 0;
+    int64_t dst_r  = 0;
+    if (!htp_mul_i64_checked(src1->ne[2], src1->ne[3], &src1_b) ||
+        !htp_mul_i64_checked(src1->ne[1], src1_b, &src1_r) ||
+        !htp_prod3_i64_checked(dst->ne[1], dst->ne[2], dst->ne[3], &dst_r)) {
+        return false;
+    }
     size_t s1, sd;
     return (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_ADD ||
             dst->op == GGML_OP_GLU || dst->op == GGML_OP_MUL) &&
-           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] * src1->ne[3] > 1 &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src1_b > 1 &&
            src1->nb[0] == ggml_type_size(src1->type) && htp_rows_stride(src1->ne, src1->nb, &s1) &&
            dst->nb[0] == ggml_type_size(dst->type) && htp_rows_stride(dst->ne, dst->nb, &sd);
 }
@@ -35,10 +86,13 @@ bool htp_matmul_add_can_collapse(
     const struct ggml_tensor * src2,
     const struct ggml_tensor * dst
 ) {
-    if (!htp_matmul_can_collapse(src0, src1, dst)) {
+    if (!src2 || !htp_matmul_can_collapse(src0, src1, dst)) {
         return false;
     }
-    const int64_t src2_nrows = src2->ne[1] * src2->ne[2] * src2->ne[3];
+    int64_t src2_nrows = 0;
+    if (!htp_prod3_i64_checked(src2->ne[1], src2->ne[2], src2->ne[3], &src2_nrows)) {
+        return false;
+    }
     if (src2_nrows == 1) {
         return true;
     }
@@ -49,14 +103,25 @@ bool htp_matmul_add_can_collapse(
 }
 
 ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t) {
+    if (!t) {
+        return ggml_tensor{};
+    }
     size_t stride = 0;
-    htp_rows_stride(t->ne, t->nb, &stride);
+    int64_t nrows = 0;
+    if (!htp_rows_stride(t->ne, t->nb, &stride) ||
+        !htp_prod3_i64_checked(t->ne[1], t->ne[2], t->ne[3], &nrows)) {
+        return *t;
+    }
+    size_t nb2 = 0;
+    if (!htp_mul_size_checked(stride, (size_t) nrows, &nb2)) {
+        return *t;
+    }
     ggml_tensor c = *t;
-    c.ne[1] = t->ne[1] * t->ne[2] * t->ne[3];
+    c.ne[1] = nrows;
     c.ne[2] = 1;
     c.ne[3] = 1;
     c.nb[1] = stride;
-    c.nb[2] = c.nb[1] * c.ne[1];
+    c.nb[2] = nb2;
     c.nb[3] = c.nb[2];
     return c;
 }
@@ -170,6 +235,9 @@ bool htp_dsv4_hc_pre_can_collapse(
     const struct ggml_tensor * weights,
     const struct ggml_tensor * dst
 ) {
+    if (!x || !weights || !dst) {
+        return false;
+    }
     const auto is_valid_type = [](const ggml_tensor * t) {
         return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && t->nb[0] == ggml_type_size(t->type);
     };
@@ -181,11 +249,15 @@ bool htp_dsv4_hc_pre_can_collapse(
     }
 
     const bool gated = ggml_get_op_params_i32(dst, 1) != 0;
-    const int64_t x_tokens = x->ne[2] * x->ne[3];
-    const int64_t d_tokens = dst->ne[1] * dst->ne[2] * dst->ne[3];
-    const int64_t w_tokens = gated ? (weights->ne[2] * weights->ne[3]) : (weights->ne[1] * weights->ne[2] * weights->ne[3]);
-
-    if (x_tokens != d_tokens || x_tokens != w_tokens) {
+    int64_t x_tokens = 0, d_tokens = 0, w_tokens = 0;
+    if (!htp_mul_i64_checked(x->ne[2], x->ne[3], &x_tokens) ||
+        !htp_prod3_i64_checked(dst->ne[1], dst->ne[2], dst->ne[3], &d_tokens)) {
+        return false;
+    }
+    const bool w_ok = gated
+        ? htp_mul_i64_checked(weights->ne[2], weights->ne[3], &w_tokens)
+        : htp_prod3_i64_checked(weights->ne[1], weights->ne[2], weights->ne[3], &w_tokens);
+    if (!w_ok || x_tokens != d_tokens || x_tokens != w_tokens) {
         return false;
     }
 
@@ -217,7 +289,13 @@ void htp_dsv4_hc_pre_collapse_tensors(
     struct ggml_tensor * w_c,
     struct ggml_tensor * d_c
 ) {
-    const int64_t n_tokens = x->ne[2] * x->ne[3];
+    if (!x || !weights || !dst || !x_c || !w_c || !d_c) {
+        return;
+    }
+    int64_t n_tokens = 0;
+    if (!htp_mul_i64_checked(x->ne[2], x->ne[3], &n_tokens)) {
+        return;
+    }
     const bool gated = ggml_get_op_params_i32(dst, 1) != 0;
 
     *x_c = *x;
@@ -253,6 +331,9 @@ bool htp_dsv4_hc_post_can_collapse(
     const struct ggml_tensor * comb,
     const struct ggml_tensor * dst
 ) {
+    if (!x || !residual || !post || !dst) {
+        return false;
+    }
     const auto is_valid_type = [](const ggml_tensor * t) {
         return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && t->nb[0] == ggml_type_size(t->type);
     };
@@ -269,15 +350,21 @@ bool htp_dsv4_hc_post_can_collapse(
         return false;
     }
 
-    const int64_t x_tokens = x->ne[1] * x->ne[2] * x->ne[3];
-    const int64_t r_tokens = residual->ne[2] * residual->ne[3];
-    const int64_t p_tokens = post->ne[1] * post->ne[2] * post->ne[3];
-    const int64_t d_tokens = dst->ne[2] * dst->ne[3];
+    int64_t x_tokens = 0, r_tokens = 0, p_tokens = 0, d_tokens = 0;
+    if (!htp_prod3_i64_checked(x->ne[1], x->ne[2], x->ne[3], &x_tokens) ||
+        !htp_mul_i64_checked(residual->ne[2], residual->ne[3], &r_tokens) ||
+        !htp_prod3_i64_checked(post->ne[1], post->ne[2], post->ne[3], &p_tokens) ||
+        !htp_mul_i64_checked(dst->ne[2], dst->ne[3], &d_tokens)) {
+        return false;
+    }
     if (x_tokens != r_tokens || x_tokens != p_tokens || x_tokens != d_tokens) {
         return false;
     }
-    if (comb && (comb->ne[2] * comb->ne[3] != x_tokens)) {
-        return false;
+    if (comb) {
+        int64_t c_tokens = 0;
+        if (!htp_mul_i64_checked(comb->ne[2], comb->ne[3], &c_tokens) || c_tokens != x_tokens) {
+            return false;
+        }
     }
 
     if (x->ne[2] == 1 && x->ne[3] == 1 &&
@@ -314,7 +401,13 @@ void htp_dsv4_hc_post_collapse_tensors(
     struct ggml_tensor * c_c,
     struct ggml_tensor * d_c
 ) {
-    const int64_t n_tokens = x->ne[1] * x->ne[2] * x->ne[3];
+    if (!x || !residual || !post || !dst || !x_c || !r_c || !p_c || !d_c) {
+        return;
+    }
+    int64_t n_tokens = 0;
+    if (!htp_prod3_i64_checked(x->ne[1], x->ne[2], x->ne[3], &n_tokens)) {
+        return;
+    }
 
     *x_c = *x;
     x_c->ne[1] = n_tokens;
@@ -355,7 +448,11 @@ static bool htp_lightning_indexer_can_collapse_stream(
     const struct ggml_tensor * m,
     const struct ggml_tensor * dst
 ) {
-    if (q->ne[3] <= 1 || k->ne[3] != 1) {
+    if (!q || !k || !w || !m || !dst) {
+        return false;
+    }
+    int64_t q_tokens = 0;
+    if (q->ne[3] <= 1 || k->ne[3] != 1 || !htp_mul_i64_checked(q->ne[2], q->ne[3], &q_tokens)) {
         return false;
     }
     const bool q_ok   = (q->nb[3] == (size_t) q->ne[2] * q->nb[2]);
@@ -363,10 +460,10 @@ static bool htp_lightning_indexer_can_collapse_stream(
                          dst->nb[3] == (size_t) dst->ne[1] * dst->nb[1]);
     const bool w_ok   = (w->ne[3] == q->ne[3] && w->ne[2] == 1 && w->ne[1] == q->ne[2] &&
                          w->nb[3] == (size_t) w->ne[1] * w->nb[1]) ||
-                        (w->ne[3] == 1 && w->ne[1] == q->ne[2] * q->ne[3]);
+                        (w->ne[3] == 1 && w->ne[1] == q_tokens);
     const bool m_ok   = (m->ne[3] == q->ne[3] && m->ne[2] == 1 && m->ne[1] == q->ne[2] &&
                          m->nb[3] == (size_t) m->ne[1] * m->nb[1]) ||
-                        (m->ne[3] == 1 && m->ne[1] == q->ne[2] * q->ne[3]);
+                        (m->ne[3] == 1 && m->ne[1] == q_tokens);
     return q_ok && dst_ok && w_ok && m_ok;
 }
 
@@ -377,6 +474,9 @@ bool htp_lightning_indexer_can_collapse(
     const struct ggml_tensor * m,
     const struct ggml_tensor * dst
 ) {
+    if (!q || !k || !w || !m || !dst) {
+        return false;
+    }
     const bool can_collapse_k = (k->ne[1] > 1 && k->ne[2] == 1);
     return can_collapse_k || htp_lightning_indexer_can_collapse_stream(q, k, w, m, dst);
 }
@@ -393,6 +493,9 @@ void htp_lightning_indexer_collapse_tensors(
     struct ggml_tensor * m_c,
     struct ggml_tensor * dst_c
 ) {
+    if (!q || !k || !w || !m || !dst || !q_c || !k_c || !w_c || !m_c || !dst_c) {
+        return;
+    }
     *q_c   = *q;
     *k_c   = *k;
     *w_c   = *w;
@@ -454,6 +557,9 @@ static void htp_collapse_opnode_tensors(
     };
 
     if (htp_op_is_unary(node.opcode) && htp_unary_is_elementwise(node.opcode)) {
+        if (n_in < 1 || n_out < 1 || !node.inputs[0] || !node.outputs[0]) {
+            return;
+        }
         struct ggml_tensor * tensors[2] = { &in_mat[0], &out_mat[0] };
         if (ggml_are_same_shape(&in_mat[0], &out_mat[0]) && collapse_elemwise(tensors, 2)) {
             in_dirty[0]  = true;
@@ -462,6 +568,9 @@ static void htp_collapse_opnode_tensors(
         return;
     }
     if (htp_op_is_glu(node.opcode)) {
+        if (n_in < 2 || n_out < 1 || !node.inputs[0] || !node.inputs[1] || !node.outputs[0]) {
+            return;
+        }
         struct ggml_tensor * tensors[3] = { &in_mat[0], &in_mat[1], &out_mat[0] };
         if (ggml_are_same_shape(&in_mat[0], &out_mat[0]) &&
             ggml_are_same_shape(&in_mat[1], &out_mat[0]) &&
@@ -473,10 +582,20 @@ static void htp_collapse_opnode_tensors(
         return;
     }
 
+    auto valid_g_idx = [&](size_t g_idx) -> bool {
+        return g_idx == 0 || (g_idx < n_in && node.inputs[g_idx] != nullptr);
+    };
+
     switch (node.opcode) {
         case HTP_OP_MUL_MAT: {
+            if (n_in < 2 || n_out < 1 || !node.inputs[0] || !node.inputs[1] || !node.outputs[0]) {
+                break;
+            }
             const auto * kp = node.kparams<htp_mm_kernel_params>();
             const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
+            if (!valid_g_idx(g_idx)) {
+                break;
+            }
             if (htp_matmul_can_collapse(&in_mat[0], &in_mat[1], &out_mat[0]) &&
                 (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[1]    = htp_tensor_collapse_rows(&in_mat[1]);
@@ -491,15 +610,22 @@ static void htp_collapse_opnode_tensors(
             break;
         }
         case HTP_OP_MUL_MAT_ADD: {
+            if (n_in < 3 || n_out < 1 || !node.inputs[0] || !node.inputs[1] || !node.inputs[2] || !node.outputs[0]) {
+                break;
+            }
             const auto * kp = node.kparams<htp_mm_kernel_params>();
             const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
+            if (!valid_g_idx(g_idx)) {
+                break;
+            }
             if (htp_matmul_add_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], &out_mat[0]) &&
                 (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[1]    = htp_tensor_collapse_rows(&in_mat[1]);
                 out_mat[0]   = htp_tensor_collapse_rows(&out_mat[0]);
                 in_dirty[1]  = true;
                 out_dirty[0] = true;
-                if (in_mat[2].ne[1] * in_mat[2].ne[2] * in_mat[2].ne[3] > 1) {
+                int64_t in2_nrows = 0;
+                if (htp_prod3_i64_checked(in_mat[2].ne[1], in_mat[2].ne[2], in_mat[2].ne[3], &in2_nrows) && in2_nrows > 1) {
                     in_mat[2]   = htp_tensor_collapse_rows(&in_mat[2]);
                     in_dirty[2] = true;
                 }
@@ -511,12 +637,18 @@ static void htp_collapse_opnode_tensors(
             break;
         }
         case HTP_OP_MUL_MAT_NX: {
+            const size_t n_w = n_out;
+            if (n_w == 0 || n_w >= n_in || !node.inputs[n_w]) {
+                break;
+            }
             const auto * kp = node.kparams<htp_mm_kernel_params>();
             const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
-            const size_t n_w = n_out;
+            if (!valid_g_idx(g_idx)) {
+                break;
+            }
             bool can_collapse = !g_idx || ggml_is_contiguous_2(&in_mat[g_idx]);
             for (size_t i = 0; i < n_w && can_collapse; ++i) {
-                if (!htp_matmul_can_collapse(&in_mat[i], &in_mat[n_w], &out_mat[i])) {
+                if (!node.inputs[i] || !node.outputs[i] || !htp_matmul_can_collapse(&in_mat[i], &in_mat[n_w], &out_mat[i])) {
                     can_collapse = false;
                     break;
                 }
@@ -536,8 +668,14 @@ static void htp_collapse_opnode_tensors(
             break;
         }
         case HTP_OP_MUL_MAT_NX_GLU: {
+            if (n_in < 3 || n_out < 1 || !node.inputs[0] || !node.inputs[1] || !node.inputs[2] || !node.outputs[0]) {
+                break;
+            }
             const auto * kp = node.kparams<htp_mm_kernel_params>();
             const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
+            if (!valid_g_idx(g_idx)) {
+                break;
+            }
             if (htp_matmul_can_collapse(&in_mat[0], &in_mat[2], &out_mat[0]) &&
                 htp_matmul_can_collapse(&in_mat[1], &in_mat[2], &out_mat[0]) &&
                 (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
@@ -553,22 +691,28 @@ static void htp_collapse_opnode_tensors(
             break;
         }
         case HTP_OP_UPSCALE:
-            if ((in_mat[0].ne[3] > 1 || out_mat[0].ne[3] > 1) &&
+            if (n_in >= 1 && n_out >= 1 && node.inputs[0] && node.outputs[0] &&
+                (in_mat[0].ne[3] > 1 || out_mat[0].ne[3] > 1) &&
+                in_mat[0].ne[2] > 0 && in_mat[0].ne[3] > 0 &&
                 in_mat[0].ne[2] == out_mat[0].ne[2] && in_mat[0].ne[3] == out_mat[0].ne[3] &&
                 in_mat[0].nb[3] == (size_t) in_mat[0].ne[2] * in_mat[0].nb[2] &&
                 out_mat[0].nb[3] == (size_t) out_mat[0].ne[2] * out_mat[0].nb[2]) {
-                in_mat[0].ne[2]  *= in_mat[0].ne[3];
-                in_mat[0].ne[3]   = 1;
-                in_mat[0].nb[3]   = (size_t) in_mat[0].ne[2] * in_mat[0].nb[2];
-                out_mat[0].ne[2] *= out_mat[0].ne[3];
-                out_mat[0].ne[3]  = 1;
-                out_mat[0].nb[3]  = (size_t) out_mat[0].ne[2] * out_mat[0].nb[2];
-                in_dirty[0]       = true;
-                out_dirty[0]      = true;
+                int64_t ne2_c = 0;
+                if (htp_mul_i64_checked(in_mat[0].ne[2], in_mat[0].ne[3], &ne2_c)) {
+                    in_mat[0].ne[2]  = ne2_c;
+                    in_mat[0].ne[3]  = 1;
+                    in_mat[0].nb[3]  = (size_t) in_mat[0].ne[2] * in_mat[0].nb[2];
+                    out_mat[0].ne[2] = ne2_c;
+                    out_mat[0].ne[3] = 1;
+                    out_mat[0].nb[3] = (size_t) out_mat[0].ne[2] * out_mat[0].nb[2];
+                    in_dirty[0]      = true;
+                    out_dirty[0]     = true;
+                }
             }
             break;
         case HTP_OP_DSV4_HC_PRE:
-            if (htp_dsv4_hc_pre_can_collapse(&in_mat[0], &in_mat[1], &out_mat[0])) {
+            if (n_in >= 2 && n_out >= 1 && node.inputs[0] && node.inputs[1] && node.outputs[0] &&
+                htp_dsv4_hc_pre_can_collapse(&in_mat[0], &in_mat[1], &out_mat[0])) {
                 struct ggml_tensor x_c, w_c, d_c;
                 htp_dsv4_hc_pre_collapse_tensors(&in_mat[0], &in_mat[1], &out_mat[0], &x_c, &w_c, &d_c);
                 in_mat[0]    = x_c;
@@ -580,6 +724,9 @@ static void htp_collapse_opnode_tensors(
             }
             break;
         case HTP_OP_DSV4_HC_POST: {
+            if (n_in < 3 || n_out < 1 || !node.inputs[0] || !node.inputs[1] || !node.inputs[2] || !node.outputs[0]) {
+                break;
+            }
             const struct ggml_tensor * comb = (n_in > 3 && node.inputs[3]) ? &in_mat[3] : nullptr;
             if (htp_dsv4_hc_post_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], comb, &out_mat[0])) {
                 struct ggml_tensor x_c, r_c, p_c, c_c, d_c;
@@ -601,7 +748,9 @@ static void htp_collapse_opnode_tensors(
             break;
         }
         case HTP_OP_LIGHTNING_INDEXER:
-            if (htp_lightning_indexer_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], &in_mat[3], &out_mat[0])) {
+            if (n_in >= 4 && n_out >= 1 &&
+                node.inputs[0] && node.inputs[1] && node.inputs[2] && node.inputs[3] && node.outputs[0] &&
+                htp_lightning_indexer_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], &in_mat[3], &out_mat[0])) {
                 struct ggml_tensor q_c, k_c, w_c, m_c, d_c;
                 htp_lightning_indexer_collapse_tensors(&in_mat[0], &in_mat[1], &in_mat[2], &in_mat[3], &out_mat[0],
                                                        &q_c, &k_c, &w_c, &m_c, &d_c);
@@ -642,6 +791,9 @@ static bool htp_op_may_collapse(uint32_t opcode) {
 }
 
 void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & node, struct ggml_tensor * scratch) {
+    if (!sess) {
+        return;
+    }
     const size_t n_in  = node.inputs.size();
     const size_t n_out = node.outputs.size();
 
@@ -654,7 +806,7 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
     }
     if (!any_f16) {
         for (size_t i = 0; i < n_out; ++i) {
-            if (htp_tensor_is_stored_f16(node.outputs[i])) {
+            if (node.outputs[i] && htp_tensor_is_stored_f16(node.outputs[i])) {
                 any_f16 = true;
                 break;
             }
@@ -686,7 +838,7 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
             }
         }
         for (size_t j = 0; j < n_out; ++j) {
-            if (!htp_tensor_is_stored_f16(node.outputs[j])) {
+            if (!node.outputs[j] || !htp_tensor_is_stored_f16(node.outputs[j])) {
                 continue;
             }
             const ggml_tensor * reused = nullptr;
@@ -715,8 +867,10 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
         }
     }
     for (size_t i = 0; i < n_out; ++i) {
-        out_dirty[i] = htp_tensor_is_stored_f16(node.outputs[i]);
-        out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
+        if (node.outputs[i]) {
+            out_dirty[i] = htp_tensor_is_stored_f16(node.outputs[i]);
+            out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
+        }
     }
 
     htp_collapse_opnode_tensors(n_hvx, node, in_mat, out_mat, in_dirty, out_dirty);
@@ -790,7 +944,7 @@ static bool htp_lower_safe_class(
     int total_internal_uses = 0;
     for (int link = class_head; link >= 0; link = class_links[link].next) {
         const ggml_tensor * tensor = class_links[link].tensor;
-        if (tensor->type != GGML_TYPE_F32) {
+        if (!tensor || !root || !tensor->data || !root->data || tensor->type != GGML_TYPE_F32) {
             return false;
         }
         if (tensor != root && !htp_lower_is_view(tensor)) {
@@ -829,6 +983,9 @@ static bool htp_lower_inplace_types_ok(const htp_opnode & node) {
             continue;
         }
         for (const ggml_tensor * out : node.outputs) {
+            if (!out) {
+                continue;
+            }
             const ggml_type out_type = htp_effective_type(out);
             if (out_type != GGML_TYPE_F32 && out_type != GGML_TYPE_F16) {
                 continue;
@@ -918,7 +1075,8 @@ static bool htp_lower_is_seed_owner(const htp_opnode & owner, const ggml_tensor 
             return !is_state;
         }
         case HTP_OP_GET_ROWS:
-            return owner.inputs[0]->type != GGML_TYPE_F32 || ggml_hexagon_tensor_is_tiled(owner.inputs[0]);
+            return !owner.inputs.empty() && owner.inputs[0] &&
+                   (owner.inputs[0]->type != GGML_TYPE_F32 || ggml_hexagon_tensor_is_tiled(owner.inputs[0]));
         default:
             return false;
     }
@@ -1026,7 +1184,7 @@ struct htp_lower_ctx {
     }
 
     bool safe_gdn_output(const htp_opnode & owner, uint32_t rid, const ggml_tensor * root) const {
-        if (owner.outputs.size() != 2 || root != owner.outputs[0]) {
+        if (owner.outputs.size() != 2 || root != owner.outputs[0] || owner.inputs.size() <= 2 || !owner.inputs[2]) {
             return false;
         }
         int ulink = user_head[rid];
@@ -1034,7 +1192,13 @@ struct htp_lower_ctx {
             return false;
         }
         const ggml_tensor * v = owner.inputs[2];
-        const size_t tail_off = (size_t) v->ne[0] * v->ne[1] * v->ne[2] * v->ne[3] * sizeof(float);
+        int64_t ne012 = 0, ne_all = 0;
+        size_t tail_off = 0;
+        if (!htp_prod3_i64_checked(v->ne[0], v->ne[1], v->ne[2], &ne012) ||
+            !htp_mul_i64_checked(ne012, v->ne[3], &ne_all) ||
+            !htp_mul_size_checked((size_t) ne_all, sizeof(float), &tail_off)) {
+            return false;
+        }
         bool has_consumer = false;
         for (; ulink >= 0; ulink = user_links[ulink].next) {
             for (const ggml_tensor * input : nodes[user_links[ulink].node_idx].inputs) {
@@ -1085,8 +1249,14 @@ struct htp_lower_ctx {
 };
 
 void htp_lower_reset_graph(const struct ggml_cgraph * graph) {
+    if (!graph || graph->n_nodes < 0) {
+        return;
+    }
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * node = graph->nodes[i];
+        if (!node) {
+            continue;
+        }
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             ggml_hexagon_tensor_clear_lowered(node->src[j]);
         }
@@ -1145,6 +1315,9 @@ void htp_unpack_tensor_lowered_f16(void * dst, const struct ggml_tensor * t, siz
 }
 
 void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<htp_opnode> & nodes) {
+    if (!sess || !graph || graph->n_nodes < 0) {
+        return;
+    }
     if (opt_oplower <= 0) {
         for (htp_opnode & node : nodes) {
             htp_lower_opnode(sess, node);
@@ -1186,6 +1359,9 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
 
     for (int i = 0; i < graph->n_nodes; ++i) {
         const ggml_tensor * tensor = graph->nodes[i];
+        if (!tensor) {
+            continue;
+        }
         const uint32_t tid = register_tensor(tensor);
         tinfos[tid].node_idx = i;
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
@@ -1222,6 +1398,9 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
             add_user(inp);
         }
         for (const ggml_tensor * out : node.outputs) {
+            if (!out) {
+                continue;
+            }
             if (!out->view_src) {
                 const int rid = ctx.root_map.find(out);
                 if (rid >= 0 && ctx.owner_idx[rid] < 0) {
@@ -1487,7 +1666,7 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
                 }
                 solved = false;
                 for (const ggml_tensor * out : tnode->outputs) {
-                    const int out_rid = ctx.root_map.find(htp_tensor_root(out));
+                    const int out_rid = out ? ctx.root_map.find(htp_tensor_root(out)) : -1;
                     if (ctx.can_lower_rid(out_rid) && apply_root((uint32_t) out_rid)) {
                         expanded = true;
                     }
