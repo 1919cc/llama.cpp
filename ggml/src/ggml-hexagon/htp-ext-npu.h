@@ -1040,3 +1040,151 @@ private:
     uint64_t               moe_pool_bytes_   = 0;
     htp_ext_pdscope_stats  stats_;
 };
+
+// EnerInfer / FUSE phase-slack multi-component DVFS & Orion thermal-envelope mJ/token governor.
+// Coordinates SoC NPU voltage corner, eNPU PCIe link power state (L0/L0s/L1), and ARM CPU uclamp
+// under device thermal & power budgets (e.g. 3.3 W sustained board, 2.2 W quiet screen, 0.8 W busy).
+enum htp_ext_enerinfer_phase {
+    HTP_EXT_ENERINFER_PREFILL    = 0,
+    HTP_EXT_ENERINFER_DECODE     = 1,
+    HTP_EXT_ENERINFER_PACED_IDLE = 2,
+};
+
+enum htp_ext_pcie_link_state {
+    HTP_EXT_PCIE_L0  = 0, // active full bandwidth
+    HTP_EXT_PCIE_L0S = 1, // fast standby (sub-us wake)
+    HTP_EXT_PCIE_L1  = 2, // deep link sleep (idle/SoC-only)
+};
+
+enum htp_ext_soc_vcorner {
+    HTP_EXT_CORNER_SVS2    = 0,
+    HTP_EXT_CORNER_SVS     = 1,
+    HTP_EXT_CORNER_NOMINAL = 2,
+    HTP_EXT_CORNER_TURBO   = 3,
+    HTP_EXT_CORNER_BURST   = 4,
+};
+
+struct htp_ext_enerinfer_config {
+    double target_skin_temp_c = 42.0; // Orion sustained skin limit
+    double thermal_margin_c   = 3.0;  // step-down hysteresis band
+    double burst_soc_w        = 6.8;  // unthrottled burst SoC + DDR power (W)
+    double burst_tok_s        = 32.0; // decode tok/s at burst corner
+    double pcie_l0_idle_w     = 1.15; // eNPU PCIe L0 active-idle power (W)
+    double pcie_l0s_w         = 0.35; // eNPU PCIe L0s standby power (W)
+    double pcie_l1_w          = 0.06; // eNPU PCIe L1 sleep power (W)
+    double cpu_uclamp_burst_w = 0.85; // extra ARM big-core uclamp power (W)
+};
+
+struct htp_ext_enerinfer_step_input {
+    htp_ext_enerinfer_phase phase         = HTP_EXT_ENERINFER_DECODE;
+    uint32_t                n_tokens      = 1;
+    double                  slo_ms        = 50.0; // per-step latency target (TTFT or TPOT)
+    double                  chip_budget_w = 2.2;  // available chip power headroom (W)
+    double                  skin_temp_c   = 34.0;
+    bool                    enpu_active   = false;
+};
+
+struct htp_ext_enerinfer_decision {
+    htp_ext_soc_vcorner     soc_corner           = HTP_EXT_CORNER_NOMINAL;
+    htp_ext_pcie_link_state pcie_state           = HTP_EXT_PCIE_L1;
+    uint32_t                cpu_uclamp_min       = 0;
+    double                  est_tok_s            = 0.0;
+    double                  est_power_w          = 0.0;
+    double                  est_step_ms          = 0.0;
+    double                  mj_per_token         = 0.0;
+    double                  baseline_mj_per_tok  = 0.0;
+    double                  energy_saved_pct     = 0.0;
+    bool                    within_power_budget  = true;
+    bool                    slo_met              = true;
+};
+
+struct htp_ext_enerinfer_stats {
+    uint64_t n_steps              = 0;
+    uint64_t n_tokens_total       = 0;
+    uint64_t n_slo_met            = 0;
+    uint64_t n_thermal_stepdowns  = 0;
+    uint64_t n_pcie_sleep_steps   = 0;
+    double   total_energy_mj      = 0.0;
+    double   baseline_energy_mj   = 0.0;
+};
+
+class htp_ext_enerinfer_governor {
+public:
+    explicit htp_ext_enerinfer_governor(const htp_ext_enerinfer_config & cfg = htp_ext_enerinfer_config{});
+
+    htp_ext_enerinfer_decision decide(const htp_ext_enerinfer_step_input & in);
+    const htp_ext_enerinfer_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    htp_ext_enerinfer_config cfg_;
+    htp_ext_enerinfer_stats  stats_;
+};
+
+// FastRPC/MHI link-fault, NaN/Inf activation poison, and 3.8 GB CDSP vmem OOM circuit breaker.
+// Guarantees deterministic SoC fallback without hangs, crashes, or poisoned KV states.
+enum htp_ext_breaker_state {
+    HTP_EXT_BREAKER_CLOSED    = 0, // healthy: eNPU active
+    HTP_EXT_BREAKER_OPEN      = 1, // tripped: forced SoC-only fallback
+    HTP_EXT_BREAKER_HALF_OPEN = 2, // probing eNPU recovery
+};
+
+enum htp_ext_fault_kind {
+    HTP_EXT_FAULT_NONE          = 0,
+    HTP_EXT_FAULT_LINK_TIMEOUT  = 1,
+    HTP_EXT_FAULT_NUMERICAL_NAN = 2,
+    HTP_EXT_FAULT_VMEM_OOM      = 3,
+    HTP_EXT_FAULT_SESSION_CRASH = 4,
+};
+
+struct htp_ext_breaker_config {
+    uint32_t max_consecutive_faults  = 2;
+    uint32_t base_cooldown_steps     = 4;
+    uint32_t max_cooldown_steps      = 32;
+    uint32_t recovery_probes_needed  = 2;
+    uint64_t soc_vmem_hard_cap_bytes = 3865470566ULL; // 3.60 GiB safe cap (< 3.8 GB CDSP)
+};
+
+struct htp_ext_breaker_stats {
+    uint64_t              n_total_steps        = 0;
+    uint64_t              n_enpu_steps         = 0;
+    uint64_t              n_soc_fallback_steps = 0;
+    uint64_t              n_trips              = 0;
+    uint64_t              n_recoveries         = 0;
+    uint64_t              n_nan_quarantined    = 0;
+    uint64_t              n_oom_blocked        = 0;
+    htp_ext_breaker_state state                = HTP_EXT_BREAKER_CLOSED;
+};
+
+class htp_ext_fault_breaker {
+public:
+    explicit htp_ext_fault_breaker(const htp_ext_breaker_config & cfg = htp_ext_breaker_config{});
+
+    // Returns true if this step is permitted to dispatch to eNPU (CLOSED or HALF_OPEN probe).
+    bool allow_enpu_dispatch();
+
+    // Report outcome of the dispatched step (or a pre-dispatch boundary check fault).
+    void record_step_result(htp_ext_fault_kind fault);
+
+    // Overflow-safe 64-bit SoC CDSP vmem admission check (rejects wraparound and > hard cap).
+    bool check_soc_vmem_admit(uint64_t current_bytes, uint64_t req_bytes);
+
+    // Scan buffer for NaN/Inf, zero poisoned lanes in-place, and report non-finite count.
+    uint64_t sanitize_activations_f32(float * buf, size_t n);
+
+    htp_ext_breaker_state state() const { return state_; }
+    uint32_t current_cooldown_remaining() const { return cooldown_remaining_; }
+    const htp_ext_breaker_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    void trip_open();
+
+    htp_ext_breaker_config cfg_;
+    htp_ext_breaker_state  state_              = HTP_EXT_BREAKER_CLOSED;
+    uint32_t               consec_faults_      = 0;
+    uint32_t               current_cooldown_   = 4;
+    uint32_t               cooldown_remaining_ = 0;
+    uint32_t               clean_probes_       = 0;
+    htp_ext_breaker_stats  stats_;
+};

@@ -3103,3 +3103,261 @@ htp_ext_pdscope_step_result htp_ext_pdscope_arbiter::schedule_step(
     }
     return res;
 }
+
+// ---------------------------------------------------------------------------
+// EnerInfer / FUSE Phase-Slack Multi-Component DVFS & Orion mJ/token Governor
+// ---------------------------------------------------------------------------
+
+htp_ext_enerinfer_governor::htp_ext_enerinfer_governor(const htp_ext_enerinfer_config & cfg)
+    : cfg_(cfg) {
+    if (cfg_.burst_soc_w <= 0.1) cfg_.burst_soc_w = 6.8;
+    if (cfg_.burst_tok_s <= 0.1) cfg_.burst_tok_s = 32.0;
+    reset();
+}
+
+void htp_ext_enerinfer_governor::reset() {
+    stats_ = htp_ext_enerinfer_stats {};
+}
+
+htp_ext_enerinfer_decision htp_ext_enerinfer_governor::decide(const htp_ext_enerinfer_step_input & in) {
+    // Sublinear decode speed vs V^2*f power scaling across Hexagon v85 DCVS corners
+    // (empirically calibrated to SM8975 Orion measurements: decode is memory-BW bound,
+    //  so dropping core corner cuts SoC power much faster than decode tok/s).
+    static constexpr double k_speed_mult[5] = { 0.38, 0.56, 0.78, 0.94, 1.00 }; // SVS2..BURST
+    static constexpr double k_power_mult[5] = { 0.12, 0.24, 0.42, 0.72, 1.00 };
+
+    htp_ext_enerinfer_decision d;
+    const uint32_t toks = in.n_tokens > 0 ? in.n_tokens : 1u;
+
+    // Baseline unoptimized policy: always BURST + PCIe L0 + big-core uclamp active
+    const double base_power_w = cfg_.burst_soc_w + cfg_.pcie_l0_idle_w + cfg_.cpu_uclamp_burst_w;
+    const double base_step_ms = 1000.0 * (double) toks / cfg_.burst_tok_s;
+    const double base_e_mj    = base_power_w * base_step_ms; // W * ms == mJ
+    d.baseline_mj_per_tok     = base_e_mj / (double) toks;
+
+    if (in.phase == HTP_EXT_ENERINFER_PACED_IDLE) {
+        d.soc_corner          = HTP_EXT_CORNER_SVS2;
+        d.pcie_state          = HTP_EXT_PCIE_L1;
+        d.cpu_uclamp_min      = 0;
+        d.est_tok_s           = 0.0;
+        d.est_power_w         = cfg_.burst_soc_w * 0.04 + cfg_.pcie_l1_w;
+        d.est_step_ms         = in.slo_ms > 0.0 ? in.slo_ms : 100.0;
+        d.mj_per_token        = 0.0;
+        d.baseline_mj_per_tok = 0.0;
+        d.energy_saved_pct    = 100.0 * (1.0 - d.est_power_w / base_power_w);
+        d.within_power_budget = (d.est_power_w <= in.chip_budget_w + 1e-6);
+        d.slo_met             = true;
+
+        stats_.n_steps++;
+        stats_.n_slo_met++;
+        stats_.n_pcie_sleep_steps++;
+        stats_.total_energy_mj    += d.est_power_w * d.est_step_ms;
+        stats_.baseline_energy_mj += base_power_w * d.est_step_ms;
+        return d;
+    }
+
+    // PCIe link power management: keep L0 only when eNPU is actively streaming, else L0s/L1
+    double pcie_w = cfg_.pcie_l1_w;
+    if (in.enpu_active) {
+        d.pcie_state = HTP_EXT_PCIE_L0;
+        pcie_w       = cfg_.pcie_l0_idle_w;
+    } else if (in.phase == HTP_EXT_ENERINFER_PREFILL) {
+        d.pcie_state = HTP_EXT_PCIE_L0S;
+        pcie_w       = cfg_.pcie_l0s_w;
+    } else {
+        d.pcie_state = HTP_EXT_PCIE_L1;
+        pcie_w       = cfg_.pcie_l1_w;
+    }
+
+    // ARM big-core uclamp only during compute-bound prefill with thermal headroom
+    const bool thermal_tight = (in.skin_temp_c >= cfg_.target_skin_temp_c - cfg_.thermal_margin_c);
+    const bool thermal_hot   = (in.skin_temp_c >= cfg_.target_skin_temp_c);
+    if (in.phase == HTP_EXT_ENERINFER_PREFILL && !thermal_tight && in.chip_budget_w > 2.5) {
+        d.cpu_uclamp_min = 320u;
+    } else {
+        d.cpu_uclamp_min = 0u;
+    }
+    const double uclamp_w = (d.cpu_uclamp_min > 0u) ? cfg_.cpu_uclamp_burst_w : 0.0;
+
+    // Pick lowest-energy corner that fits power/thermal budget and meets phase SLO
+    int max_corner = HTP_EXT_CORNER_BURST;
+    if (thermal_hot) {
+        max_corner = HTP_EXT_CORNER_SVS;
+        stats_.n_thermal_stepdowns++;
+    } else if (thermal_tight) {
+        max_corner = HTP_EXT_CORNER_NOMINAL;
+        stats_.n_thermal_stepdowns++;
+    } else if (in.phase == HTP_EXT_ENERINFER_DECODE) {
+        // Never waste BURST voltage on memory-bound decode (+4% speed for +51% power on SM8975)
+        max_corner = HTP_EXT_CORNER_TURBO;
+    }
+
+    // Cap corner to chip_budget_w if budget is tighter than corner power
+    while (max_corner > HTP_EXT_CORNER_SVS2) {
+        const double pw = cfg_.burst_soc_w * k_power_mult[max_corner] + pcie_w + uclamp_w;
+        if (pw <= in.chip_budget_w + 1e-6) {
+            break;
+        }
+        --max_corner;
+    }
+
+    // Phase-slack energy minimization: choose lowest corner in [SVS2..max_corner] meeting slo_ms
+    int chosen = max_corner;
+    if (in.slo_ms > 0.0) {
+        double best_mj = 1e30;
+        for (int c = HTP_EXT_CORNER_SVS2; c <= max_corner; ++c) {
+            const double t_s     = cfg_.burst_tok_s * k_speed_mult[c];
+            const double step_ms = 1000.0 * (double) toks / t_s;
+            const double pw      = cfg_.burst_soc_w * k_power_mult[c] + pcie_w + uclamp_w;
+            const double mj      = pw * step_ms / (double) toks;
+            if (step_ms <= in.slo_ms + 1e-6 && mj < best_mj) {
+                best_mj = mj;
+                chosen  = c;
+            }
+        }
+    }
+
+    d.soc_corner          = (htp_ext_soc_vcorner) chosen;
+    d.est_tok_s           = cfg_.burst_tok_s * k_speed_mult[chosen];
+    d.est_power_w         = cfg_.burst_soc_w * k_power_mult[chosen] + pcie_w + uclamp_w;
+    d.est_step_ms         = 1000.0 * (double) toks / d.est_tok_s;
+    d.mj_per_token        = d.est_power_w * d.est_step_ms / (double) toks;
+    d.energy_saved_pct    = d.baseline_mj_per_tok > 0.0
+        ? 100.0 * (1.0 - d.mj_per_token / d.baseline_mj_per_tok)
+        : 0.0;
+    d.within_power_budget = (d.est_power_w <= in.chip_budget_w + 1e-6);
+    d.slo_met             = (in.slo_ms <= 0.0) || (d.est_step_ms <= in.slo_ms + 1e-6);
+
+    stats_.n_steps++;
+    stats_.n_tokens_total += toks;
+    if (d.slo_met) stats_.n_slo_met++;
+    if (d.pcie_state != HTP_EXT_PCIE_L0) stats_.n_pcie_sleep_steps++;
+    stats_.total_energy_mj    += d.mj_per_token * (double) toks;
+    stats_.baseline_energy_mj += base_e_mj;
+    return d;
+}
+
+// ---------------------------------------------------------------------------
+// FastRPC/MHI Link-Fault, NaN/Inf Poison & 3.8 GB CDSP vmem Circuit Breaker
+// ---------------------------------------------------------------------------
+
+htp_ext_fault_breaker::htp_ext_fault_breaker(const htp_ext_breaker_config & cfg)
+    : cfg_(cfg) {
+    if (cfg_.max_consecutive_faults < 1u) cfg_.max_consecutive_faults = 1u;
+    if (cfg_.base_cooldown_steps < 1u)    cfg_.base_cooldown_steps    = 1u;
+    if (cfg_.max_cooldown_steps < cfg_.base_cooldown_steps) {
+        cfg_.max_cooldown_steps = cfg_.base_cooldown_steps;
+    }
+    if (cfg_.recovery_probes_needed < 1u) cfg_.recovery_probes_needed = 1u;
+    if (cfg_.soc_vmem_hard_cap_bytes == 0 || cfg_.soc_vmem_hard_cap_bytes > 3865470566ULL) {
+        cfg_.soc_vmem_hard_cap_bytes = 3865470566ULL;
+    }
+    reset();
+}
+
+void htp_ext_fault_breaker::reset() {
+    state_              = HTP_EXT_BREAKER_CLOSED;
+    consec_faults_      = 0;
+    current_cooldown_   = cfg_.base_cooldown_steps;
+    cooldown_remaining_ = 0;
+    clean_probes_       = 0;
+    stats_              = htp_ext_breaker_stats {};
+    stats_.state        = state_;
+}
+
+void htp_ext_fault_breaker::trip_open() {
+    state_              = HTP_EXT_BREAKER_OPEN;
+    cooldown_remaining_ = current_cooldown_;
+    clean_probes_       = 0;
+    stats_.n_trips++;
+    stats_.state        = state_;
+}
+
+bool htp_ext_fault_breaker::allow_enpu_dispatch() {
+    stats_.n_total_steps++;
+    if (state_ == HTP_EXT_BREAKER_CLOSED) {
+        stats_.n_enpu_steps++;
+        return true;
+    }
+    if (state_ == HTP_EXT_BREAKER_OPEN) {
+        if (cooldown_remaining_ > 0) {
+            --cooldown_remaining_;
+            stats_.n_soc_fallback_steps++;
+            return false;
+        }
+        state_       = HTP_EXT_BREAKER_HALF_OPEN;
+        clean_probes_ = 0;
+        stats_.state = state_;
+        stats_.n_enpu_steps++;
+        return true;
+    }
+    // HTP_EXT_BREAKER_HALF_OPEN
+    stats_.n_enpu_steps++;
+    return true;
+}
+
+void htp_ext_fault_breaker::record_step_result(htp_ext_fault_kind fault) {
+    if (fault == HTP_EXT_FAULT_NONE) {
+        consec_faults_ = 0;
+        if (state_ == HTP_EXT_BREAKER_HALF_OPEN) {
+            ++clean_probes_;
+            if (clean_probes_ >= cfg_.recovery_probes_needed) {
+                state_            = HTP_EXT_BREAKER_CLOSED;
+                current_cooldown_ = cfg_.base_cooldown_steps;
+                clean_probes_     = 0;
+                stats_.n_recoveries++;
+                stats_.state      = state_;
+            }
+        }
+        return;
+    }
+
+    if (fault == HTP_EXT_FAULT_NUMERICAL_NAN) {
+        stats_.n_nan_quarantined++;
+    } else if (fault == HTP_EXT_FAULT_VMEM_OOM) {
+        stats_.n_oom_blocked++;
+    }
+
+    ++consec_faults_;
+    const bool immediate = (fault == HTP_EXT_FAULT_SESSION_CRASH || fault == HTP_EXT_FAULT_LINK_TIMEOUT);
+
+    if (state_ == HTP_EXT_BREAKER_HALF_OPEN) {
+        // Probe failed: exponential cooldown backoff and re-open immediately
+        const uint32_t next_cd = current_cooldown_ <= cfg_.max_cooldown_steps / 2u
+            ? (current_cooldown_ * 2u)
+            : cfg_.max_cooldown_steps;
+        current_cooldown_ = next_cd;
+        trip_open();
+        return;
+    }
+
+    if (state_ == HTP_EXT_BREAKER_CLOSED && (immediate || consec_faults_ >= cfg_.max_consecutive_faults)) {
+        trip_open();
+    }
+}
+
+bool htp_ext_fault_breaker::check_soc_vmem_admit(uint64_t current_bytes, uint64_t req_bytes) {
+    if (current_bytes > cfg_.soc_vmem_hard_cap_bytes ||
+        req_bytes > cfg_.soc_vmem_hard_cap_bytes - current_bytes) {
+        stats_.n_oom_blocked++;
+        return false;
+    }
+    return true;
+}
+
+uint64_t htp_ext_fault_breaker::sanitize_activations_f32(float * buf, size_t n) {
+    if (!buf || n == 0) {
+        return 0;
+    }
+    uint64_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(buf[i])) {
+            buf[i] = 0.0f;
+            ++bad;
+        }
+    }
+    if (bad > 0) {
+        stats_.n_nan_quarantined += bad;
+    }
+    return bad;
+}

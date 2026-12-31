@@ -1739,6 +1739,140 @@ static int test_pdscope_tideway_unified_pool_and_seesaw_arbiter() {
     return 0;
 }
 
+static int test_enerinfer_phase_slack_thermal_mj_governor() {
+    htp_ext_enerinfer_config cfg;
+    cfg.target_skin_temp_c = 42.0;
+    cfg.thermal_margin_c   = 3.0;
+    cfg.burst_soc_w        = 6.8;
+    cfg.burst_tok_s        = 32.0;
+    htp_ext_enerinfer_governor gov(cfg);
+
+    // 1. Quiet-screen decode (2.2 W headroom, 60 ms TPOT SLO, eNPU idle): drops NPU corner, PCIe L1, uclamp=0
+    htp_ext_enerinfer_step_input s_dec{};
+    s_dec.phase         = HTP_EXT_ENERINFER_DECODE;
+    s_dec.n_tokens      = 1;
+    s_dec.slo_ms        = 60.0;
+    s_dec.chip_budget_w = 2.2;
+    s_dec.skin_temp_c   = 34.0;
+    s_dec.enpu_active   = false;
+    const auto d_dec = gov.decide(s_dec);
+    CHECK(d_dec.soc_corner <= HTP_EXT_CORNER_SVS);
+    CHECK(d_dec.pcie_state == HTP_EXT_PCIE_L1);
+    CHECK(d_dec.cpu_uclamp_min == 0u);
+    CHECK(d_dec.within_power_budget);
+    CHECK(d_dec.slo_met);
+    CHECK(d_dec.mj_per_token < d_dec.baseline_mj_per_tok * 0.40); // > 60% mJ/token reduction vs unthrottled burst
+
+    // 2. Busy-device thermal-tight decode (0.8 W headroom, skin=42.5 C): clamps cleanly to SVS2
+    htp_ext_enerinfer_step_input s_hot{};
+    s_hot.phase         = HTP_EXT_ENERINFER_DECODE;
+    s_hot.n_tokens      = 1;
+    s_hot.slo_ms        = 120.0;
+    s_hot.chip_budget_w = 0.9;
+    s_hot.skin_temp_c   = 42.5;
+    s_hot.enpu_active   = false;
+    const auto d_hot = gov.decide(s_hot);
+    CHECK(d_hot.soc_corner == HTP_EXT_CORNER_SVS2);
+    CHECK(d_hot.pcie_state == HTP_EXT_PCIE_L1);
+    CHECK(d_hot.within_power_budget);
+    CHECK(d_hot.slo_met);
+
+    // 3. Cold prefill burst with eNPU active: permits fast-start step-down with uclamp + PCIe L0
+    htp_ext_enerinfer_step_input s_pre{};
+    s_pre.phase         = HTP_EXT_ENERINFER_PREFILL;
+    s_pre.n_tokens      = 32;
+    s_pre.slo_ms        = 1100.0;
+    s_pre.chip_budget_w = 9.0;
+    s_pre.skin_temp_c   = 32.0;
+    s_pre.enpu_active   = true;
+    const auto d_pre = gov.decide(s_pre);
+    CHECK(d_pre.pcie_state == HTP_EXT_PCIE_L0);
+    CHECK(d_pre.cpu_uclamp_min == 320u);
+    CHECK(d_pre.slo_met);
+
+    // 4. Sustained 64-token quiet-screen decode loop under 2.2 W Orion envelope
+    for (int t = 0; t < 64; ++t) {
+        const auto dt = gov.decide(s_dec);
+        CHECK(dt.within_power_budget && dt.slo_met);
+        CHECK(dt.mj_per_token < dt.baseline_mj_per_tok * 0.40);
+    }
+
+    // 5. Paced-idle window between turns: parks at SVS2 + PCIe L1 (< 0.4 W)
+    htp_ext_enerinfer_step_input s_idle{};
+    s_idle.phase         = HTP_EXT_ENERINFER_PACED_IDLE;
+    s_idle.slo_ms        = 200.0;
+    s_idle.chip_budget_w = 0.8;
+    s_idle.skin_temp_c   = 36.0;
+    const auto d_idle = gov.decide(s_idle);
+    CHECK(d_idle.soc_corner == HTP_EXT_CORNER_SVS2);
+    CHECK(d_idle.pcie_state == HTP_EXT_PCIE_L1);
+    CHECK(d_idle.est_power_w < 0.40);
+    CHECK(d_idle.within_power_budget);
+
+    CHECK(gov.stats().n_steps == 68u);
+    CHECK(gov.stats().n_slo_met == 68u);
+    CHECK(gov.stats().n_thermal_stepdowns >= 1u);
+    CHECK(gov.stats().total_energy_mj < gov.stats().baseline_energy_mj * 0.55);
+    return 0;
+}
+
+static int test_fastrpc_mhi_fault_circuit_breaker() {
+    htp_ext_breaker_config cfg;
+    cfg.max_consecutive_faults  = 2;
+    cfg.base_cooldown_steps     = 3;
+    cfg.max_cooldown_steps      = 12;
+    cfg.recovery_probes_needed  = 2;
+    cfg.soc_vmem_hard_cap_bytes = 8ULL * 1024 * 1024 * 1024; // must clamp to 3.60 GiB
+    htp_ext_fault_breaker brk(cfg);
+
+    // 1. Overflow-safe 64-bit SoC CDSP vmem admission guard
+    CHECK(brk.check_soc_vmem_admit(2ULL * 1024 * 1024 * 1024, 1ULL * 1024 * 1024 * 1024));
+    CHECK(!brk.check_soc_vmem_admit(3ULL * 1024 * 1024 * 1024, 1ULL * 1024 * 1024 * 1024));
+    CHECK(!brk.check_soc_vmem_admit(1024ULL, UINT64_MAX)); // wraparound must be rejected!
+    CHECK(brk.stats().n_oom_blocked == 2u);
+
+    // 2. Activation NaN/Inf boundary sanitizer
+    float act[6] = { 1.5f, std::numeric_limits<float>::quiet_NaN(), -2.0f,
+                     std::numeric_limits<float>::infinity(), 0.25f, -std::numeric_limits<float>::infinity() };
+    CHECK(brk.sanitize_activations_f32(act, 6) == 3u);
+    for (float v : act) CHECK(std::isfinite(v));
+    CHECK(act[0] == 1.5f && act[1] == 0.0f && act[2] == -2.0f && act[3] == 0.0f && act[4] == 0.25f && act[5] == 0.0f);
+
+    // 3. Immediate trip on LINK_TIMEOUT -> 3 forced SoC fallback steps -> HALF_OPEN probe fails -> backoff to 6 -> recovery
+    CHECK(brk.allow_enpu_dispatch());
+    brk.record_step_result(HTP_EXT_FAULT_LINK_TIMEOUT);
+    CHECK(brk.state() == HTP_EXT_BREAKER_OPEN);
+    CHECK(brk.current_cooldown_remaining() == 3u);
+
+    for (int i = 0; i < 3; ++i) {
+        CHECK(!brk.allow_enpu_dispatch()); // forced SoC fallback during cooldown
+    }
+    // Step 4 transitions OPEN -> HALF_OPEN probe
+    CHECK(brk.allow_enpu_dispatch());
+    CHECK(brk.state() == HTP_EXT_BREAKER_HALF_OPEN);
+    // Probe fails -> exponential backoff doubles cooldown 3 -> 6
+    brk.record_step_result(HTP_EXT_FAULT_SESSION_CRASH);
+    CHECK(brk.state() == HTP_EXT_BREAKER_OPEN);
+    CHECK(brk.current_cooldown_remaining() == 6u);
+
+    for (int i = 0; i < 6; ++i) {
+        CHECK(!brk.allow_enpu_dispatch());
+    }
+    // Two consecutive clean probes restore CLOSED
+    CHECK(brk.allow_enpu_dispatch());
+    CHECK(brk.state() == HTP_EXT_BREAKER_HALF_OPEN);
+    brk.record_step_result(HTP_EXT_FAULT_NONE);
+    CHECK(brk.state() == HTP_EXT_BREAKER_HALF_OPEN);
+    CHECK(brk.allow_enpu_dispatch());
+    brk.record_step_result(HTP_EXT_FAULT_NONE);
+    CHECK(brk.state() == HTP_EXT_BREAKER_CLOSED);
+
+    CHECK(brk.stats().n_trips == 2u);
+    CHECK(brk.stats().n_recoveries == 1u);
+    CHECK(brk.stats().n_soc_fallback_steps == 9u);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -1770,6 +1904,8 @@ int main() {
     if (test_bitprefill_w158a4_prefill_codec_and_loopback() != 0) return 1;
     if (test_kitty_kv2_dynamic_outlier_boost_codec() != 0) return 1;
     if (test_pdscope_tideway_unified_pool_and_seesaw_arbiter() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 30 SUITES PASSED\n");
+    if (test_enerinfer_phase_slack_thermal_mj_governor() != 0) return 1;
+    if (test_fastrpc_mhi_fault_circuit_breaker() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 32 SUITES PASSED\n");
     return 0;
 }
