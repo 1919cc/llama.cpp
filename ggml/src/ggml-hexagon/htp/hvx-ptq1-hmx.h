@@ -25,6 +25,8 @@
 #include <string.h>
 #include <math.h>
 
+#include "hex-f16.h"
+
 #if defined(__HVX__)
 #include <hexagon_types.h>
 #include <hexagon_protos.h>
@@ -346,7 +348,7 @@ static inline void hvx_ptq1_compute_kgroup_scales(
         float mx = 0.0f;
         for (uint32_t b = 0u; b < n_blocks; ++b) {
             float v = block_d[b * 32u + c];
-            if (!isfinite(v)) continue;
+            if (!hex_isfinite_f32(v)) continue;
             if (v < 0.0f) v = -v;
             if (v > mx) mx = v;
         }
@@ -354,7 +356,7 @@ static inline void hvx_ptq1_compute_kgroup_scales(
         const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
         for (uint32_t b = 0u; b < n_blocks; ++b) {
             float v = block_d[b * 32u + c];
-            if (!isfinite(v)) v = 0.0f;
+            if (!hex_isfinite_f32(v)) v = 0.0f;
             int32_t q = (int32_t)(v * inv + (v >= 0.0f ? 0.5f : -0.5f));
             if (q > 127)  q = 127;
             if (q < -127) q = -127;

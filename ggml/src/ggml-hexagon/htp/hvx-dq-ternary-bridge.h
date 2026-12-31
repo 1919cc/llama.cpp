@@ -20,6 +20,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "hex-f16.h"
+
 #if defined(__hexagon__) && defined(__HVX__)
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
@@ -384,7 +386,7 @@ static inline void hvx_dq_oasis_quantize_bulk_f32(
         uint32_t                          k_dim,
         const htp_dq_oasis_split_t *      split,
         int8_t * __restrict               x_bulk_q8_out) {
-    const float inv_scale = (split && split->bulk_scale > 0.0f && isfinite(split->bulk_scale))
+    const float inv_scale = (split && split->bulk_scale > 0.0f && hex_isfinite_f32(split->bulk_scale))
                           ? (1.0f / split->bulk_scale) : 0.0f;
     const HVX_Vector v_inv      = hvx_dq_splat_f32(inv_scale);
     const HVX_Vector v_p127     = hvx_dq_splat_f32(127.0f);
@@ -447,7 +449,7 @@ static inline void htp_dq_oasis_split_quantize(
     double sum_sq = 0.0;
     float  max_all = 0.0f;
     for (uint32_t k = 0u; k < k_dim; ++k) {
-        const float v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+        const float v = hex_isfinite_f32(x_f32[k]) ? x_f32[k] : 0.0f;
         const float a = fabsf(v);
         sum_sq += (double) a * (double) a;
         if (a > max_all) {
@@ -463,7 +465,7 @@ static inline void htp_dq_oasis_split_quantize(
     uint32_t cnt = 0u;
     const uint32_t k_lim = (k_dim < 65536u) ? k_dim : 65536u;
     for (uint32_t k = 0u; k < k_lim; ++k) {
-        const float v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+        const float v = hex_isfinite_f32(x_f32[k]) ? x_f32[k] : 0.0f;
         const float a = fabsf(v);
         if (a <= thr || max_outliers == 0u) {
             continue;
@@ -505,7 +507,7 @@ static inline void htp_dq_oasis_split_quantize(
             }
         }
         if (!is_out) {
-            const float v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+            const float v = hex_isfinite_f32(x_f32[k]) ? x_f32[k] : 0.0f;
             const float a = fabsf(v);
             if (a > max_bulk) {
                 max_bulk = a;
@@ -526,7 +528,7 @@ static inline void htp_dq_oasis_split_quantize(
         if (is_out) {
             x_bulk_q8_out[k] = 0;
         } else {
-            const float   v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+            const float   v = hex_isfinite_f32(x_f32[k]) ? x_f32[k] : 0.0f;
             const float   q = v * inv_scale;
             const int32_t r = (int32_t) (q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
             x_bulk_q8_out[k] = (int8_t) (r > 127 ? 127 : (r < -127 ? -127 : r));

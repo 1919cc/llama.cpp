@@ -17,6 +17,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "hex-f16.h"
+
 #if defined(__hexagon__) && defined(__HVX__)
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
@@ -66,7 +68,7 @@ static inline float htp_gdn_lq_ftz_f32(float x) {
 }
 
 static inline int8_t htp_gdn_lq_round_clamp_s8(float x) {
-    if (!isfinite(x)) {
+    if (!hex_isfinite_f32(x)) {
         return 0;
     }
     if (x >= 127.0f) {
@@ -418,7 +420,7 @@ static inline void hvx_gdn_lq_compute_col_scale_hvx(
     float sum_rms = 0.0f;
     const float inv_sk = 1.0f / (float) HTP_GDN_LQ_SK;
     for (uint32_t c = 0u; c < HTP_GDN_LQ_SV; ++c) {
-        const float rms = (isfinite(sq_buf[c]) && sq_buf[c] > 0.0f) ? sqrtf(sq_buf[c] * inv_sk) : 0.0f;
+        const float rms = (hex_isfinite_f32(sq_buf[c]) && sq_buf[c] > 0.0f) ? sqrtf(sq_buf[c] * inv_sk) : 0.0f;
         col_rms[c] = rms;
         sum_rms += rms;
     }
@@ -517,7 +519,7 @@ static inline void hvx_gdn_lq_pack_row_hvx(
         float                  inv_row_d) {
     const HVX_Vector * restrict vs  = (const HVX_Vector *) src_row;
     const HVX_Vector * restrict vic = (const HVX_Vector *) inv_col_scale;
-    const float safe_inv_d          = isfinite(inv_row_d) ? inv_row_d : 0.0f;
+    const float safe_inv_d          = hex_isfinite_f32(inv_row_d) ? inv_row_d : 0.0f;
     const HVX_Vector v_inv          = hvx_gdn_lq_splat_f32(safe_inv_d);
     const HVX_Vector v_p127         = hvx_gdn_lq_splat_f32(127.0f);
     const HVX_Vector v_n127         = hvx_gdn_lq_splat_f32(-127.0f);
