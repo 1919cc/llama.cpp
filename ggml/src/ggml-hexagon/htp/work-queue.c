@@ -24,15 +24,18 @@ struct work_queue_s {
     // seqn encodes (counter << 8) | (n_threads & 0xff)
     work_queue_func_t func;
     void *            data;
-    atomic_uint       seqn;
-    atomic_uint       active;
+    _Atomic uint64_t  seqn;
     atomic_bool       killed;
 
-    // Completion barrier: decremented by all workers on every seqn
+    // Completion barrier: decremented only by participating workers (id < n)
     atomic_uint       barrier __attribute__((aligned(HEX_L2_LINE_SIZE)));
 
-    // Cold metadata
-    uint32_t          last_seqn;
+    // Per-worker wake state on its own cache line (slot id - 1 for worker id = 1..n_workers)
+    atomic_uint       worker_active[HTP_MAX_NTHREADS] __attribute__((aligned(HEX_L2_LINE_SIZE)));
+
+    // Cold metadata (owned by main thread)
+    uint64_t          last_seqn;
+    unsigned int      awake_workers;
     qurt_thread_t     thread[HTP_MAX_NTHREADS];
     worker_context_t  context[HTP_MAX_NTHREADS];
     void *            stack[HTP_MAX_NTHREADS];
@@ -41,34 +44,34 @@ struct work_queue_s {
 };
 
 static void work_queue_thread(void * context) {
-    worker_context_t * me = (worker_context_t *) context;
-    work_queue_t       q  = me->queue;
-    unsigned int       id = (unsigned int) (me - q->context);
+    worker_context_t * me        = (worker_context_t *) context;
+    work_queue_t       q         = me->queue;
+    unsigned int       id        = (unsigned int) (me - q->context);
+    atomic_uint *      my_active = &q->worker_active[id - 1];
 
     FARF(HIGH, "work-queue: thread %u (tid %u) started", id, me->th.tid);
 
-    unsigned int prev_seqn = 0;
+    uint64_t prev_seqn = 0;
 
     while (!atomic_load_explicit(&q->killed, memory_order_acquire)) {
-        unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
+        uint64_t seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
         if (seqn == prev_seqn) {
-            if (atomic_load_explicit(&q->active, memory_order_relaxed)) {
+            if (atomic_load_explicit(my_active, memory_order_acquire)) {
                 hex_pause();
             } else {
                 qurt_hvx_unlock();
-                qurt_futex_wait(&q->active, 0);
+                qurt_futex_wait(my_active, 0);
             }
             continue;
         }
 
         prev_seqn = seqn;
 
-        unsigned int n = seqn & 0xffu;
+        unsigned int n = (unsigned int) (seqn & 0xffu);
         if (id < n) {
             q->func(&me->th, n, id, q->data);
+            atomic_fetch_sub_explicit(&q->barrier, 1, memory_order_release);
         }
-
-        atomic_fetch_sub_explicit(&q->barrier, 1, memory_order_release);
     }
 
     FARF(HIGH, "work-queue: thread %u (tid %u) stopped", id, me->th.tid);
@@ -89,25 +92,30 @@ bool work_queue_run(work_queue_t q, work_queue_func_t func, void * data, unsigne
         return false;
     }
 
-    if (!atomic_load_explicit(&q->active, memory_order_relaxed)) {
-        work_queue_wakeup(q);
-    }
+    const unsigned int need_workers = n - 1;
 
     q->func = func;
     q->data = data;
-    atomic_store_explicit(&q->barrier, q->n_workers, memory_order_relaxed);
+    atomic_store_explicit(&q->barrier, need_workers, memory_order_relaxed);
 
-    // publish job to all workers (every worker decrements barrier before returning)
-    atomic_store_explicit(&q->seqn, (++q->last_seqn << 8) | (n & 0xffu), memory_order_release);
+    // publish job first so newly woken workers immediately observe seqn
+    atomic_store_explicit(&q->seqn, (++q->last_seqn << 8) | (uint64_t) (n & 0xffu), memory_order_release);
+
+    // wake only the additional HVX workers needed for this job
+    if (need_workers > q->awake_workers) {
+        for (unsigned int w = q->awake_workers; w < need_workers; w++) {
+            atomic_store_explicit(&q->worker_active[w], 1, memory_order_release);
+            qurt_futex_wake(&q->worker_active[w], 1);
+        }
+        q->awake_workers = need_workers;
+    }
 
     // main thread runs job #0
     func(&q->context[0].th, n, 0, data);
 
-    while (atomic_load_explicit(&q->barrier, memory_order_relaxed) > 0) {
+    while (atomic_load_explicit(&q->barrier, memory_order_acquire) > 0) {
         hex_pause();
     }
-
-    atomic_thread_fence(memory_order_acquire);
 
     return true;
 }
@@ -136,9 +144,10 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size
     work_queue_t q = (work_queue_t) (mem_blob + size_stacks);
     memset(q, 0, sizeof(struct work_queue_s));
 
-    q->n_threads = n_threads;
-    q->n_workers = n_workers;
-    q->last_seqn = 0;
+    q->n_threads     = n_threads;
+    q->n_workers     = n_workers;
+    q->last_seqn     = 0;
+    q->awake_workers = 0;
 
     for (unsigned int i = 0; i < n_threads; i++) {
         htp_thread_init(&q->context[i].th, dma, trace);
@@ -152,9 +161,11 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size
     }
 
     atomic_init(&q->seqn,    0);
-    atomic_init(&q->active,  0);
     atomic_init(&q->killed,  false);
     atomic_init(&q->barrier, 0);
+    for (unsigned int i = 0; i < HTP_MAX_NTHREADS; i++) {
+        atomic_init(&q->worker_active[i], 0);
+    }
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -196,10 +207,11 @@ void work_queue_free(work_queue_t q) {
     }
 
     atomic_store_explicit(&q->killed, true, memory_order_release);
-    atomic_store_explicit(&q->active, 1,    memory_order_release);
-    if (q->n_workers > 0) {
-        qurt_futex_wake(&q->active, q->n_workers);
+    for (unsigned int i = 0; i < q->n_workers; i++) {
+        atomic_store_explicit(&q->worker_active[i], 1, memory_order_release);
+        qurt_futex_wake(&q->worker_active[i], 1);
     }
+    q->awake_workers = q->n_workers;
 
     for (unsigned int i = 0; i < q->n_workers; i++) {
         if (q->thread[i]) {
@@ -210,16 +222,20 @@ void work_queue_free(work_queue_t q) {
 }
 
 void work_queue_wakeup(work_queue_t q) {
-    if (!atomic_load_explicit(&q->active, memory_order_relaxed)) {
-        atomic_store_explicit(&q->active, 1, memory_order_release);
-        if (q->n_workers > 0) {
-            qurt_futex_wake(&q->active, q->n_workers);
+    if (q->awake_workers < q->n_workers) {
+        for (unsigned int w = q->awake_workers; w < q->n_workers; w++) {
+            atomic_store_explicit(&q->worker_active[w], 1, memory_order_release);
+            qurt_futex_wake(&q->worker_active[w], 1);
         }
+        q->awake_workers = q->n_workers;
     }
 }
 
 void work_queue_suspend(work_queue_t q) {
-    if (atomic_load_explicit(&q->active, memory_order_relaxed)) {
-        atomic_store_explicit(&q->active, 0, memory_order_release);
+    if (q->awake_workers > 0) {
+        for (unsigned int w = 0; w < q->awake_workers; w++) {
+            atomic_store_explicit(&q->worker_active[w], 0, memory_order_release);
+        }
+        q->awake_workers = 0;
     }
 }
