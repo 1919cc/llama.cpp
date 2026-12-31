@@ -2406,16 +2406,17 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 }
 
 #if defined(__ARM_NEON)
-static inline int8x16_t ggml_ptq1_0_decode_s8(uint8x16_t q, int8x16_t ones) {
-    // ((uint16_t) q * 3) >> 8 equals vhaddq_u8(q, q >> 1) >> 6 for all bytes 0..255
-    const uint8x16_t t = vshrq_n_u8(vhaddq_u8(q, vshrq_n_u8(q, 1)), 6);
-    return vsubq_s8(vreinterpretq_s8_u8(t), ones);
+static inline int8x16_t ggml_ptq1_0_decode_s8(uint8x16_t q, uint8x16_t v86, uint8x16_t v170) {
+    // 2 parallel compares + 1 sub: q<=85 -> -1, 86..170 -> 0, q>=171 -> +1 (exact match to ((q*3)>>8)-1)
+    const int8x16_t lt86  = vreinterpretq_s8_u8(vcltq_u8(q, v86));
+    const int8x16_t gt170 = vreinterpretq_s8_u8(vcgtq_u8(q, v170));
+    return vsubq_s8(lt86, gt170);
 }
 
 static inline void ggml_ptq1_0_decode_block_s8(
     const block_ptq1_0 * GGML_RESTRICT bx,
     int8x16_t out[8],
-    int8x16_t ones,
+    uint8x16_t v86, uint8x16_t v170,
     uint8x16_t c3, uint8x16_t c9, uint8x16_t c27, uint8x16_t c81,
     uint8x8_t c3_8, uint8x8_t c81_8, uint8x8_t h_mul
 ) {
@@ -2427,14 +2428,14 @@ static inline void ggml_ptq1_0_decode_block_s8(
     memcpy(&h16, bx->qh, sizeof(h16));
     const uint8x8_t h_raw = vmul_u8(vreinterpret_u8_u16(vdup_n_u16(h16)), h_mul);
 
-    out[0] = ggml_ptq1_0_decode_s8(a0,                                    ones);
-    out[1] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c3),                      ones);
-    out[2] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c9),                      ones);
-    out[3] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c27),                     ones);
-    out[4] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c81),                     ones);
-    out[5] = ggml_ptq1_0_decode_s8(b01,                                   ones);
-    out[6] = ggml_ptq1_0_decode_s8(vmulq_u8(b01, c9),                     ones);
-    out[7] = ggml_ptq1_0_decode_s8(vcombine_u8(vmul_u8(b0, c81_8), h_raw), ones);
+    out[0] = ggml_ptq1_0_decode_s8(a0,                                    v86, v170);
+    out[1] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c3),                      v86, v170);
+    out[2] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c9),                      v86, v170);
+    out[3] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c27),                     v86, v170);
+    out[4] = ggml_ptq1_0_decode_s8(vmulq_u8(a0, c81),                     v86, v170);
+    out[5] = ggml_ptq1_0_decode_s8(b01,                                   v86, v170);
+    out[6] = ggml_ptq1_0_decode_s8(vmulq_u8(b01, c9),                     v86, v170);
+    out[7] = ggml_ptq1_0_decode_s8(vcombine_u8(vmul_u8(b0, c81_8), h_raw), v86, v170);
 }
 #endif
 
@@ -2457,7 +2458,8 @@ void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     const block_q8_0   * GGML_RESTRICT y = vy;
 
 #if defined(__ARM_NEON) && (QK_PTQ1_0 == 128)
-    const int8x16_t  ones  = vdupq_n_s8(1);
+    const uint8x16_t v86   = vdupq_n_u8(86);
+    const uint8x16_t v170  = vdupq_n_u8(170);
     const uint8x16_t c3    = vdupq_n_u8(3);
     const uint8x16_t c9    = vdupq_n_u8(9);
     const uint8x16_t c27   = vdupq_n_u8(27);
@@ -2480,9 +2482,8 @@ void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
         float32x4_t sumv0 = vdupq_n_f32(0.0f);
         float32x4_t sumv1 = vdupq_n_f32(0.0f);
 
-        // Pre-combine 8 bytes from row 0 and 8 bytes from row 1 before base-3 unpack to avoid post-decode 64-bit zips
 #define PTQ1_0_SMMLA_8(acc, q01, py0, py1) \
-        (acc) = vmmlaq_s32((acc), ggml_ptq1_0_decode_s8((q01), ones), vcombine_s8(vld1_s8((py0)), vld1_s8((py1))))
+        (acc) = vmmlaq_s32((acc), ggml_ptq1_0_decode_s8((q01), v86, v170), vcombine_s8(vld1_s8((py0)), vld1_s8((py1))))
 
         for (int i = 0; i < nb; ++i) {
             const uint64x2_t a0   = vreinterpretq_u64_u8(vld1q_u8(vx0[i].qs));
@@ -2557,7 +2558,7 @@ void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 
     for (int i = 0; i < nb; ++i) {
         int8x16_t sq[8];
-        ggml_ptq1_0_decode_block_s8(&x[i], sq, ones, c3, c9, c27, c81, c3_8, c81_8, h_mul);
+        ggml_ptq1_0_decode_block_s8(&x[i], sq, v86, v170, c3, c9, c27, c81, c3_8, c81_8, h_mul);
 
         const block_q8_0 * GGML_RESTRICT y0 = &y[i * 4 + 0];
         const block_q8_0 * GGML_RESTRICT y1 = &y[i * 4 + 1];
@@ -2633,6 +2634,8 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     uint8_t k_shift[16] = {1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27};
 
     const uint8x16_t shift = vld1q_u8(k_shift);
+    const uint8x16_t v86   = vdupq_n_u8(86);
+    const uint8x16_t v170  = vdupq_n_u8(170);
     const uint8x16_t c3    = vdupq_n_u8(3);
     const uint8x16_t c9    = vdupq_n_u8(9);
     const uint8x16_t c27   = vdupq_n_u8(27);
@@ -2652,12 +2655,9 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
         float32x4_t vfsum = vdupq_n_f32(0.0f);
 
-        // Pre-combine 8 bytes from row 0 + 8 bytes from row 1 into SMMLA 2x8 layout before ternary unpack
-#define TQ1_0_SMMLA_8(acc, q01, py0, py1) do { \
-            const int8x16_t _x = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8((q01), vshrq_n_u8((q01), 1)), 6)); \
-            const int8x16_t _y = vcombine_s8(vld1_s8((py0)), vld1_s8((py1))); \
-            (acc) = vmmlaq_s32((acc), _x, _y); \
-        } while (0)
+        // Decode directly to signed {-1, 0, +1} via parallel compares; eliminates bsums loads and subtraction
+#define TQ1_0_SMMLA_8(acc, q01, py0, py1) \
+        (acc) = vmmlaq_s32((acc), ggml_ptq1_0_decode_s8((q01), v86, v170), vcombine_s8(vld1_s8((py0)), vld1_s8((py1))))
 
         for (int i = 0; i < nb; ++i) {
             int32x4_t acc0 = vdupq_n_s32(0);
@@ -2668,7 +2668,6 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             const int8_t * GGML_RESTRICT qy0 = vy0[i].qs;
             const int8_t * GGML_RESTRICT qy1 = vy1[i].qs;
 
-            // first 32 bytes of 5 elements (4 x 8-byte pre-combined slices, 20 SMMLAs, 0 zips)
             for (int off = 0; off < 32; off += 8) {
                 const uint8x16_t q01 = vcombine_u8(vld1_u8(vx0[i].qs + off), vld1_u8(vx1[i].qs + off));
                 TQ1_0_SMMLA_8(acc0, q01,                qy0 + off +   0, qy1 + off +   0);
@@ -2678,7 +2677,6 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                 TQ1_0_SMMLA_8(acc0, vmulq_u8(q01, c81), qy0 + off + 128, qy1 + off + 128);
             }
 
-            // last 16 bytes of 5 elements (2 x 8-byte pre-combined slices, 10 SMMLAs)
             for (int off = 0; off < 16; off += 8) {
                 const uint8x16_t q01 = vcombine_u8(vld1_u8(vx0[i].qs + 32 + off), vld1_u8(vx1[i].qs + 32 + off));
                 TQ1_0_SMMLA_8(acc1, q01,                qy0 + 160 + off, qy1 + 160 + off);
@@ -2688,7 +2686,6 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                 TQ1_0_SMMLA_8(acc1, vmulq_u8(q01, c81), qy0 + 224 + off, qy1 + 224 + off);
             }
 
-            // 4 bytes of 4 elements (2 SMMLAs)
             {
                 uint32_t qh0, qh1;
                 memcpy(&qh0, vx0[i].qh, sizeof(qh0));
@@ -2700,16 +2697,12 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                 TQ1_0_SMMLA_8(acc3, vmulq_u8(qh01, hshift1), qy0 + 248, qy1 + 248);
             }
 
-            const int32_t bsum0 = vaddlvq_s16(vaddq_s16(vld1q_s16(vy0[i].bsums), vld1q_s16(vy0[i].bsums + 8)));
-            const int32_t bsum1 = vaddlvq_s16(vaddq_s16(vld1q_s16(vy1[i].bsums), vld1q_s16(vy1[i].bsums + 8)));
-            const int32x4_t v_bsum = vld1q_s32(((const int32_t[4]) { bsum0, bsum1, bsum0, bsum1 }));
-            const int32x4_t sumi   = vsubq_s32(vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3)), v_bsum);
+            const int32x4_t sumi = vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3));
 
-            const float dx0 = GGML_CPU_FP16_TO_FP32(vx0[i].d);
-            const float dx1 = GGML_CPU_FP16_TO_FP32(vx1[i].d);
-            const float dy0 = vy0[i].d;
-            const float dy1 = vy1[i].d;
-            const float32x4_t sc = vld1q_f32(((const float[4]) { dx0 * dy0, dx0 * dy1, dx1 * dy0, dx1 * dy1 }));
+            const float32x4_t v_dx = vcombine_f32(vdup_n_f32(GGML_CPU_FP16_TO_FP32(vx0[i].d)),
+                                                  vdup_n_f32(GGML_CPU_FP16_TO_FP32(vx1[i].d)));
+            const float32x2_t dy01 = vset_lane_f32(vy1[i].d, vdup_n_f32(vy0[i].d), 1);
+            const float32x4_t sc   = vmulq_f32(v_dx, vcombine_f32(dy01, dy01));
 
             vfsum = vfmaq_f32(vfsum, vcvtq_f32_s32(sumi), sc);
         }
@@ -2751,17 +2744,17 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             uint8x16_t qx8 = vmulq_u8(qx0, c81);
             uint8x16_t qx9 = vmulq_u8(qx1, c81);
 
-            // multiply by 3 and keep the 2 bits above 8 bits
-            int8x16_t sqx0 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx0, vshrq_n_u8(qx0, 1)), 6));
-            int8x16_t sqx1 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx1, vshrq_n_u8(qx1, 1)), 6));
-            int8x16_t sqx2 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx2, vshrq_n_u8(qx2, 1)), 6));
-            int8x16_t sqx3 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx3, vshrq_n_u8(qx3, 1)), 6));
-            int8x16_t sqx4 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx4, vshrq_n_u8(qx4, 1)), 6));
-            int8x16_t sqx5 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx5, vshrq_n_u8(qx5, 1)), 6));
-            int8x16_t sqx6 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx6, vshrq_n_u8(qx6, 1)), 6));
-            int8x16_t sqx7 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx7, vshrq_n_u8(qx7, 1)), 6));
-            int8x16_t sqx8 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx8, vshrq_n_u8(qx8, 1)), 6));
-            int8x16_t sqx9 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx9, vshrq_n_u8(qx9, 1)), 6));
+            // decode directly to signed {-1, 0, +1} via parallel compares
+            int8x16_t sqx0 = ggml_ptq1_0_decode_s8(qx0, v86, v170);
+            int8x16_t sqx1 = ggml_ptq1_0_decode_s8(qx1, v86, v170);
+            int8x16_t sqx2 = ggml_ptq1_0_decode_s8(qx2, v86, v170);
+            int8x16_t sqx3 = ggml_ptq1_0_decode_s8(qx3, v86, v170);
+            int8x16_t sqx4 = ggml_ptq1_0_decode_s8(qx4, v86, v170);
+            int8x16_t sqx5 = ggml_ptq1_0_decode_s8(qx5, v86, v170);
+            int8x16_t sqx6 = ggml_ptq1_0_decode_s8(qx6, v86, v170);
+            int8x16_t sqx7 = ggml_ptq1_0_decode_s8(qx7, v86, v170);
+            int8x16_t sqx8 = ggml_ptq1_0_decode_s8(qx8, v86, v170);
+            int8x16_t sqx9 = ggml_ptq1_0_decode_s8(qx9, v86, v170);
 
             const int8x16_t qy0 = vld1q_s8(y[i].qs +   0);
             const int8x16_t qy1 = vld1q_s8(y[i].qs +  16);
@@ -2821,13 +2814,13 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             uint8x16_t qx5 = vreinterpretq_u8_u32(vdupq_n_u32(qh));
             qx5 = vmulq_u8(qx5, shift);
 
-            // multiply by 3 and keep the 2 bits above 8 bits
-            int8x16_t sqx0 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx0, vshrq_n_u8(qx0, 1)), 6));
-            int8x16_t sqx1 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx1, vshrq_n_u8(qx1, 1)), 6));
-            int8x16_t sqx2 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx2, vshrq_n_u8(qx2, 1)), 6));
-            int8x16_t sqx3 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx3, vshrq_n_u8(qx3, 1)), 6));
-            int8x16_t sqx4 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx4, vshrq_n_u8(qx4, 1)), 6));
-            int8x16_t sqx5 = vreinterpretq_s8_u8(vshrq_n_u8(vhaddq_u8(qx5, vshrq_n_u8(qx5, 1)), 6));
+            // decode directly to signed {-1, 0, +1} via parallel compares
+            int8x16_t sqx0 = ggml_ptq1_0_decode_s8(qx0, v86, v170);
+            int8x16_t sqx1 = ggml_ptq1_0_decode_s8(qx1, v86, v170);
+            int8x16_t sqx2 = ggml_ptq1_0_decode_s8(qx2, v86, v170);
+            int8x16_t sqx3 = ggml_ptq1_0_decode_s8(qx3, v86, v170);
+            int8x16_t sqx4 = ggml_ptq1_0_decode_s8(qx4, v86, v170);
+            int8x16_t sqx5 = ggml_ptq1_0_decode_s8(qx5, v86, v170);
 
             const int8x16_t qy0 = vld1q_s8(y[i].qs + 160);
             const int8x16_t qy1 = vld1q_s8(y[i].qs + 176);
@@ -2859,19 +2852,14 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
         }
 
-        const int16x8_t ysum0 = vld1q_s16(y[i].bsums);
-        const int16x8_t ysum1 = vld1q_s16(y[i].bsums + 8);
-
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
 
 #if defined(__ARM_FEATURE_DOTPROD)
         sumi0 = vaddq_s32(vaddq_s32(sumi0, sumi1), vaddq_s32(sumi2, sumi3));
-        sumi0 = vsubq_s32(sumi0, vpaddlq_s16(vaddq_s16(ysum0, ysum1)));
 
         sumf += d * (float) vaddvq_s32(sumi0);
 #else
         sumi0 = vaddq_s16(sumi0, sumi1);
-        sumi0 = vsubq_s16(sumi0, vaddq_s16(ysum0, ysum1));
 
         sumf += d * (float) vaddlvq_s16(sumi0);
 #endif
