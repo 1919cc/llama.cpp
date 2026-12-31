@@ -744,3 +744,221 @@ htp_ext_multi_enpu_plan htp_ext_multi_enpu_balancer::rebalance(
     plan.ok             = plan.vmem_cap_respected && (plan.soc_layers <= soc_max_layers);
     return plan;
 }
+
+// ---------------------------------------------------------------------------
+// 2-Node RC Die+Skin Thermal Trajectory & Pacing Simulator (Orion)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+static bool rc_params_valid(const htp_ext_thermal_rc_params & p) {
+    if (!std::isfinite(p.ambient_c) || !std::isfinite(p.skin_limit_c) || !std::isfinite(p.die_limit_c) ||
+        !std::isfinite(p.stepdown_temp_c) || !std::isfinite(p.pace_temp_c) ||
+        !std::isfinite(p.r_die_skin_c_w) || !std::isfinite(p.r_die_amb_c_w) || !std::isfinite(p.r_skin_amb_c_w) ||
+        !std::isfinite(p.c_die_j_c) || !std::isfinite(p.c_skin_j_c)) {
+        return false;
+    }
+    return p.r_die_skin_c_w > 0.0 && p.r_die_amb_c_w > 0.0 && p.r_skin_amb_c_w > 0.0 &&
+           p.c_die_j_c > 0.0 && p.c_skin_j_c > 0.0 &&
+           p.skin_limit_c > p.ambient_c && p.die_limit_c > p.skin_limit_c;
+}
+
+static bool workload_valid(const htp_ext_thermal_workload_profile & w) {
+    if (!std::isfinite(w.burst_power_w) || !std::isfinite(w.burst_tok_s) ||
+        !std::isfinite(w.fast_power_w) || !std::isfinite(w.fast_tok_s) ||
+        !std::isfinite(w.sustained_power_w) || !std::isfinite(w.sustained_tok_s) ||
+        !std::isfinite(w.aspm_idle_power_w) || !std::isfinite(w.unpaced_idle_w) ||
+        !std::isfinite(w.rest_of_device_w)) {
+        return false;
+    }
+    return w.burst_power_w > 0.0 && w.burst_tok_s > 0.0 &&
+           w.fast_power_w > 0.0 && w.fast_tok_s > 0.0 &&
+           w.sustained_power_w > 0.0 && w.sustained_tok_s > 0.0 &&
+           w.aspm_idle_power_w >= 0.0 && w.unpaced_idle_w >= w.aspm_idle_power_w &&
+           w.rest_of_device_w >= 0.0;
+}
+
+static void step_rc_rk2(
+        const htp_ext_thermal_rc_params & p,
+        double                            p_chip,
+        double                            p_rest,
+        double                            dt,
+        double &                          t_die,
+        double &                          t_skin) {
+    auto deriv = [&](double td, double ts, double & dtd, double & dts) {
+        const double q_ds = (td - ts) / p.r_die_skin_c_w;
+        const double q_da = (td - p.ambient_c) / p.r_die_amb_c_w;
+        const double q_sa = (ts - p.ambient_c) / p.r_skin_amb_c_w;
+        dtd = (p_chip - q_ds - q_da) / p.c_die_j_c;
+        dts = (p_rest + q_ds - q_sa) / p.c_skin_j_c;
+    };
+    // Sub-step to remain unconditionally stable for small die thermal capacitance
+    const int n_sub = std::max(1, (int) std::ceil(dt / 0.1));
+    const double h  = dt / (double) n_sub;
+    for (int s = 0; s < n_sub; ++s) {
+        double k1d = 0.0, k1s = 0.0;
+        deriv(t_die, t_skin, k1d, k1s);
+        double k2d = 0.0, k2s = 0.0;
+        deriv(t_die + 0.5 * h * k1d, t_skin + 0.5 * h * k1s, k2d, k2s);
+        t_die  += h * k2d;
+        t_skin += h * k2s;
+    }
+}
+
+} // namespace
+
+htp_ext_thermal_rc_simulator::htp_ext_thermal_rc_simulator(const htp_ext_thermal_rc_params & params)
+    : params_(params) {}
+
+double htp_ext_thermal_rc_simulator::rest_of_device_power_w(htp_ext_orion_use_case use_case) {
+    switch (use_case) {
+        case HTP_EXT_ORION_SCREEN_OFF:   return 0.0;
+        case HTP_EXT_ORION_QUIET_SCREEN: return 1.1;
+        case HTP_EXT_ORION_BUSY_DEVICE:  return 2.5;
+    }
+    return 1.1;
+}
+
+htp_ext_thermal_sim_result htp_ext_thermal_rc_simulator::simulate(
+        const htp_ext_thermal_workload_profile & workload,
+        htp_ext_thermal_rc_policy                policy,
+        double                                   soak_duration_s,
+        double                                   cooldown_duration_s,
+        double                                   dt_s) const {
+    htp_ext_thermal_sim_result res;
+    if (!rc_params_valid(params_) || !workload_valid(workload) ||
+        !std::isfinite(soak_duration_s) || !std::isfinite(cooldown_duration_s) || !std::isfinite(dt_s) ||
+        soak_duration_s <= 0.0 || cooldown_duration_s < 0.0 || dt_s <= 0.0 || dt_s > 10.0) {
+        return res;
+    }
+
+    // Start from stable standby equilibrium with rest-of-device load + ASPM idle chip power
+    const double p_standby_chip = workload.aspm_idle_power_w;
+    double t_skin = params_.ambient_c + (workload.rest_of_device_w + p_standby_chip) * params_.r_skin_amb_c_w;
+    double t_die  = t_skin + p_standby_chip * params_.r_die_skin_c_w;
+
+    res.peak_skin_c = t_skin;
+    res.peak_die_c  = t_die;
+
+    // Maximum steady-state chip power that holds skin strictly <= skin_limit_c
+    const double p_skin_cap_total = (params_.skin_limit_c - params_.ambient_c) / params_.r_skin_amb_c_w;
+    const double p_chip_sust_cap  = std::max(workload.aspm_idle_power_w, p_skin_cap_total - workload.rest_of_device_w);
+
+    const uint64_t n_soak_steps = (uint64_t) std::ceil(soak_duration_s / dt_s);
+    bool recorded_stepdown   = false;
+    bool recorded_skin_limit = false;
+
+    for (uint64_t step = 0; step < n_soak_steps; ++step) {
+        const double t_now  = (double) step * dt_s;
+        const double step_dt = std::min(dt_s, soak_duration_s - t_now);
+        if (step_dt <= 0.0) {
+            break;
+        }
+
+        double p_chip    = workload.fast_power_w;
+        double tok_rate  = workload.fast_tok_s;
+        double idle_frac = 0.0;
+
+        if (policy == HTP_EXT_THERMAL_RC_UNTHROTTLED_BURST) {
+            if (t_skin >= params_.skin_limit_c || t_die >= params_.die_limit_c) {
+                if (!recorded_stepdown) {
+                    res.time_to_stepdown_s = t_now;
+                    recorded_stepdown      = true;
+                }
+                // Emergency clamp without ASPM gating (link stays active in L0 during throttle stalls)
+                const double span = std::max(0.05, workload.sustained_power_w - workload.unpaced_idle_w);
+                const double duty = std::max(0.0, std::min(1.0, (p_chip_sust_cap - workload.unpaced_idle_w) / span));
+                p_chip    = workload.unpaced_idle_w + duty * (workload.sustained_power_w - workload.unpaced_idle_w);
+                tok_rate  = duty * workload.sustained_tok_s;
+                idle_frac = 0.0;
+            } else {
+                p_chip   = workload.burst_power_w;
+                tok_rate = workload.burst_tok_s;
+            }
+        } else {
+            // Fast-start -> step-down -> ASPM L1.2 paced duty-cycle holding T_skin <= skin_limit_c
+            const double p_target_skin = std::max(
+                workload.aspm_idle_power_w,
+                p_chip_sust_cap * 0.98);
+            if (t_skin < params_.stepdown_temp_c && t_die < params_.die_limit_c - 8.0) {
+                p_chip   = workload.fast_power_w;
+                tok_rate = workload.fast_tok_s;
+            } else if (t_skin < params_.pace_temp_c && t_die < params_.die_limit_c - 4.0) {
+                if (!recorded_stepdown) {
+                    res.time_to_stepdown_s = t_now;
+                    recorded_stepdown      = true;
+                }
+                p_chip   = workload.sustained_power_w;
+                tok_rate = workload.sustained_tok_s;
+            } else {
+                if (!recorded_stepdown) {
+                    res.time_to_stepdown_s = t_now;
+                    recorded_stepdown      = true;
+                }
+                // Proportional margin taper so T_skin approaches skin_limit_c from below with 0 violations
+                const double headroom_c = std::max(0.0, params_.skin_limit_c - 0.10 - t_skin);
+                const double band_c     = std::max(0.20, params_.skin_limit_c - 0.10 - params_.pace_temp_c);
+                const double taper      = std::min(1.0, headroom_c / band_c);
+                const double p_budget   = workload.aspm_idle_power_w +
+                                          (p_target_skin - workload.aspm_idle_power_w) * (0.80 + 0.20 * taper);
+                const double span       = std::max(0.05, workload.sustained_power_w - workload.aspm_idle_power_w);
+                const double duty       = std::max(0.0, std::min(1.0, (p_budget - workload.aspm_idle_power_w) / span));
+                p_chip    = workload.aspm_idle_power_w + duty * (workload.sustained_power_w - workload.aspm_idle_power_w);
+                tok_rate  = duty * workload.sustained_tok_s;
+                idle_frac = 1.0 - duty;
+            }
+        }
+
+        step_rc_rk2(params_, p_chip, workload.rest_of_device_w, step_dt, t_die, t_skin);
+
+        if (t_skin > res.peak_skin_c) res.peak_skin_c = t_skin;
+        if (t_die  > res.peak_die_c)  res.peak_die_c  = t_die;
+
+        if (t_skin > params_.skin_limit_c + 1e-6) {
+            res.skin_limit_violations++;
+            if (!recorded_skin_limit) {
+                res.time_to_skin_limit_s = t_now + step_dt;
+                recorded_skin_limit      = true;
+            }
+        }
+        if (t_die > params_.die_limit_c + 1e-6) {
+            res.die_limit_violations++;
+        }
+
+        res.total_tokens         += tok_rate * step_dt;
+        res.total_chip_energy_mj += p_chip * step_dt * 1000.0;
+        if (idle_frac > 0.0) {
+            const double idle_s = idle_frac * step_dt;
+            res.aspm_idle_s          += idle_s;
+            res.aspm_energy_saved_mj += (workload.unpaced_idle_w - workload.aspm_idle_power_w) * idle_s * 1000.0;
+        }
+    }
+
+    res.end_soak_skin_c = t_skin;
+    res.sustained_tok_s = res.total_tokens / soak_duration_s;
+    res.avg_mj_per_tok  = res.total_tokens > 0.0 ? (res.total_chip_energy_mj / res.total_tokens) : 0.0;
+
+    // Cooldown phase: compute idle at ASPM L1.2, track skin recovery and effective RC tau
+    const double t_eq_cool   = params_.ambient_c + (workload.rest_of_device_w + workload.aspm_idle_power_w) * params_.r_skin_amb_c_w;
+    const double t_cool_0    = t_skin;
+    const uint64_t n_cool    = (uint64_t) std::ceil(cooldown_duration_s / dt_s);
+    for (uint64_t step = 0; step < n_cool; ++step) {
+        const double t_now   = (double) step * dt_s;
+        const double step_dt = std::min(dt_s, cooldown_duration_s - t_now);
+        if (step_dt <= 0.0) {
+            break;
+        }
+        step_rc_rk2(params_, workload.aspm_idle_power_w, workload.rest_of_device_w, step_dt, t_die, t_skin);
+    }
+    res.end_cooldown_skin_c = t_skin;
+
+    if (cooldown_duration_s > 0.0 && (t_cool_0 - t_eq_cool) > 0.25 && (t_skin - t_eq_cool) > 0.05) {
+        const double ratio = (t_skin - t_eq_cool) / (t_cool_0 - t_eq_cool);
+        if (ratio > 0.0 && ratio < 1.0) {
+            res.cooling_tau_s = -cooldown_duration_s / std::log(ratio);
+        }
+    }
+
+    res.ok = true;
+    return res;
+}

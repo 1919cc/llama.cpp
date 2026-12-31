@@ -2327,6 +2327,78 @@ static int test_aspm_l1_power_gating_and_reduce_scatter_allgather() {
     return 0;
 }
 
+// Suite 37: Orion 2-node RC die+skin thermal trajectory (25-min soak + 20-min cooldown) & ASPM pacing
+static int test_orion_2node_rc_thermal_trajectory_and_pacing() {
+    htp_ext_thermal_rc_simulator sim;
+
+    // Gemma-4-E4B 4-bit vs 2-bit profiles anchored to SM8975 measurements (182 vs 109 mJ/tok at 2.6 W capped)
+    htp_ext_thermal_workload_profile w_4bit{};
+    w_4bit.burst_power_w     = 3.93;
+    w_4bit.burst_tok_s       = 15.1;
+    w_4bit.fast_power_w      = 2.60;
+    w_4bit.fast_tok_s        = 14.5;
+    w_4bit.sustained_power_w = 1.65;
+    w_4bit.sustained_tok_s   = 10.8;
+    w_4bit.aspm_idle_power_w = 0.12;
+    w_4bit.unpaced_idle_w    = 0.85;
+
+    htp_ext_thermal_workload_profile w_2bit = w_4bit;
+    w_2bit.burst_tok_s       = 25.0;
+    w_2bit.fast_tok_s        = 24.0;
+    w_2bit.sustained_tok_s   = 17.8;
+
+    // 1. Quiet-screen (2.2 W compute headroom): fast-start->step-down->ASPM paced vs unthrottled burst
+    w_4bit.rest_of_device_w = htp_ext_thermal_rc_simulator::rest_of_device_power_w(HTP_EXT_ORION_QUIET_SCREEN);
+    w_2bit.rest_of_device_w = w_4bit.rest_of_device_w;
+
+    const auto r_burst_q = sim.simulate(w_4bit, HTP_EXT_THERMAL_RC_UNTHROTTLED_BURST,   1500.0, 1200.0, 1.0);
+    const auto r_paced_q = sim.simulate(w_4bit, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED, 1500.0, 1200.0, 1.0);
+    const auto r_2bit_q  = sim.simulate(w_2bit, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED, 1500.0, 1200.0, 1.0);
+
+    CHECK(r_burst_q.ok && r_paced_q.ok && r_2bit_q.ok);
+    // Unthrottled burst breaches the 42 C skin ceiling, whereas paced policy holds 0 violations
+    CHECK(r_burst_q.skin_limit_violations > 0u);
+    CHECK(r_paced_q.skin_limit_violations == 0u);
+    CHECK(r_paced_q.die_limit_violations == 0u);
+    CHECK(r_paced_q.peak_skin_c <= sim.params().skin_limit_c + 1e-6);
+    // Paced policy delivers strictly lower mJ/token (>15% energy cut vs burst) and realistic Orion RC cooldown tau
+    CHECK(r_paced_q.avg_mj_per_tok < r_burst_q.avg_mj_per_tok * 0.85);
+    CHECK(r_paced_q.end_cooldown_skin_c < r_paced_q.end_soak_skin_c - 5.0);
+    CHECK(r_paced_q.cooling_tau_s > 250.0 && r_paced_q.cooling_tau_s < 600.0);
+    // 2-bit beats 4-bit on sustained tok/s (>1.5x) and mJ/token (<0.65x) under identical skin limit
+    CHECK(r_2bit_q.sustained_tok_s > r_paced_q.sustained_tok_s * 1.50);
+    CHECK(r_2bit_q.avg_mj_per_tok  < r_paced_q.avg_mj_per_tok * 0.65);
+
+    // 2. Busy-device (0.8 W headroom) vs screen-off (3.3 W headroom): monotonic sustained tok/s + ASPM savings
+    w_4bit.rest_of_device_w = htp_ext_thermal_rc_simulator::rest_of_device_power_w(HTP_EXT_ORION_SCREEN_OFF);
+    const auto r_off_4b = sim.simulate(w_4bit, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED, 1500.0, 1200.0, 1.0);
+    w_4bit.rest_of_device_w = htp_ext_thermal_rc_simulator::rest_of_device_power_w(HTP_EXT_ORION_BUSY_DEVICE);
+    const auto r_busy_4b = sim.simulate(w_4bit, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED, 1500.0, 1200.0, 1.0);
+    w_2bit.rest_of_device_w = w_4bit.rest_of_device_w;
+    const auto r_busy_2b = sim.simulate(w_2bit, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED, 1500.0, 1200.0, 1.0);
+
+    CHECK(r_off_4b.ok && r_busy_4b.ok && r_busy_2b.ok);
+    CHECK(r_off_4b.skin_limit_violations == 0u && r_busy_4b.skin_limit_violations == 0u);
+    CHECK(r_off_4b.sustained_tok_s > r_paced_q.sustained_tok_s);
+    CHECK(r_paced_q.sustained_tok_s > r_busy_4b.sustained_tok_s);
+    CHECK(r_busy_4b.aspm_idle_s > 100.0);
+    CHECK(r_busy_4b.aspm_energy_saved_mj > 100000.0);
+    CHECK(r_busy_2b.sustained_tok_s > r_busy_4b.sustained_tok_s * 1.50);
+
+    // 3. Fail-closed NaN / invalid RC parameter checks
+    htp_ext_thermal_rc_params bad_p{};
+    bad_p.c_skin_j_c = 0.0;
+    htp_ext_thermal_rc_simulator bad_sim(bad_p);
+    CHECK(!bad_sim.simulate(w_4bit, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED).ok);
+
+    auto bad_w = w_4bit;
+    bad_w.fast_power_w = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!sim.simulate(bad_w, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED).ok);
+    CHECK(!sim.simulate(w_4bit, HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED, -10.0, 60.0, 1.0).ok);
+
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2364,6 +2436,7 @@ int main() {
     if (test_mhi_channel_credits_nan_guard_and_tree_allreduce() != 0) return 1;
     if (test_auto_allreduce_crossover_and_multi_enpu_thermal_balancer() != 0) return 1;
     if (test_aspm_l1_power_gating_and_reduce_scatter_allgather() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 36 SUITES PASSED\n");
+    if (test_orion_2node_rc_thermal_trajectory_and_pacing() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 37 SUITES PASSED\n");
     return 0;
 }

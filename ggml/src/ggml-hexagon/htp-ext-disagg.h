@@ -270,3 +270,78 @@ private:
     double                   soc_power_w_ = 2.2;
     htp_ext_multi_enpu_stats stats_;
 };
+
+// 2-node RC die+skin thermal trajectory simulator for Orion (3.3 W sustained / 2.2 W quiet / 0.8 W busy)
+enum htp_ext_orion_use_case {
+    HTP_EXT_ORION_SCREEN_OFF   = 0, // ~0.0 W rest-of-device -> 3.3 W compute headroom
+    HTP_EXT_ORION_QUIET_SCREEN = 1, // ~1.1 W rest-of-device -> 2.2 W compute headroom
+    HTP_EXT_ORION_BUSY_DEVICE  = 2, // ~2.5 W rest-of-device -> 0.8 W compute headroom
+};
+
+enum htp_ext_thermal_rc_policy {
+    HTP_EXT_THERMAL_RC_UNTHROTTLED_BURST   = 0, // full burst until hard thermal clamp
+    HTP_EXT_THERMAL_RC_FAST_STEPDOWN_PACED = 1, // efficient fast-start -> step-down -> ASPM L1.2 paced
+};
+
+struct htp_ext_thermal_rc_params {
+    double ambient_c        = 25.0;
+    double skin_limit_c     = 42.0;
+    double die_limit_c      = 95.0;
+    double stepdown_temp_c  = 39.0; // transition fast-start -> sustained clock
+    double pace_temp_c      = 41.2; // begin ASPM L1.2 duty-cycle pacing below skin_limit_c
+    double r_die_skin_c_w   = 6.5;  // die-to-skin thermal resistance (C/W)
+    double r_die_amb_c_w    = 120.0;// die-to-ambient bypass resistance (C/W)
+    double r_skin_amb_c_w   = 5.15; // skin-to-ambient resistance (3.3 W * 5.15 = +17.0 C -> 42 C)
+    double c_die_j_c        = 4.5;  // die thermal capacitance (J/C)
+    double c_skin_j_c       = 75.0; // compact Orion chassis capacitance (J/C, tau ~ 386 s = 6.4 min)
+};
+
+struct htp_ext_thermal_workload_profile {
+    double burst_power_w     = 3.93; // full burst clock (+51% power for +4% speed)
+    double burst_tok_s       = 15.1;
+    double fast_power_w      = 2.60; // efficient capped fast-start operating point
+    double fast_tok_s        = 14.5;
+    double sustained_power_w = 1.65; // low-voltage step-down operating point
+    double sustained_tok_s   = 10.8;
+    double aspm_idle_power_w = 0.12; // SoC+eNPU ASPM L1.2 deep idle power
+    double unpaced_idle_w    = 0.85; // active-L0 idle baseline without ASPM gating
+    double rest_of_device_w  = 1.10; // display + audio + PMIC non-compute load
+};
+
+struct htp_ext_thermal_sim_result {
+    bool     ok                    = false;
+    uint32_t skin_limit_violations = 0;
+    uint32_t die_limit_violations  = 0;
+    double   time_to_stepdown_s    = 0.0;
+    double   time_to_skin_limit_s  = 0.0;
+    double   peak_skin_c           = 0.0;
+    double   peak_die_c            = 0.0;
+    double   end_soak_skin_c       = 0.0;
+    double   end_cooldown_skin_c   = 0.0;
+    double   cooling_tau_s         = 0.0;
+    double   total_tokens          = 0.0;
+    double   sustained_tok_s       = 0.0;
+    double   total_chip_energy_mj  = 0.0;
+    double   avg_mj_per_tok        = 0.0;
+    double   aspm_idle_s           = 0.0;
+    double   aspm_energy_saved_mj  = 0.0;
+};
+
+class htp_ext_thermal_rc_simulator {
+public:
+    explicit htp_ext_thermal_rc_simulator(const htp_ext_thermal_rc_params & params = htp_ext_thermal_rc_params{});
+
+    static double rest_of_device_power_w(htp_ext_orion_use_case use_case);
+
+    htp_ext_thermal_sim_result simulate(
+        const htp_ext_thermal_workload_profile & workload,
+        htp_ext_thermal_rc_policy                policy,
+        double                                   soak_duration_s     = 1500.0,
+        double                                   cooldown_duration_s = 1200.0,
+        double                                   dt_s                = 1.0) const;
+
+    const htp_ext_thermal_rc_params & params() const { return params_; }
+
+private:
+    htp_ext_thermal_rc_params params_;
+};
