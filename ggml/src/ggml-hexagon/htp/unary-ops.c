@@ -6,6 +6,7 @@
 
 #include "dma-queue.h"
 #include "dma-pipeline.h"
+#include "hex-f16.h"
 #include "hex-fastdiv.h"
 #include "hvx-exp.h"
 #include "hvx-glu.h"
@@ -2526,11 +2527,14 @@ static void clamp_f16(const void * restrict src,
     memcpy(&min, &op_params[0], sizeof(float));
     memcpy(&max, &op_params[1], sizeof(float));
 
+    const _Float16 min_f16 = hex_f32_to_f16(min);
+    const _Float16 max_f16 = hex_f32_to_f16(max);
+
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
         uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
 
-        hvx_clamp_scalar_f16_aa(dst_local, src_local, (_Float16) min, (_Float16) max, ne0);
+        hvx_clamp_scalar_f16_aa(dst_local, src_local, min_f16, max_f16, ne0);
     }
 }
 
@@ -4348,7 +4352,7 @@ static __attribute__((noinline)) void unary_apply_out_scale_rows(
             row_ptr += row_stride;
         }
     } else {
-        const HVX_Vector vs   = hvx_vec_splat_f16((_Float16) out_scale);
+        const HVX_Vector vs   = hex_vec_splat_f16_from_f32(out_scale);
         const uint32_t   nvec = ne0 >> 6;
         const uint32_t   nloe = ne0 & 63u;
         for (uint32_t r = 0; r < num_rows; ++r) {

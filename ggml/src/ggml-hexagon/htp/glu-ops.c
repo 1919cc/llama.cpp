@@ -14,6 +14,7 @@
 #include "hex-common.h"
 #include "htp-tensor.h"
 #include "htp-vtcm.h"
+#include "hex-f16.h"
 #include "glu-ops.h"
 
 #define htp_glu_preamble                                 \
@@ -1021,8 +1022,8 @@ static void swiglu_oai_f16(const _Float16 * restrict src0,
                            const uint32_t num_rows,
                            const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
-    const _Float16 alpha = (_Float16) ((const float *) (gctx->octx->op_params))[2];
-    const _Float16 limit = (_Float16) ((const float *) (gctx->octx->op_params))[3];
+    const _Float16 alpha = hex_f32_to_f16(((const float *) (gctx->octx->op_params))[2]);
+    const _Float16 limit = hex_f32_to_f16(((const float *) (gctx->octx->op_params))[3]);
 
     if ((size_t) nc * sizeof(_Float16) == src0_row_size_aligned) {
         hvx_swiglu_oai_f16_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, alpha, limit, num_rows * (uint32_t) nc);
@@ -1104,7 +1105,7 @@ static void swiglu_clamp_f16(const _Float16 * restrict src0,
                              const uint32_t                 num_rows,
                              const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
-    const _Float16 limit = (_Float16) ((const float *) (gctx->octx->op_params))[3];
+    const _Float16 limit = hex_f32_to_f16(((const float *) (gctx->octx->op_params))[3]);
 
     if ((size_t) nc * sizeof(_Float16) == src0_row_size_aligned) {
         hvx_swiglu_clamp_f16_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, limit, num_rows * (uint32_t) nc);

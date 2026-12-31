@@ -6,6 +6,7 @@
 #include <HAP_farf.h>
 
 #include "hvx-base.h"
+#include "hex-f16.h"
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
 #include "hvx-exp.h"
@@ -4661,7 +4662,7 @@ static __attribute__((noinline)) void gdn_phase5_out_tile_f16_coop(
     float scale
 ) {
     gdn_phase5_out_tile_f16(head, curr_buf, S_v, r0, d, r_rot,
-                            hvx_vec_splat_f16(scale), Q6_Vh_vsplat_R(0xfbff), Q6_Vh_vsplat_R(0x7bff));
+                            hex_vec_splat_f16_from_f32(scale), Q6_Vh_vsplat_R(0xfbff), Q6_Vh_vsplat_R(0x7bff));
 }
 
 static inline void gdn_push_o_chunk_dma(const htp_thread_t * th, const struct htp_gdn_batch_context * bctx, uint32_t i) {
@@ -4694,7 +4695,7 @@ static void gdn_hvx_phase5_worker(const htp_thread_t * th, unsigned int n, unsig
     const uint32_t r_rot       = ((i >> 1) * 4u) & 15u;
 
     if (dst->type == HTP_TYPE_F16) {
-        const HVX_Vector vscale_hf = hvx_vec_splat_f16(bctx->scale);
+        const HVX_Vector vscale_hf = hex_vec_splat_f16_from_f32(bctx->scale);
         const HVX_Vector hf_min    = Q6_Vh_vsplat_R(0xfbff);
         const HVX_Vector hf_max    = Q6_Vh_vsplat_R(0x7bff);
         for (uint32_t r0 = 0; r0 < 2u; ++r0) {

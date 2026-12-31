@@ -962,7 +962,7 @@ static void top_k_scan(const float * restrict vals, uint32_t n, uint32_t k, floa
             const HVX_Vector vv = *(const HVX_Vector *)(vals + off);
             for (uint32_t j = 0; j < vn && cnt < k; j++) {
                 union { int32_t i; float f; } u = { .i = Q6_R_vextract_VR(vv, (int) (j * 4u)) };
-                if (isnan(u.f)) {
+                if (((uint32_t) u.i & 0x7FFFFFFFu) > 0x7F800000u) {
                     best_v[cnt] = u.f;
                     best_i[cnt] = (int32_t) (off + j);
                     cnt++;

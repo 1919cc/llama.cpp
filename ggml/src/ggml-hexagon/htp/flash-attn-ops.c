@@ -10,6 +10,7 @@
 
 #include "dma-queue.h"
 #include "dma-proxy.h"
+#include "hex-f16.h"
 #include "hex-fastdiv.h"
 #include "htp-trace.h"
 #include "hmx-queue.h"
@@ -7062,7 +7063,7 @@ static __attribute__((noinline)) void fa_compute_slopes(
     } else {
         // Fallback path: G > 32 (rare configurations)
         for (uint32_t i = 0; i < G; ++i) {
-            temp_slopes[i] = (__fp16)alibi_slope(kv_head * G + i, n_head_log2, m0, m1);
+            temp_slopes[i] = hex_f32_to_f16(alibi_slope(kv_head * G + i, n_head_log2, m0, m1));
         }
     }
 
@@ -7247,12 +7248,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     }
 
     factx.has_softcap   = (kparams->logit_softcap != 0.0f);
-    factx.scale         = (__fp16) kparams->scale;
+    factx.scale         = hex_f32_to_f16(kparams->scale);
     factx.scale_f32     = kparams->scale;
     factx.max_bias      = kparams->max_bias;
     factx.logit_softcap = 0;
     if (factx.has_softcap) {
-        factx.logit_softcap = (__fp16) kparams->logit_softcap;
+        factx.logit_softcap = hex_f32_to_f16(kparams->logit_softcap);
     }
 
     factx.n_head_log2 = kparams->n_head_log2;
@@ -8176,7 +8177,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     factx.has_softcap = (kparams->logit_softcap != 0.0f);
     factx.logit_softcap = 0;
     if (factx.has_softcap) {
-        factx.logit_softcap = (__fp16) kparams->logit_softcap;
+        factx.logit_softcap = hex_f32_to_f16(kparams->logit_softcap);
     }
 
     factx.n_head_log2 = kparams->n_head_log2;
@@ -8192,7 +8193,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     factx.m_cache = octx->dma_cache_dm;
 
     for (uint32_t h = 0; h < n_head; ++h) {
-        factx.ddr->slopes[h] = (__fp16) ((kparams->max_bias > 0.0f) ? alibi_slope(h, factx.n_head_log2, factx.m0, factx.m1) : 1.0f);
+        factx.ddr->slopes[h] = hex_f32_to_f16((kparams->max_bias > 0.0f) ? alibi_slope(h, factx.n_head_log2, factx.m0, factx.m1) : 1.0f);
     }
 
     // total rows in q

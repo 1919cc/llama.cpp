@@ -3,6 +3,7 @@
 
 #include "dma-queue.h"
 #include "hex-common.h"
+#include "hex-f16.h"
 #include "htp-trace.h"
 
 #include "hvx-copy.h"
@@ -239,13 +240,9 @@ int op_fill(struct htp_ops_context * octx) {
     case HTP_TYPE_F32:
         memcpy(&fctx.splat_bits, &val_f32, sizeof(uint32_t));
         break;
-    case HTP_TYPE_F16: {
-        const _Float16 val_f16 = (_Float16) val_f32;
-        uint16_t       bits16  = 0;
-        memcpy(&bits16, &val_f16, sizeof(uint16_t));
-        fctx.splat_bits = bits16;
+    case HTP_TYPE_F16:
+        fctx.splat_bits = hex_f32_to_f16_bits(val_f32);
         break;
-    }
     default:
         return HTP_STATUS_NO_SUPPORT;
     }
