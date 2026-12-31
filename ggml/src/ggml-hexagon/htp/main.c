@@ -648,31 +648,40 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     }
     ctx->hvx_powered = true;
 
-    memset(&request, 0, sizeof(request));
-#if __HVX_ARCH__ >= 75
-    request.type                 = HAP_power_set_HMX_v2;
-    request.hmx_v2.set_power     = TRUE;
-    request.hmx_v2.power_up      = TRUE;
-    request.hmx_v2.set_clock     = TRUE;
-    request.hmx_v2.target_corner = pwr->hmx_target_corner;
-    request.hmx_v2.min_corner    = pwr->hmx_min_corner;
-    request.hmx_v2.max_corner    = pwr->hmx_max_corner;
-    request.hmx_v2.perf_mode     = hmx_perf;
-#else
-    request.type         = HAP_power_set_HMX;
-    request.hmx.power_up = TRUE;
-#endif
-    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-        FARF(ERROR, "failed to power on HMX : 0x%08x", (unsigned) err);
-        power_down(ctx);
-        return err;
-    }
+    // Defer HMX power-on to set_batch_clocks() outside BURST_PINNED so pure-HVX sessions never wake HMX
+    ctx->hmx_powered  = false;
+    ctx->clk_hmx_min  = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+    ctx->clk_hmx_max  = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+    ctx->clk_hmx_tgt  = HAP_DCVS_EXP_VCORNER_MIN_SVS;
+    ctx->clk_hmx_perf = HAP_CLK_PERF_LOW;
 
-    ctx->hmx_powered   = true;
-    ctx->clk_hmx_min   = pwr->hmx_min_corner;
-    ctx->clk_hmx_max   = pwr->hmx_max_corner;
-    ctx->clk_hmx_tgt   = pwr->hmx_target_corner;
-    ctx->clk_hmx_perf  = hmx_perf;
+    if (ctx->hmx_enabled && power_mode == HTP_POWER_MODE_BURST_PINNED) {
+        memset(&request, 0, sizeof(request));
+#if __HVX_ARCH__ >= 75
+        request.type                 = HAP_power_set_HMX_v2;
+        request.hmx_v2.set_power     = TRUE;
+        request.hmx_v2.power_up      = TRUE;
+        request.hmx_v2.set_clock     = TRUE;
+        request.hmx_v2.target_corner = pwr->hmx_target_corner;
+        request.hmx_v2.min_corner    = pwr->hmx_min_corner;
+        request.hmx_v2.max_corner    = pwr->hmx_max_corner;
+        request.hmx_v2.perf_mode     = hmx_perf;
+#else
+        request.type         = HAP_power_set_HMX;
+        request.hmx.power_up = TRUE;
+#endif
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            FARF(ERROR, "failed to power on HMX : 0x%08x", (unsigned) err);
+            power_down(ctx);
+            return err;
+        }
+
+        ctx->hmx_powered  = true;
+        ctx->clk_hmx_min  = pwr->hmx_min_corner;
+        ctx->clk_hmx_max  = pwr->hmx_max_corner;
+        ctx->clk_hmx_tgt  = pwr->hmx_target_corner;
+        ctx->clk_hmx_perf = hmx_perf;
+    }
     return AEE_SUCCESS;
 }
 
@@ -812,13 +821,16 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
         ctx->power_mode == HTP_POWER_MODE_LOW_BALANCED ||
         ctx->power_mode == HTP_POWER_MODE_BALANCED;
     const bool gate_no_hmx = no_hmx &&
-                             (low_power_mode || balanced_mode ||
+                             (use_cap || low_power_mode || balanced_mode ||
                               ctx->power_mode == HTP_POWER_MODE_ADAPTIVE ||
                               ctx->power_mode == HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE);
     uint8_t  hmx_gate  = (use_mb || gate_no_hmx) ? mbc->hmx_gate : 0;
     uint32_t bus_perf  = htp_mode_bus_perf(ctx->power_mode, use_mb);
     uint32_t core_perf = htp_mode_core_perf(ctx->power_mode, use_mb, no_hmx);
     uint8_t  sleep_dis = htp_mode_lpm_level(ctx->power_mode, use_mb);
+    if (use_cap && sleep_dis == HAP_DCVS_LPM_LEVEL1) {
+        sleep_dis = HAP_DCVS_LPM_LEVEL2;
+    }
 
     if (has_ovr) {
         const uint32_t ov_core  = HTP_CLK_OVR_CORE(clk_ovr);
@@ -859,7 +871,7 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
         else if (ov_lpm == 2) sleep_dis = HAP_DCVS_LPM_ENABLE_ALL;
     }
 
-    const bool want_hmx_power = !(no_hmx && hmx_gate != 0);
+    const bool want_hmx_power = ctx->hmx_enabled && !(no_hmx && hmx_gate != 0);
     // Drop HMX clock to MIN_SVS on pure-HVX batches (except BURST_PINNED) to avoid pinning the shared NSP rail
     if (!want_hmx_power || (no_hmx && ctx->power_mode != HTP_POWER_MODE_BURST_PINNED)) {
         hmx_min = hmx_max = hmx_tgt = HAP_DCVS_EXP_VCORNER_MIN_SVS;
@@ -908,10 +920,10 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
 #if (__HEXAGON_ARCH__ >= 79)
         HAP_set_dcvs_v3_protected_bus_corners(&request, prot_bus);
         HAP_set_ddr_perf_mode(&request, ddr_perf);
-        if (bus_perf != HAP_DCVS_CLK_PERF_HIGH || ctx->clk_bus_perf != HAP_DCVS_CLK_PERF_HIGH) {
+        if (!ctx->clk_valid || bus_perf != ctx->clk_bus_perf) {
             HAP_set_dcvs_v3_bus_perf_mode(&request, (HAP_dcvs_clk_perf_mode_t) bus_perf);
         }
-        if (core_perf != HAP_DCVS_CLK_PERF_HIGH || ctx->clk_core_perf != HAP_DCVS_CLK_PERF_HIGH) {
+        if (!ctx->clk_valid || core_perf != ctx->clk_core_perf) {
             HAP_set_dcvs_v3_core_perf_mode(&request, (HAP_dcvs_clk_perf_mode_t) core_perf);
         }
 #endif
@@ -1141,6 +1153,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
 
+    ctx->hmx_enabled = (n_hmx != 0);
     if ((err = power_up(ctx, power_mode)) != AEE_SUCCESS) {
         htp_iface_stop(handle);
         return err;
@@ -1180,7 +1193,6 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         return AEE_ENOMEMORY;
     }
 
-    ctx->hmx_enabled = n_hmx;
     ctx->hmx_queue   = NULL;
     if (n_hmx) {
         void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
@@ -1703,6 +1715,15 @@ static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct 
 static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
     if (b->base) return true; // already mapped
 
+    // Reuse an already-mapped slot if the same fd appears multiple times in one batch
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+        struct htp_mmap *m = &ctx->mmap[i];
+        if (m->size >= b->size && m->fd == b->fd && m->flags == b->flags) {
+            b->base = m->base;
+            return true;
+        }
+    }
+
     // find unused mapping
     for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
@@ -1809,8 +1830,9 @@ static bool prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, uint
     uint64_t offset = t->data;
     uint32_t bi     = t->bi;
 
-    if (bi >= n_bufs) {
-        FARF(ERROR, "prep-tensor #%u: invalid buffer index %u (n-bufs %u)", idx, bi, n_bufs);
+    if (bi >= n_bufs || bufs[bi].base == 0 || offset > bufs[bi].size) {
+        FARF(ERROR, "prep-tensor #%u: invalid buffer index %u (n-bufs %u) or offset %llu (buf size %llu)",
+             idx, bi, n_bufs, (unsigned long long) offset, bi < n_bufs ? (unsigned long long) bufs[bi].size : 0ULL);
         return false;
     }
 
@@ -1935,10 +1957,16 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     const uint64_t t_size  = (uint64_t) sizeof(struct htp_tensor)    * n_tens;
     const uint64_t o_size  = (uint64_t) sizeof(struct htp_op_desc)   * n_ops;
     const uint64_t p_size  = (uint64_t) sizeof(struct htp_prof_desc) * n_ops;
-    const uint64_t tr_size = (uint64_t) ctx->n_threads * req->n_traces * sizeof(struct htp_trace_desc);
-    const uint64_t total_size = b_size + t_size + o_size + p_size + tr_size;
+    const uint64_t tr_elems = (uint64_t) ctx->n_threads * (uint64_t) req->n_traces;
+    const bool     tr_ovf   = tr_elems > (UINT64_MAX / sizeof(struct htp_trace_desc));
+    const uint64_t tr_size  = tr_ovf ? UINT64_MAX : tr_elems * sizeof(struct htp_trace_desc);
+    const uint64_t hdr_size = b_size + t_size + o_size + p_size;
+    const bool     sz_ovf   = tr_ovf || (hdr_size < b_size) || (tr_size > UINT64_MAX - hdr_size);
+    const uint64_t total_size = sz_ovf ? UINT64_MAX : (hdr_size + tr_size);
 
-    if (!dbuf->ptr || n_bufs > HTP_OP_MAX_BUFS || n_tens > HTP_OP_MAX_TENSORS || (uint64_t) dbuf->size < total_size) {
+    if (!dbuf->ptr || (uintptr_t) dbuf->ptr < dbuf->offset ||
+        n_bufs > HTP_OP_MAX_BUFS || n_tens > HTP_OP_MAX_TENSORS ||
+        sz_ovf || (uint64_t) dbuf->size < total_size) {
         FARF(ERROR, "invalid opbatch request ptr %p size %u (req %llu) bufs %u tens %u",
              dbuf->ptr, dbuf->size, (unsigned long long) total_size, n_bufs, n_tens);
         send_opbatch_rsp(ctx, req, dbuf, HTP_STATUS_INVAL_PARAMS, NULL);
@@ -1967,7 +1995,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     if (ctx->profiler == HTP_PROF_TRACE) {
         struct htp_trace_desc * trace_events = (struct htp_trace_desc *) (m_ptr + p_size);
         for (uint32_t t = 0; t < ctx->n_threads; t++) {
-            ctx->trace[t].events     = &trace_events[t * req->n_traces];
+            ctx->trace[t].events     = &trace_events[(size_t) t * (size_t) req->n_traces];
             ctx->trace[t].max_events = req->n_traces;
         }
     }
