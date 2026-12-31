@@ -275,15 +275,68 @@ static inline void hvx_vlut16_nibble_gemv_128x4_scalar(
     hvx_vlut16_nibble_gemv_128x1_scalar(out4 + 3u * HVX_Q2_VLUT_TILE_ROWS, pk, luts3, n_bytes);
 }
 
+static inline int hvx_q2_vlut_isfinite_f32(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    return (u & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline float hvx_q2_vlut_sanitize_scalar_f32(float x) {
+    return hvx_q2_vlut_isfinite_f32(x) ? x : 0.0f;
+}
+
+static inline void hvx_q1_0_apply_scale_bias_f32(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const float * __restrict__ d_row,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_row == NULL || valid_rows == 0u || !hvx_q2_vlut_isfinite_f32(act_scale)) {
+        return;
+    }
+    const uint32_t rows = (valid_rows < HVX_Q2_VLUT_TILE_ROWS) ? valid_rows : HVX_Q2_VLUT_TILE_ROWS;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const float a   = hvx_q2_vlut_sanitize_scalar_f32(acc_f32[r]);
+        const float d   = hvx_q2_vlut_sanitize_scalar_f32(d_row[r]);
+        const float b   = (bias_opt != NULL) ? hvx_q2_vlut_sanitize_scalar_f32(bias_opt[r]) : 0.0f;
+        const float res = a + (act_scale * d) * (float) dot_i32[r] + b;
+        acc_f32[r]      = hvx_q2_vlut_sanitize_scalar_f32(res);
+    }
+}
+
 static inline void hvx_q1_0_apply_scale_f32(
         float * __restrict__ acc_f32,
         const int32_t * __restrict__ dot_i32,
         const float * __restrict__ d_row,
         float act_scale,
         uint32_t valid_rows) {
+    hvx_q1_0_apply_scale_bias_f32(acc_f32, dot_i32, d_row, NULL, act_scale, valid_rows);
+}
+
+static inline void hvx_q2_k_apply_scale_min_bias_f32(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const float * __restrict__ d_row,
+        const float * __restrict__ m_row,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        int32_t act_sum,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_row == NULL || m_row == NULL ||
+        valid_rows == 0u || !hvx_q2_vlut_isfinite_f32(act_scale)) {
+        return;
+    }
     const uint32_t rows = (valid_rows < HVX_Q2_VLUT_TILE_ROWS) ? valid_rows : HVX_Q2_VLUT_TILE_ROWS;
+    const float f_sum   = (float) act_sum;
+    const float neg_as  = -act_scale * f_sum;
     for (uint32_t r = 0; r < rows; ++r) {
-        acc_f32[r] += act_scale * d_row[r] * (float) dot_i32[r];
+        const float a   = hvx_q2_vlut_sanitize_scalar_f32(acc_f32[r]);
+        const float d   = hvx_q2_vlut_sanitize_scalar_f32(d_row[r]);
+        const float m   = hvx_q2_vlut_sanitize_scalar_f32(m_row[r]);
+        const float b   = (bias_opt != NULL) ? hvx_q2_vlut_sanitize_scalar_f32(bias_opt[r]) : 0.0f;
+        const float res = a + ((d * act_scale) * (float) dot_i32[r] + m * neg_as) + b;
+        acc_f32[r]      = hvx_q2_vlut_sanitize_scalar_f32(res);
     }
 }
 
@@ -295,11 +348,7 @@ static inline void hvx_q2_k_apply_scale_min_f32(
         float act_scale,
         int32_t act_sum,
         uint32_t valid_rows) {
-    const uint32_t rows = (valid_rows < HVX_Q2_VLUT_TILE_ROWS) ? valid_rows : HVX_Q2_VLUT_TILE_ROWS;
-    const float f_sum   = (float) act_sum;
-    for (uint32_t r = 0; r < rows; ++r) {
-        acc_f32[r] += act_scale * (d_row[r] * (float) dot_i32[r] - m_row[r] * f_sum);
-    }
+    hvx_q2_k_apply_scale_min_bias_f32(acc_f32, dot_i32, d_row, m_row, NULL, act_scale, act_sum, valid_rows);
 }
 
 // Portable zero-LUT scalar T-SAR equivalents (host tests & non-Hexagon fallback).
@@ -1111,6 +1160,110 @@ static inline void hvx_q2_k_tsar_gemv_128x4(
         act_sums4[1] = s1;
         act_sums4[2] = s2;
         act_sums4[3] = s3;
+    }
+}
+
+static inline HVX_Vector hvx_q2_vlut_splat_f32(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return Q6_V_vsplat_R((int32_t) u);
+}
+
+static inline HVX_Vector hvx_q2_vlut_sanitize_f32_hvx(HVX_Vector v) {
+    const HVX_Vector     exp_mask = Q6_V_vsplat_R(0x7F800000);
+    const HVX_VectorPred bad      = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v, exp_mask), exp_mask);
+    return Q6_V_vmux_QVV(bad, Q6_V_vzero(), v);
+}
+
+static inline HVX_Vector hvx_q2_vlut_mul_f32_hvx(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vmpy_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+#endif
+}
+
+static inline HVX_Vector hvx_q2_vlut_add_f32_hvx(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vadd_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+#endif
+}
+
+// HVX vectorized FP32 scale + optional bias epilogue for Q1_0 / Q2_0 (0 spills, NaN/Inf sanitized).
+static inline void hvx_q1_0_apply_scale_bias_f32_hvx(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const float * __restrict__ d_row,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_row == NULL || valid_rows == 0u || !hvx_q2_vlut_isfinite_f32(act_scale)) {
+        return;
+    }
+    const uint32_t   rows  = (valid_rows < HVX_Q2_VLUT_TILE_ROWS) ? valid_rows : HVX_Q2_VLUT_TILE_ROWS;
+    const HVX_Vector v_asc = hvx_q2_vlut_splat_f32(act_scale);
+    const uint32_t   nvec  = rows >> 5;
+    const uint32_t   nloe  = rows & 31u;
+    for (uint32_t i = 0; i < nvec; ++i) {
+        const uint32_t off = i << 5;
+        HVX_Vector vdot = Q6_Vsf_equals_Vw(*(const HVX_UVector *) (dot_i32 + off));
+        HVX_Vector vd   = hvx_q2_vlut_sanitize_f32_hvx(*(const HVX_UVector *) (d_row + off));
+        HVX_Vector vacc = hvx_q2_vlut_sanitize_f32_hvx(*(const HVX_UVector *) (acc_f32 + off));
+        HVX_Vector term = hvx_q2_vlut_mul_f32_hvx(hvx_q2_vlut_mul_f32_hvx(vd, v_asc), vdot);
+        HVX_Vector out  = hvx_q2_vlut_add_f32_hvx(vacc, term);
+        if (bias_opt != NULL) {
+            out = hvx_q2_vlut_add_f32_hvx(out, hvx_q2_vlut_sanitize_f32_hvx(*(const HVX_UVector *) (bias_opt + off)));
+        }
+        *(HVX_UVector *) (acc_f32 + off) = hvx_q2_vlut_sanitize_f32_hvx(out);
+    }
+    if (nloe) {
+        const uint32_t base = nvec << 5;
+        hvx_q1_0_apply_scale_bias_f32(
+            acc_f32 + base, dot_i32 + base, d_row + base,
+            bias_opt != NULL ? (bias_opt + base) : NULL, act_scale, nloe);
+    }
+}
+
+// HVX vectorized FP32 asymmetric scale/min + optional bias epilogue for Q2_K (0 spills, NaN/Inf sanitized).
+static inline void hvx_q2_k_apply_scale_min_bias_f32_hvx(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const float * __restrict__ d_row,
+        const float * __restrict__ m_row,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        int32_t act_sum,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_row == NULL || m_row == NULL ||
+        valid_rows == 0u || !hvx_q2_vlut_isfinite_f32(act_scale)) {
+        return;
+    }
+    const uint32_t   rows   = (valid_rows < HVX_Q2_VLUT_TILE_ROWS) ? valid_rows : HVX_Q2_VLUT_TILE_ROWS;
+    const HVX_Vector v_asc  = hvx_q2_vlut_splat_f32(act_scale);
+    const HVX_Vector v_asum = hvx_q2_vlut_splat_f32(-act_scale * (float) act_sum);
+    const uint32_t   nvec   = rows >> 5;
+    const uint32_t   nloe   = rows & 31u;
+    for (uint32_t i = 0; i < nvec; ++i) {
+        const uint32_t off = i << 5;
+        HVX_Vector vdot   = Q6_Vsf_equals_Vw(*(const HVX_UVector *) (dot_i32 + off));
+        HVX_Vector vd     = hvx_q2_vlut_sanitize_f32_hvx(*(const HVX_UVector *) (d_row + off));
+        HVX_Vector vm     = hvx_q2_vlut_sanitize_f32_hvx(*(const HVX_UVector *) (m_row + off));
+        HVX_Vector vacc   = hvx_q2_vlut_sanitize_f32_hvx(*(const HVX_UVector *) (acc_f32 + off));
+        HVX_Vector term_d = hvx_q2_vlut_mul_f32_hvx(hvx_q2_vlut_mul_f32_hvx(vd, v_asc), vdot);
+        HVX_Vector term_m = hvx_q2_vlut_mul_f32_hvx(vm, v_asum);
+        HVX_Vector out    = hvx_q2_vlut_add_f32_hvx(vacc, hvx_q2_vlut_add_f32_hvx(term_d, term_m));
+        if (bias_opt != NULL) {
+            out = hvx_q2_vlut_add_f32_hvx(out, hvx_q2_vlut_sanitize_f32_hvx(*(const HVX_UVector *) (bias_opt + off)));
+        }
+        *(HVX_UVector *) (acc_f32 + off) = hvx_q2_vlut_sanitize_f32_hvx(out);
+    }
+    if (nloe) {
+        const uint32_t base = nvec << 5;
+        hvx_q2_k_apply_scale_min_bias_f32(
+            acc_f32 + base, dot_i32 + base, d_row + base, m_row + base,
+            bias_opt != NULL ? (bias_opt + base) : NULL, act_scale, act_sum, nloe);
     }
 }
 

@@ -368,6 +368,86 @@ static int test_tsar_zero_lut_batched_128x4() {
     return 0;
 }
 
+static int test_fused_f32_epilogue_and_nan_guards() {
+    const uint32_t partial_rows = 93u;
+    std::vector<int32_t> dot(HVX_Q2_VLUT_TILE_ROWS);
+    std::vector<float>   d_row(HVX_Q2_VLUT_TILE_ROWS);
+    std::vector<float>   m_row(HVX_Q2_VLUT_TILE_ROWS);
+    std::vector<float>   bias(HVX_Q2_VLUT_TILE_ROWS);
+    std::vector<float>   acc_q1(HVX_Q2_VLUT_TILE_ROWS, -7.25f);
+    std::vector<float>   acc_q2k(HVX_Q2_VLUT_TILE_ROWS, -7.25f);
+
+    for (uint32_t r = 0; r < HVX_Q2_VLUT_TILE_ROWS; ++r) {
+        dot[r]   = (int32_t) (r * 53u) - 3000;
+        d_row[r] = 0.01f + 0.0004f * (float) r;
+        m_row[r] = 0.006f + 0.0002f * (float) (r % 13u);
+        bias[r]  = -0.5f + 0.015f * (float) r;
+        if (r < partial_rows) {
+            acc_q1[r]  = 0.25f * (float) (r % 7u);
+            acc_q2k[r] = 0.25f * (float) (r % 7u);
+        }
+    }
+
+    // Inject NaN / +Inf / -Inf into inputs and verify zero non-finite leakage while tail rows stay untouched.
+    d_row[5]    = NAN;
+    m_row[11]   = INFINITY;
+    acc_q1[19]  = -INFINITY;
+    acc_q2k[19] = -INFINITY;
+    bias[37]    = NAN;
+    d_row[71]   = 1e38f; // triggers overflow with large dot_i32 -> sanitized to 0
+
+    const float   act_scale = 0.0625f;
+    const int32_t act_sum   = -4096;
+    std::vector<float> exp_q1(acc_q1);
+    std::vector<float> exp_q2k(acc_q2k);
+
+    hvx_q1_0_apply_scale_bias_f32(acc_q1.data(), dot.data(), d_row.data(), bias.data(), act_scale, partial_rows);
+    hvx_q2_k_apply_scale_min_bias_f32(
+        acc_q2k.data(), dot.data(), d_row.data(), m_row.data(), bias.data(), act_scale, act_sum, partial_rows);
+
+    for (uint32_t r = 0; r < HVX_Q2_VLUT_TILE_ROWS; ++r) {
+        if (r >= partial_rows) {
+            if (acc_q1[r] != -7.25f || acc_q2k[r] != -7.25f) {
+                std::printf("FAIL suite7: tail sentinel overwritten at r=%u\n", r);
+                return 1;
+            }
+            continue;
+        }
+        if (!std::isfinite(acc_q1[r]) || !std::isfinite(acc_q2k[r])) {
+            std::printf("FAIL suite7: non-finite leaked at r=%u\n", r);
+            return 1;
+        }
+        const float a0 = std::isfinite(exp_q1[r]) ? exp_q1[r] : 0.0f;
+        const float d0 = std::isfinite(d_row[r]) ? d_row[r] : 0.0f;
+        const float m0 = std::isfinite(m_row[r]) ? m_row[r] : 0.0f;
+        const float b0 = std::isfinite(bias[r]) ? bias[r] : 0.0f;
+        float ref1 = a0 + (act_scale * d0) * (float) dot[r] + b0;
+        if (!std::isfinite(ref1)) ref1 = 0.0f;
+        float ref2 = a0 + ((d0 * act_scale) * (float) dot[r] + m0 * (-act_scale * (float) act_sum)) + b0;
+        if (!std::isfinite(ref2)) ref2 = 0.0f;
+        if (std::fabs(acc_q1[r] - ref1) > 1e-4f || std::fabs(acc_q2k[r] - ref2) > 1e-4f) {
+            std::printf("FAIL suite7: epilogue mismatch r=%u q1=(%.6g vs %.6g) q2k=(%.6g vs %.6g)\n",
+                        r, acc_q1[r], ref1, acc_q2k[r], ref2);
+            return 1;
+        }
+    }
+
+    // Fail-closed guards: non-finite act_scale, null pointers, and valid_rows=0 must be safe no-ops.
+    std::vector<float> snap = acc_q2k;
+    hvx_q1_0_apply_scale_bias_f32(acc_q1.data(), dot.data(), d_row.data(), bias.data(), NAN, partial_rows);
+    hvx_q2_k_apply_scale_min_bias_f32(acc_q2k.data(), dot.data(), d_row.data(), m_row.data(), bias.data(), INFINITY, act_sum, partial_rows);
+    hvx_q1_0_apply_scale_bias_f32(nullptr, dot.data(), d_row.data(), bias.data(), act_scale, partial_rows);
+    hvx_q2_k_apply_scale_min_bias_f32(acc_q2k.data(), nullptr, d_row.data(), m_row.data(), bias.data(), act_scale, act_sum, partial_rows);
+    hvx_q2_k_apply_scale_min_bias_f32(acc_q2k.data(), dot.data(), d_row.data(), m_row.data(), bias.data(), act_scale, act_sum, 0u);
+    if (std::memcmp(snap.data(), acc_q2k.data(), snap.size() * sizeof(float)) != 0) {
+        std::printf("FAIL suite7: fail-closed guard mutated output buffer\n");
+        return 1;
+    }
+
+    std::printf("PASS suite7: Q1_0/Q2_0/Q2_K fused FP32 scale+min+bias epilogue, tail & NaN/Inf guards\n");
+    return 0;
+}
+
 int main() {
     int fails = 0;
     fails += test_q1_0_pack_and_gemv();
@@ -376,6 +456,7 @@ int main() {
     fails += test_worst_case_int16_overflow_guard();
     fails += test_tsar_zero_lut_equivalence();
     fails += test_tsar_zero_lut_batched_128x4();
-    std::printf("HVX_Q2_VLUT_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
+    fails += test_fused_f32_epilogue_and_nan_guards();
+    std::printf("HVX_Q2_VLUT_SUITES_PASSED=%d/7 FAILS=%d\n", 7 - fails, fails);
     return fails ? 1 : 0;
 }
