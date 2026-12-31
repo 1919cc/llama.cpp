@@ -393,8 +393,13 @@ static inline void reglut_accum_group_neon(
 
 // Multiply-free batched dot over K (multiple of 128) for one 16-row tile and N_BATCH in [1, 4].
 // Output dst[n * M_stride + m] for n in [0, n_batch), m in [0, 16).
-template <uint32_t N_BATCH>
-static inline void reglut_tile_gemm_16xN(
+// When ACCUM is true, accumulates into existing dst_cols[n][0..15] without a temporary buffer.
+// Keep out-of-line under Clang LTO to avoid AArch64 SelectionDAG blowup across N_BATCH instantiations.
+template <uint32_t N_BATCH, bool ACCUM = false>
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void reglut_tile_gemm_16xN(
         const reglut_tile_16x128 * w_blocks,      // n_kb blocks along K
         const reglut_act_luts_128 * const a_luts[N_BATCH], // each points to n_kb blocks
         uint32_t n_kb,
@@ -404,10 +409,17 @@ static inline void reglut_tile_gemm_16xN(
 #if HTP_REGLUT_ARM64_NEON
     float32x4_t f_acc[N_BATCH][4];
     for (uint32_t n = 0; n < N_BATCH; ++n) {
-        f_acc[n][0] = vdupq_n_f32(0.0f);
-        f_acc[n][1] = vdupq_n_f32(0.0f);
-        f_acc[n][2] = vdupq_n_f32(0.0f);
-        f_acc[n][3] = vdupq_n_f32(0.0f);
+        if constexpr (ACCUM) {
+            f_acc[n][0] = vld1q_f32(dst_cols[n] + 0);
+            f_acc[n][1] = vld1q_f32(dst_cols[n] + 4);
+            f_acc[n][2] = vld1q_f32(dst_cols[n] + 8);
+            f_acc[n][3] = vld1q_f32(dst_cols[n] + 12);
+        } else {
+            f_acc[n][0] = vdupq_n_f32(0.0f);
+            f_acc[n][1] = vdupq_n_f32(0.0f);
+            f_acc[n][2] = vdupq_n_f32(0.0f);
+            f_acc[n][3] = vdupq_n_f32(0.0f);
+        }
     }
 
     const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
@@ -496,7 +508,13 @@ static inline void reglut_tile_gemm_16xN(
     }
 #else
     float f_acc[N_BATCH][REGLUT_M_TILE];
-    std::memset(f_acc, 0, sizeof(f_acc));
+    if constexpr (ACCUM) {
+        for (uint32_t n = 0; n < N_BATCH; ++n) {
+            std::memcpy(f_acc[n], dst_cols[n], REGLUT_M_TILE * sizeof(float));
+        }
+    } else {
+        std::memset(f_acc, 0, sizeof(f_acc));
+    }
     for (uint32_t kb = 0; kb < n_kb; ++kb) {
         const reglut_tile_16x128 & wt = w_blocks[kb];
         int16_t acc[N_BATCH][REGLUT_M_TILE];
@@ -573,19 +591,62 @@ static inline void reglut_tsar_gemv(
 
         for (uint32_t mt = 0; mt < n_mt; ++mt) {
             const reglut_tile_16x128 * wt = w_tiles + (size_t) mt * n_kb + kb0;
-            float * out = dst + (size_t) mt * REGLUT_M_TILE;
+            float * dc[1] = { dst + (size_t) mt * REGLUT_M_TILE };
             if (kb0 == 0) {
-                float * dc[1] = { out };
-                reglut_tile_gemm_16xN<1>(wt, al, kb_cnt, dc);
+                reglut_tile_gemm_16xN<1, false>(wt, al, kb_cnt, dc);
             } else {
-                float partial[REGLUT_M_TILE];
-                float * dc[1] = { partial };
-                reglut_tile_gemm_16xN<1>(wt, al, kb_cnt, dc);
-                for (uint32_t m = 0; m < REGLUT_M_TILE; ++m) {
-                    out[m] += partial[m];
+                reglut_tile_gemm_16xN<1, true>(wt, al, kb_cnt, dc);
+            }
+        }
+    }
+}
+
+// T-SAR zero-heap L1D-tiled batched NEON GEMM (arbitrary N >= 1, grouped in N=4 MTP batches):
+// builds split-byte LUTs into a fixed 44 KiB L1D-resident stack tile (4 x KB_TILE=4 blocks)
+// per K-tile, eliminating heap allocation and amortizing 3-trit weight reads 4x across tokens.
+static inline void reglut_tsar_gemm_batched(
+        const reglut_tile_16x128 * w_tiles, // [M/16][K/128]
+        const reglut_act_q8_128  * a_q8,    // [N][K/128]
+        uint32_t M,
+        uint32_t K,
+        uint32_t N,
+        float * dst) {                      // [N][M]
+    static constexpr uint32_t KB_TILE = 4;
+    const uint32_t n_mt = M / REGLUT_M_TILE;
+    const uint32_t n_kb = K / QK_REGLUT;
+    reglut_act_luts_128 l1_luts[4][KB_TILE];
+
+    uint32_t n0 = 0;
+    while (n0 + 4 <= N) {
+        const reglut_act_luts_128 * al[4] = { l1_luts[0], l1_luts[1], l1_luts[2], l1_luts[3] };
+        for (uint32_t kb0 = 0; kb0 < n_kb; kb0 += KB_TILE) {
+            const uint32_t kb_cnt = (kb0 + KB_TILE <= n_kb) ? KB_TILE : (n_kb - kb0);
+            for (uint32_t t = 0; t < 4u; ++t) {
+                for (uint32_t j = 0; j < kb_cnt; ++j) {
+                    reglut_build_act_luts_128(&a_q8[(size_t) (n0 + t) * n_kb + kb0 + j], &l1_luts[t][j]);
+                }
+            }
+            for (uint32_t mt = 0; mt < n_mt; ++mt) {
+                const reglut_tile_16x128 * wt = w_tiles + (size_t) mt * n_kb + kb0;
+                float * dc[4] = {
+                    dst + (size_t) (n0 + 0) * M + mt * REGLUT_M_TILE,
+                    dst + (size_t) (n0 + 1) * M + mt * REGLUT_M_TILE,
+                    dst + (size_t) (n0 + 2) * M + mt * REGLUT_M_TILE,
+                    dst + (size_t) (n0 + 3) * M + mt * REGLUT_M_TILE,
+                };
+                if (kb0 == 0) {
+                    reglut_tile_gemm_16xN<4, false>(wt, al, kb_cnt, dc);
+                } else {
+                    reglut_tile_gemm_16xN<4, true>(wt, al, kb_cnt, dc);
                 }
             }
         }
+        n0 += 4;
+    }
+
+    while (n0 < N) {
+        reglut_tsar_gemv(w_tiles, a_q8 + (size_t) n0 * n_kb, M, K, dst + (size_t) n0 * M);
+        ++n0;
     }
 }
 

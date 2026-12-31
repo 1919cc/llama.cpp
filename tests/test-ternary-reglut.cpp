@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <random>
+#include <tuple>
 #include <vector>
 
 using namespace htp_ternary_reglut;
@@ -282,6 +283,90 @@ int main() {
         if (lut_exact && max_rel < 1e-5 && speed_ok) ++suites_passed; else ++fails;
     }
 
-    std::printf("TERNARY_REGLUT_SUITES_PASSED=%d/5 FAILS=%d\n", suites_passed, fails);
+    // Suite 6: T-SAR zero-heap L1D-tiled batched GEMM (N=3 tail, N=4 MTP, N=5 mixed) + benchmark vs heap GEMM
+    {
+        std::mt19937 rng(13006);
+        std::uniform_int_distribution<int> d_q(-127, 127);
+        std::uniform_int_distribution<int> d_trit(-1, 1);
+        std::uniform_real_distribution<float> d_sc(0.02f, 0.25f);
+
+        double max_rel = 0.0;
+        const std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> cases = {
+            { 48u, 1536u, 3u },
+            { 64u, 1024u, 5u },
+            { 512u, 4096u, 4u },
+        };
+        double bench_heap_us = 0.0;
+        double bench_tsar_us = 0.0;
+        double bench_t1x4_us = 0.0;
+        float  sink = 0.0f;
+
+        for (const auto & tc : cases) {
+            const uint32_t M = std::get<0>(tc);
+            const uint32_t K = std::get<1>(tc);
+            const uint32_t N = std::get<2>(tc);
+            const uint32_t n_mt = M / REGLUT_M_TILE;
+            const uint32_t n_kb = K / QK_REGLUT;
+            std::vector<reglut_tile_16x128> w_tiles((size_t) n_mt * n_kb);
+            for (uint32_t mt = 0; mt < n_mt; ++mt) {
+                for (uint32_t kb = 0; kb < n_kb; ++kb) {
+                    int8_t trits[REGLUT_M_TILE * QK_REGLUT];
+                    float scales[REGLUT_M_TILE];
+                    for (uint32_t m = 0; m < REGLUT_M_TILE; ++m) {
+                        scales[m] = (mt == 0 && m == 0) ? 0.0f : d_sc(rng); // include zero-scale row check
+                        for (uint32_t i = 0; i < QK_REGLUT; ++i) trits[m * QK_REGLUT + i] = (int8_t) d_trit(rng);
+                    }
+                    reglut_pack_tile_16x128(trits, scales, &w_tiles[(size_t) mt * n_kb + kb]);
+                }
+            }
+            std::vector<reglut_act_q8_128> a_q8((size_t) N * n_kb);
+            for (uint32_t n = 0; n < N; ++n) {
+                for (uint32_t kb = 0; kb < n_kb; ++kb) {
+                    a_q8[(size_t) n * n_kb + kb].d = 0.04f + 0.01f * (float) n;
+                    for (uint32_t i = 0; i < QK_REGLUT; ++i) {
+                        a_q8[(size_t) n * n_kb + kb].qs[i] = (int8_t) d_q(rng);
+                    }
+                }
+            }
+            std::vector<float> out_ref((size_t) N * M, 0.0f);
+            std::vector<float> out_tsar((size_t) N * M, 0.0f);
+            reglut_gemm_batched(w_tiles.data(), a_q8.data(), M, K, N, out_ref.data());
+            reglut_tsar_gemm_batched(w_tiles.data(), a_q8.data(), M, K, N, out_tsar.data());
+
+            for (size_t i = 0; i < (size_t) N * M; ++i) {
+                const double rel = std::fabs((double) out_tsar[i] - (double) out_ref[i]) / (std::fabs((double) out_ref[i]) + 1e-6);
+                if (rel > max_rel) max_rel = rel;
+            }
+            sink += out_tsar[0];
+
+            if (M == 512u && K == 4096u && N == 4u) {
+                constexpr int ITERS = 30;
+                auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < ITERS; ++it) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        reglut_tsar_gemv(w_tiles.data(), a_q8.data() + (size_t) n * n_kb, M, K, out_ref.data() + (size_t) n * M);
+                    }
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                for (int it = 0; it < ITERS; ++it) {
+                    reglut_gemm_batched(w_tiles.data(), a_q8.data(), M, K, N, out_ref.data());
+                }
+                auto t2 = std::chrono::steady_clock::now();
+                for (int it = 0; it < ITERS; ++it) {
+                    reglut_tsar_gemm_batched(w_tiles.data(), a_q8.data(), M, K, N, out_tsar.data());
+                }
+                auto t3 = std::chrono::steady_clock::now();
+                bench_t1x4_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / ITERS;
+                bench_heap_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / ITERS;
+                bench_tsar_us = std::chrono::duration<double, std::micro>(t3 - t2).count() / ITERS;
+            }
+        }
+        std::printf("Suite 6 (T-SAR L1D batched GEMM 512x4096x4, 0B heap): max_rel=%.2e t1x4=%.1f us heap_n4=%.1f us tsar_n4=%.1f us vs_t1x4=%.2fx vs_heap=%.2fx sink=%.2f\n",
+                    max_rel, bench_t1x4_us, bench_heap_us, bench_tsar_us,
+                    bench_t1x4_us / (bench_tsar_us + 1e-9), bench_heap_us / (bench_tsar_us + 1e-9), sink);
+        if (max_rel < 1e-5 && bench_tsar_us < bench_t1x4_us) ++suites_passed; else ++fails;
+    }
+
+    std::printf("TERNARY_REGLUT_SUITES_PASSED=%d/6 FAILS=%d\n", suites_passed, fails);
     return fails ? 1 : 0;
 }
