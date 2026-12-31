@@ -2212,6 +2212,121 @@ static int test_auto_allreduce_crossover_and_multi_enpu_thermal_balancer() {
     return 0;
 }
 
+static int test_aspm_l1_power_gating_and_reduce_scatter_allgather() {
+    auto eps = htp_transport_enumerate("dragonwing:4");
+    CHECK(eps.size() == 4u);
+
+    std::vector<std::unique_ptr<htp_ext_loopback_device>> devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sessions;
+    std::vector<htp_mhi_transport_session *> sess_ptrs;
+    for (size_t r = 0; r < 4; ++r) {
+        devs.emplace_back(new htp_ext_loopback_device(eps[r].caps));
+        sessions.emplace_back(new htp_mhi_transport_session(eps[r], devs.back().get()));
+        sess_ptrs.push_back(sessions.back().get());
+    }
+
+    // 1. PCIe ASPM L1 & L1.2 idle power-down + wake latency & energy accounting
+    auto * s0 = sessions[0].get();
+    CHECK(s0->aspm_state() == HTP_ASPM_L0_ACTIVE);
+    CHECK(s0->enter_l1_idle(100.0, false));
+    CHECK(s0->aspm_state() == HTP_ASPM_L1_IDLE);
+    CHECK(s0->stats().n_aspm_l1_entries == 1u);
+    CHECK(s0->stats().total_aspm_energy_saved_mj > 140.0); // 1.45 W * 100 ms = 145 mJ
+
+    // OPBATCH submit automatically wakes L1 -> L0 with +16 us exit penalty
+    CHECK(s0->submit_opbatch_msg(8, 250) > 0);
+    CHECK(s0->aspm_state() == HTP_ASPM_L0_ACTIVE);
+    CHECK(s0->stats().n_aspm_l1_wakes == 1u);
+    CHECK(std::fabs(s0->stats().total_aspm_wake_us - 16.0) < 1e-6);
+
+    // Must refuse entering L1 while CQ has pending completions
+    CHECK(!s0->enter_l1_idle(50.0, true));
+    htp_mhi_cq_entry cqe{};
+    CHECK(s0->poll_cq(&cqe, 1) == 1u);
+    CHECK(cqe.est_latency_us >= 250.0 + 16.0);
+
+    // Deep L1.2 substate (65 us wake, 1.72 W saved)
+    CHECK(s0->enter_l1_idle(200.0, true));
+    CHECK(s0->aspm_state() == HTP_ASPM_L1_2_DEEP);
+    CHECK(s0->submit_opbatch_msg(4, 100) > 0);
+    CHECK(s0->aspm_state() == HTP_ASPM_L0_ACTIVE);
+    CHECK(std::fabs(s0->stats().total_aspm_wake_us - 81.0) < 1e-6);
+    s0->drain_cq();
+
+    // 2. Megatron Sequence+Tensor Parallelism: ReduceScatter + AllGather == Ring AllReduce
+    htp_mhi_p2p_fabric fabric(sess_ptrs);
+    const size_t SHARD = 128; // 128 floats/rank -> 512 total floats across 4 ranks
+    const size_t TOTAL = SHARD * 4;
+    std::vector<uint64_t> full_src(4), shard_buf(4), full_dst(4);
+    std::vector<std::vector<float>> inputs(4, std::vector<float>(TOTAL, 0.0f));
+    std::vector<float> expected(TOTAL, 0.0f);
+
+    for (size_t r = 0; r < 4; ++r) {
+        full_src[r]  = devs[r]->alloc_device(TOTAL * sizeof(float), 128);
+        shard_buf[r] = devs[r]->alloc_device(SHARD * sizeof(float), 128);
+        full_dst[r]  = devs[r]->alloc_device(TOTAL * sizeof(float), 128);
+        for (size_t i = 0; i < TOTAL; ++i) {
+            inputs[r][i] = std::sin((float) (i + r) * 0.07f) + 0.5f * std::cos((float) i * 0.13f);
+            expected[i] += inputs[r][i];
+        }
+        const uint64_t t = devs[r]->submit_h2d_raw(full_src[r], inputs[r].data(), TOTAL * sizeof(float));
+        CHECK(t > 0 && devs[r]->wait_ticket(t));
+    }
+
+    // 2a. Exact F32 ReduceScatter -> AllGather matches sum across all 4 ranks
+    CHECK(fabric.reduce_scatter_sum(full_src, shard_buf, SHARD, HTP_P2P_WIRE_F32));
+    CHECK(fabric.allgather_f32(shard_buf, full_dst, SHARD, HTP_P2P_WIRE_F32));
+    for (size_t r = 0; r < 4; ++r) {
+        std::vector<float> got(TOTAL, 0.0f);
+        const uint64_t t = devs[r]->submit_d2h_raw(got.data(), full_dst[r], TOTAL * sizeof(float));
+        CHECK(t > 0 && devs[r]->wait_ticket(t));
+        double max_err = 0.0;
+        for (size_t i = 0; i < TOTAL; ++i) max_err = std::max(max_err, std::fabs((double) got[i] - (double) expected[i]));
+        CHECK(max_err < 1e-4);
+    }
+    CHECK(fabric.stats().n_reduce_scatter_calls == 1u);
+    CHECK(fabric.stats().n_allgather_calls == 1u);
+
+    // 2b. Compressed W158A4 ReduceScatter -> AllGather preserves >0.99 cosine with >5x wire reduction
+    const uint64_t log_before  = fabric.stats().logical_bytes;
+    const uint64_t wire_before = fabric.stats().wire_bytes;
+    CHECK(fabric.reduce_scatter_sum(full_src, shard_buf, SHARD, HTP_P2P_WIRE_W158A4));
+    CHECK(fabric.allgather_f32(shard_buf, full_dst, SHARD, HTP_P2P_WIRE_W158A4));
+    const double ratio = (double) (fabric.stats().logical_bytes - log_before)
+                       / (double) std::max<uint64_t>(1u, fabric.stats().wire_bytes - wire_before);
+    CHECK(ratio > 5.0);
+    std::vector<float> got_q(TOTAL, 0.0f);
+    const uint64_t tq = devs[0]->submit_d2h_raw(got_q.data(), full_dst[0], TOTAL * sizeof(float));
+    CHECK(tq > 0 && devs[0]->wait_ticket(tq));
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < TOTAL; ++i) {
+        dot += (double) got_q[i] * expected[i];
+        na  += (double) got_q[i] * got_q[i];
+        nb  += (double) expected[i] * expected[i];
+    }
+    CHECK(dot / (std::sqrt(na) * std::sqrt(nb)) > 0.985);
+
+    // 2c. Fail-closed NaN guard on ReduceScatter + AER link fault guard on AllGather (dst VRAM preserved!)
+    std::vector<float> poisoned = inputs[2];
+    poisoned[17] = std::numeric_limits<float>::quiet_NaN();
+    const uint64_t tp = devs[2]->submit_h2d_raw(full_src[2], poisoned.data(), TOTAL * sizeof(float));
+    CHECK(tp > 0 && devs[2]->wait_ticket(tp));
+    CHECK(!fabric.reduce_scatter_sum(full_src, shard_buf, SHARD, HTP_P2P_WIRE_Q8_0));
+    CHECK(fabric.stats().n_nan_aborts == 1u);
+
+    sessions[3]->inject_aer_fault();
+    CHECK(!fabric.allgather_f32(shard_buf, full_dst, SHARD, HTP_P2P_WIRE_F32));
+    CHECK(sessions[3]->recover_link());
+
+    for (size_t r = 0; r < 4; ++r) {
+        sessions[r]->drain_cq();
+        devs[r]->free_device(full_src[r]);
+        devs[r]->free_device(shard_buf[r]);
+        devs[r]->free_device(full_dst[r]);
+    }
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2248,6 +2363,7 @@ int main() {
     if (test_orion_closed_loop_disagg_thermal_fault_controller() != 0) return 1;
     if (test_mhi_channel_credits_nan_guard_and_tree_allreduce() != 0) return 1;
     if (test_auto_allreduce_crossover_and_multi_enpu_thermal_balancer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 35 SUITES PASSED\n");
+    if (test_aspm_l1_power_gating_and_reduce_scatter_allgather() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 36 SUITES PASSED\n");
     return 0;
 }

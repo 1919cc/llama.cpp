@@ -36,6 +36,12 @@ enum htp_link_state {
     HTP_LINK_RECOVERING = 3,
 };
 
+enum htp_pcie_aspm_state {
+    HTP_ASPM_L0_ACTIVE = 0,
+    HTP_ASPM_L1_IDLE   = 1,
+    HTP_ASPM_L1_2_DEEP = 2,
+};
+
 struct htp_transport_endpoint {
     uint32_t           endpoint_id    = 0;
     htp_transport_kind kind           = HTP_TRANSPORT_PCIE_MHI_LOOPBACK;
@@ -71,8 +77,12 @@ struct htp_mhi_transport_stats {
     uint64_t n_rejected_full    = 0;
     uint64_t n_rejected_credits = 0;
     uint64_t n_link_recoveries  = 0;
-    uint64_t total_h2d_bytes   = 0;
-    uint64_t total_d2h_bytes   = 0;
+    uint64_t total_h2d_bytes          = 0;
+    uint64_t total_d2h_bytes          = 0;
+    uint64_t n_aspm_l1_entries        = 0;
+    uint64_t n_aspm_l1_wakes          = 0;
+    double   total_aspm_wake_us       = 0.0;
+    double   total_aspm_energy_saved_mj = 0.0;
 };
 
 // Enumerate discrete PCIe/MHI remote-CDSP endpoints using GGML_HEXAGON_EXT_NPU_SIM or spec
@@ -86,9 +96,14 @@ public:
 
     const htp_transport_endpoint &  endpoint()        const { return ep_; }
     htp_link_state                  link_state()      const { return link_state_; }
+    htp_pcie_aspm_state             aspm_state()      const { return aspm_state_; }
     size_t                          cq_pending()      const { return cq_.size(); }
     const htp_mhi_transport_stats & stats()           const { return stats_; }
     htp_ext_loopback_device *       loopback_device() const { return dev_; }
+
+    // Park idle PCIe/MHI link into ASPM L1 or L1.2 substate to save standby mJ between decode bursts.
+    // Fails closed if link is not UP, CQ is non-empty, or idle_ms is invalid.
+    bool enter_l1_idle(double idle_ms, bool deep_l1_2 = false);
 
     // Submit a scatter-gather DMA transfer (H2D when is_h2d=true, else D2H).
     // Returns > 0 sequence id on success, 0 on fail-closed rejection (AER fault, full CQ, invalid args).
@@ -113,9 +128,12 @@ public:
     bool recover_link();
 
 private:
+    double wake_to_l0();
+
     htp_transport_endpoint       ep_;
     htp_ext_loopback_device *    dev_        = nullptr;
     htp_link_state               link_state_ = HTP_LINK_UP;
+    htp_pcie_aspm_state          aspm_state_ = HTP_ASPM_L0_ACTIVE;
     uint64_t                     next_seq_   = 1;
     uint32_t                     ch_limit_[HTP_MHI_CH_COUNT]    = {};
     uint32_t                     ch_inflight_[HTP_MHI_CH_COUNT] = {};
@@ -141,6 +159,8 @@ struct htp_p2p_fabric_stats {
     uint64_t n_auto_selected_tree   = 0;
     uint64_t n_auto_selected_ring   = 0;
     uint64_t n_alltoall_calls       = 0;
+    uint64_t n_reduce_scatter_calls = 0;
+    uint64_t n_allgather_calls      = 0;
     uint64_t n_fault_aborts         = 0;
     uint64_t n_nan_aborts           = 0;
     uint64_t n_rollbacks            = 0;
@@ -205,6 +225,22 @@ public:
         const std::vector<uint64_t> & src_vram_addrs,
         const std::vector<uint64_t> & dst_vram_addrs,
         size_t                        elems_per_peer,
+        htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
+
+    // Compressed ring ReduceScatter (sum) for Megatron Sequence+Tensor Parallelism:
+    // each rank reads P*elems_per_rank floats from src and writes its reduced elems_per_rank shard to dst.
+    bool reduce_scatter_sum(
+        const std::vector<uint64_t> & src_vram_addrs,
+        const std::vector<uint64_t> & dst_vram_addrs,
+        size_t                        elems_per_rank,
+        htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
+
+    // Compressed ring AllGather for Megatron Sequence+Tensor Parallelism:
+    // each rank reads its elems_per_rank shard from src and gathers P*elems_per_rank floats into dst.
+    bool allgather_f32(
+        const std::vector<uint64_t> & src_vram_addrs,
+        const std::vector<uint64_t> & dst_vram_addrs,
+        size_t                        elems_per_rank,
         htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
 
 private:
