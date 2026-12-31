@@ -284,13 +284,99 @@ static inline __attribute__((always_inline)) void smallk_axpy_f16(
     }
 }
 
-#define SMALLK_DEFINE_DISPATCH(NAME, FN, DST_F16)                                                 \
+static inline __attribute__((always_inline)) void smallk_axpy_f32_k1_q(
+    const uint32_t Q_CONST,
+    const uint32_t np,
+    const uint32_t CBv,
+    const HVX_Vector * restrict soa,
+    const uint32_t * restrict s_bits,
+    HVX_Vector * restrict dst,
+    const bool dst_f16
+) {
+    const uint32_t   CBh  = CBv >> 1;
+    const HVX_Vector zero = Q6_V_vzero();
+    for (uint32_t p = 0; p < np; p++) {
+        const HVX_Vector x0 = soa[2 * p + 0];
+        const HVX_Vector x1 = soa[2 * p + 1];
+        #define SMALLK_F32_K1_Q(qi)                                                                   \
+            do {                                                                                      \
+                HVX_Vector a0 = hvx_vec_qf32_mul_sf_scalar(x0, s_bits[qi]);                           \
+                HVX_Vector a1 = hvx_vec_qf32_mul_sf_scalar(x1, s_bits[qi]);                           \
+                if (dst_f16) {                                                                        \
+                    a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, zero);                                          \
+                    a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, zero);                                          \
+                    dst[(qi) * CBh + p] = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0))); \
+                } else {                                                                              \
+                    dst[(qi) * CBv + 2 * p + 0] = Q6_Vsf_equals_Vqf32(a0);                            \
+                    dst[(qi) * CBv + 2 * p + 1] = Q6_Vsf_equals_Vqf32(a1);                            \
+                }                                                                                     \
+            } while (0)
+        SMALLK_F32_K1_Q(0);
+        if (Q_CONST >= 2) SMALLK_F32_K1_Q(1);
+        if (Q_CONST >= 3) SMALLK_F32_K1_Q(2);
+        if (Q_CONST >= 4) SMALLK_F32_K1_Q(3);
+        #undef SMALLK_F32_K1_Q
+    }
+}
+
+static inline __attribute__((always_inline)) void smallk_axpy_f16_k1_q(
+    const uint32_t Q_CONST,
+    const uint32_t np,
+    const uint32_t CBh,
+    const HVX_Vector * restrict xh,
+    const uint32_t * restrict s_bits,
+    HVX_Vector * restrict dst,
+    const bool dst_f16
+) {
+    const uint32_t   CBv    = CBh << 1;
+    const HVX_Vector zero   = Q6_V_vzero();
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector one_hf = Q6_Vh_vsplat_R(0x3c00);
+#endif
+    for (uint32_t p = 0; p < np; p++) {
+#if __HVX_ARCH__ >= 79
+        const HVX_VectorPair xw = Q6_Wsf_vmpy_VhfVhf(xh[p], one_hf);
+#else
+        const HVX_VectorPair xw = hvx_vec_f16_to_f32_shuff(xh[p]);
+#endif
+        const HVX_Vector xe = Q6_V_lo_W(xw);
+        const HVX_Vector xo = Q6_V_hi_W(xw);
+        #define SMALLK_F16_K1_Q(qi)                                                                   \
+            do {                                                                                      \
+                HVX_Vector ae = hvx_vec_qf32_mul_sf_scalar(xe, s_bits[qi]);                           \
+                HVX_Vector ao = hvx_vec_qf32_mul_sf_scalar(xo, s_bits[qi]);                           \
+                if (dst_f16) {                                                                        \
+                    ae = Q6_Vqf32_vadd_Vqf32Vqf32(ae, zero);                                          \
+                    ao = Q6_Vqf32_vadd_Vqf32Vqf32(ao, zero);                                          \
+                    dst[(qi) * CBh + p] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(ao, ae));              \
+                } else {                                                                              \
+                    const HVX_VectorPair sp = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(ao), Q6_Vsf_equals_Vqf32(ae), -4); \
+                    dst[(qi) * CBv + 2 * p + 0] = Q6_V_lo_W(sp);                                      \
+                    dst[(qi) * CBv + 2 * p + 1] = Q6_V_hi_W(sp);                                      \
+                }                                                                                     \
+            } while (0)
+        SMALLK_F16_K1_Q(0);
+        if (Q_CONST >= 2) SMALLK_F16_K1_Q(1);
+        if (Q_CONST >= 3) SMALLK_F16_K1_Q(2);
+        if (Q_CONST >= 4) SMALLK_F16_K1_Q(3);
+        #undef SMALLK_F16_K1_Q
+    }
+}
+
+#define SMALLK_DEFINE_DISPATCH(NAME, FN, FN_K1, DST_F16)                                          \
 static void __attribute__((noinline)) NAME(                                                       \
     uint32_t K, uint32_t Q, uint32_t np, uint32_t stride_v,                                       \
     const HVX_Vector * restrict in_l, const uint32_t * restrict s_bits, HVX_Vector * restrict dst \
 ) {                                                                                               \
     switch (K) {                                                                                  \
-        case 1: FN(1, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
+        case 1:                                                                                   \
+            switch (Q) {                                                                          \
+                case 1: FN_K1(1, np, stride_v, in_l, s_bits, dst, DST_F16); break;                \
+                case 2: FN_K1(2, np, stride_v, in_l, s_bits, dst, DST_F16); break;                \
+                case 3: FN_K1(3, np, stride_v, in_l, s_bits, dst, DST_F16); break;                \
+                default: FN_K1(4, np, stride_v, in_l, s_bits, dst, DST_F16); break;               \
+            }                                                                                     \
+            break;                                                                                \
         case 2: FN(2, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
         case 3: FN(3, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
         case 4: FN(4, Q, np, stride_v, in_l, s_bits, dst, DST_F16); break;                        \
@@ -301,10 +387,10 @@ static void __attribute__((noinline)) NAME(                                     
     }                                                                                             \
 }
 
-SMALLK_DEFINE_DISPATCH(smallk_axpy_f32_f32_dispatch, smallk_axpy_f32, false)
-SMALLK_DEFINE_DISPATCH(smallk_axpy_f32_f16_dispatch, smallk_axpy_f32, true)
-SMALLK_DEFINE_DISPATCH(smallk_axpy_f16_f32_dispatch, smallk_axpy_f16, false)
-SMALLK_DEFINE_DISPATCH(smallk_axpy_f16_f16_dispatch, smallk_axpy_f16, true)
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f32_f32_dispatch, smallk_axpy_f32, smallk_axpy_f32_k1_q, false)
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f32_f16_dispatch, smallk_axpy_f32, smallk_axpy_f32_k1_q, true)
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f16_f32_dispatch, smallk_axpy_f16, smallk_axpy_f16_k1_q, false)
+SMALLK_DEFINE_DISPATCH(smallk_axpy_f16_f16_dispatch, smallk_axpy_f16, smallk_axpy_f16_k1_q, true)
 
 #undef SMALLK_DEFINE_DISPATCH
 
