@@ -8,6 +8,9 @@
 #define HTP_TENSOR_READ_SMALL_BYTES 256
 
 static inline void htp_tensor_read_l2flush(const htp_thread_t * th, uintptr_t start, size_t len) {
+    if (len == 0 || start > UINTPTR_MAX - len) {
+        return;
+    }
     const uintptr_t s = hex_align_down(start, HEX_L2_LINE_SIZE);
     const uintptr_t e = hex_align_up(start + len, HEX_L2_LINE_SIZE);
     if (e <= s) {
@@ -19,7 +22,7 @@ static inline void htp_tensor_read_l2flush(const htp_thread_t * th, uintptr_t st
 }
 
 size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, const struct htp_tensor * src) {
-    if (!th || !dst || !src) {
+    if (!th || !dst || !src || src->data == 0) {
         return 0;
     }
 
@@ -36,10 +39,13 @@ size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, con
         return 0;
     }
 
-    const uint32_t elem_size   = row_bytes / ne0;
-    const size_t   nrows       = (size_t) ne1 * ne2 * ne3;
-    const size_t   total_bytes = (size_t) row_bytes * nrows;
-    if (total_bytes > dst_size) {
+    const uint32_t elem_size = row_bytes / ne0;
+    size_t nrows = 0;
+    size_t total_bytes = 0;
+    if (hex_mul_overflow((size_t) ne1, (size_t) ne2, &nrows) ||
+        hex_mul_overflow(nrows, (size_t) ne3, &nrows) ||
+        hex_mul_overflow((size_t) row_bytes, nrows, &total_bytes) ||
+        total_bytes > dst_size) {
         return 0;
     }
 
@@ -54,9 +60,12 @@ size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, con
         return total_bytes;
     }
 
+    dma_queue * dma_q = th->dma_q;
+    if (!dma_q) {
+        return 0;
+    }
     htp_tensor_read_l2flush(th, dst_addr, total_bytes);
 
-    dma_queue * dma_q = th->dma_q;
     if (ne0 > 1 && src->nb[0] != elem_size) {
         dma_addr_t cur_dst = (dma_addr_t) dst_addr;
         for (uint32_t i3 = 0; i3 < ne3; ++i3) {
@@ -72,12 +81,18 @@ size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, con
             }
         }
     } else {
+        uint32_t nb2 = 0;
+        uint32_t nb3 = 0;
+        if (__builtin_mul_overflow(row_bytes, ne1, &nb2) ||
+            __builtin_mul_overflow(nb2, ne2, &nb3)) {
+            return 0;
+        }
         struct htp_tensor dst_t = *src;
         dst_t.data  = (dma_addr_t) dst_addr;
         dst_t.nb[0] = elem_size;
         dst_t.nb[1] = row_bytes;
-        dst_t.nb[2] = row_bytes * ne1;
-        dst_t.nb[3] = dst_t.nb[2] * ne2;
+        dst_t.nb[2] = nb2;
+        dst_t.nb[3] = nb3;
         dma_cpy_sametype_sameshape(dma_q, &dst_t, src, elem_size);
     }
     dma_queue_flush(dma_q);

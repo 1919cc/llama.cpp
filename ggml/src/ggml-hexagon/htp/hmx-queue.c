@@ -12,14 +12,17 @@
 
 #define QURT_LOWEST_PRIO (254)
 
-static inline void hmx_lock(hmx_queue_t q) {
+static inline bool hmx_lock(hmx_queue_t q) {
     if (!q->hmx_locked) {
-        if (HAP_compute_res_hmx_lock(q->hap_rctx) == 0) {
+        if (HAP_compute_res_hmx_lock(q->hap_rctx) == 0 ||
+            HAP_compute_res_hmx_lock(q->hap_rctx) == 0) {
             q->hmx_locked = true;
         } else {
             FARF(ERROR, "hmx-queue: HAP_compute_res_hmx_lock failed\n");
+            return false;
         }
     }
+    return true;
 }
 
 static inline void hmx_unlock(hmx_queue_t q) {
@@ -47,15 +50,16 @@ static inline void hmx_queue_process(hmx_queue_t q, bool * killed) {
                 hmx_unlock(q);
                 break;
             case HMX_QUEUE_WAKEUP:
-                hmx_lock(q);
+                (void) hmx_lock(q);
                 break;
             default:
-                hmx_lock(q);
-                htp_trace_event_start(q->th.trace, HTP_TRACE_EVT_HMX_COMP, ir);
-                d->func(&q->th, d->data);
-                // drain HMX VTCM stores before signaling completion to HVX workers
-                asm volatile("syncht" ::: "memory");
-                htp_trace_event_stop(q->th.trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                if (sig != 0 && hmx_lock(q)) {
+                    htp_trace_event_start(q->th.trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                    d->func(&q->th, d->data);
+                    // drain HMX VTCM stores before signaling completion to HVX workers
+                    asm volatile("syncht" ::: "memory");
+                    htp_trace_event_stop(q->th.trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                }
                 break;
         }
 
@@ -89,6 +93,8 @@ static void hmx_queue_thread(void * arg) {
                 continue;
             }
             FARF(HIGH, "hmx-queue-thread: sleeping");
+            // release HMX lock before sleeping so hardware can power-collapse on idle/HVX-only batches
+            hmx_unlock(q);
             atomic_store_explicit(&q->sleeping, 1, memory_order_seq_cst);
             if (atomic_load_explicit(&q->seqn, memory_order_seq_cst) == prev_seqn) {
                 qurt_futex_wait(&q->seqn, prev_seqn);
@@ -109,7 +115,7 @@ static void hmx_queue_thread(void * arg) {
 }
 
 size_t hmx_queue_sizeof(size_t capacity, uint32_t stack_size) {
-    capacity = hex_ceil_pow2(capacity > 0 ? capacity : 1);
+    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
     size_t size_q     = hex_align_up(sizeof(struct hmx_queue_s), HEX_L2_LINE_SIZE);
     size_t size_desc  = hex_align_up(capacity * sizeof(struct hmx_queue_desc), HEX_L2_LINE_SIZE);
     size_t size_stack = stack_size;
@@ -121,7 +127,11 @@ size_t hmx_queue_alignof(void) {
 }
 
 hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    capacity = hex_ceil_pow2(capacity > 0 ? capacity : 1);
+    if (!ptr || !dma || stack_size == 0) {
+        return NULL;
+    }
+
+    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
     size_t size_q    = hex_align_up(sizeof(struct hmx_queue_s), HEX_L2_LINE_SIZE);
     size_t size_desc = hex_align_up(capacity * sizeof(struct hmx_queue_desc), HEX_L2_LINE_SIZE);
 
@@ -186,6 +196,9 @@ void hmx_queue_free(hmx_queue_t q) {
     hmx_queue_signal(q, HMX_QUEUE_KILL);
     hmx_queue_flush(q);
 
-    int status;
-    qurt_thread_join(q->thread, &status);
+    if (q->thread) {
+        int status = 0;
+        (void) qurt_thread_join(q->thread, &status);
+        q->thread = 0;
+    }
 }

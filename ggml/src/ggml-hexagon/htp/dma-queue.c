@@ -4,19 +4,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline uint32_t pow2_ceil(uint32_t x) {
-    if (x <= 1u) {
-        return 1u;
+static inline size_t dma_ring_clamp_capacity(size_t capacity) {
+    // ring full check ((push + 1) & mask) == pop requires capacity >= 2
+    if (capacity < 2u) {
+        return 2u;
     }
-    if (x > (1u << 31)) {
-        return (1u << 31);
+    if (capacity > (1u << 20)) {
+        return (1u << 20);
     }
-    uint32_t p = 2u;
-    x--;
-    while (x >>= 1) {
-        p <<= 1;
-    }
-    return p;
+    return hex_ceil_pow2(capacity);
 }
 
 static inline uintptr_t align_up(uintptr_t addr, size_t align) {
@@ -24,7 +20,7 @@ static inline uintptr_t align_up(uintptr_t addr, size_t align) {
 }
 
 static inline size_t dma_ring_sizeof(size_t capacity) {
-    capacity = pow2_ceil(capacity);
+    capacity = dma_ring_clamp_capacity(capacity);
 
     size_t size_r      = sizeof(dma_ring);
     size_t offset_desc = align_up(size_r, HEX_L2_LINE_SIZE);
@@ -36,7 +32,7 @@ static inline size_t dma_ring_sizeof(size_t capacity) {
 }
 
 static inline dma_ring * dma_ring_init(void * ptr, size_t capacity, struct htp_thread_trace * trace) {
-    capacity = pow2_ceil(capacity);
+    capacity = dma_ring_clamp_capacity(capacity);
 
     size_t size_r      = sizeof(dma_ring);
     size_t offset_desc = align_up(size_r, HEX_L2_LINE_SIZE);
@@ -71,6 +67,10 @@ size_t dma_queue_alignof(void) {
 }
 
 dma_queue_t dma_queue_init(void * ptr, size_t capacity, struct htp_thread_trace * trace) {
+    if (!ptr) {
+        return NULL;
+    }
+
     size_t total_size = dma_queue_sizeof(capacity);
     memset(ptr, 0, total_size);
 
@@ -99,6 +99,10 @@ size_t dma_queue_alias_sizeof(void) {
 }
 
 dma_queue_t dma_queue_alias_init(void * ptr, dma_queue_t main_q) {
+    if (!ptr || !main_q) {
+        return NULL;
+    }
+
     dma_queue * q = (dma_queue *) ptr;
     memset(q, 0, sizeof(dma_queue));
 
@@ -114,6 +118,10 @@ void dma_queue_alias_free(dma_queue_t q) {
 }
 
 bool dma_queue_push_fallback_2d(dma_queue * q, dma_data ddata, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
+    if (!q || !q->ring0 || !q->ring1) {
+        return false;
+    }
+
     dma_ring * r0 = q->ring0;
     dma_ring * r1 = q->ring1;
 
@@ -132,7 +140,10 @@ bool dma_queue_push_fallback_2d(dma_queue * q, dma_data ddata, size_t dst_stride
         dma_data cur_data = dma_make_data(cur_dst, cur_src);
         if (!dma_ring_push_single_2d(r1, cur_data, dst_stride, src_stride, row_size, cur_rows)) {
             dma_ring_flush(r1);
-            dma_ring_push_single_2d(r1, cur_data, dst_stride, src_stride, row_size, cur_rows);
+            if (!dma_ring_push_single_2d(r1, cur_data, dst_stride, src_stride, row_size, cur_rows)) {
+                r0->tail = r1->tail;
+                return false;
+            }
         }
         cur_dst  += (dma_addr_t) cur_rows * (dma_addr_t) dst_stride;
         cur_src  += (dma_addr_t) cur_rows * (dma_addr_t) src_stride;
@@ -146,6 +157,10 @@ bool dma_queue_push_fallback_2d(dma_queue * q, dma_data ddata, size_t dst_stride
 }
 
 bool dma_queue_push_fallback_1d(dma_queue * q, dma_data ddata, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
+    if (!q || !q->ring0 || !q->ring1) {
+        return false;
+    }
+
     dma_ring * r0 = q->ring0;
     dma_ring * r1 = q->ring1;
 
@@ -168,7 +183,10 @@ bool dma_queue_push_fallback_1d(dma_queue * q, dma_data ddata, size_t dst_stride
             dma_data cur_data = dma_make_data(cur_dst, cur_src);
             if (!dma_ring_push_single_contig(r1, cur_data, cur_bytes)) {
                 dma_ring_flush(r1);
-                dma_ring_push_single_contig(r1, cur_data, cur_bytes);
+                if (!dma_ring_push_single_contig(r1, cur_data, cur_bytes)) {
+                    r0->tail = r1->tail;
+                    return false;
+                }
             }
             cur_dst   += cur_bytes;
             cur_src   += cur_bytes;

@@ -43,7 +43,8 @@ static void dma_proxy_thread(void * arg) {
 
     FARF(HIGH, "dma-proxy-thread (tid %u): started", p->th.tid);
 
-    const uint32_t max_inflight = dma_queue_capacity(p->th.dma_q) - 1;
+    const uint32_t ring_cap     = dma_queue_capacity(p->th.dma_q);
+    const uint32_t max_inflight = ring_cap > 1u ? (ring_cap - 1u) : 1u;
     unsigned int   poll_cnt     = DMA_PROXY_POLL_COUNT;
     unsigned int   prev_seqn    = 0;
 
@@ -59,7 +60,13 @@ static void dma_proxy_thread(void * arg) {
             }
             const struct dma_proxy_desc * d = &p->desc[p->idx_submit & p->idx_mask];
             const size_t nrows = (d->nrows != 0 && d->row_size != 0) ? d->nrows : 0;
-            dma_queue_push(p->th.dma_q, d->ddata, d->dst_stride, d->src_stride, d->row_size, nrows);
+            if (!dma_queue_push(p->th.dma_q, d->ddata, d->dst_stride, d->src_stride, d->row_size, nrows)) {
+                dma_proxy_reap_completed(p, true);
+                if (!dma_queue_push(p->th.dma_q, d->ddata, d->dst_stride, d->src_stride, d->row_size, nrows)) {
+                    FARF(ERROR, "dma-proxy: dma_queue_push failed after reap (idx %u)\n", p->idx_submit);
+                    break;
+                }
+            }
             p->idx_submit++;
             did_work = true;
         }
@@ -107,7 +114,7 @@ static void dma_proxy_thread(void * arg) {
 }
 
 size_t dma_proxy_sizeof(size_t capacity, uint32_t stack_size) {
-    capacity = hex_ceil_pow2(capacity > 0 ? capacity : 1);
+    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
     size_t size_p     = hex_align_up(sizeof(struct dma_proxy_s), HEX_L2_LINE_SIZE);
     size_t size_desc  = hex_align_up(capacity * sizeof(struct dma_proxy_desc), HEX_L2_LINE_SIZE);
     size_t size_stack = stack_size;
@@ -119,7 +126,11 @@ size_t dma_proxy_alignof(void) {
 }
 
 dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    capacity = hex_ceil_pow2(capacity > 0 ? capacity : 1);
+    if (!ptr || !dma || stack_size == 0) {
+        return NULL;
+    }
+
+    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
     size_t size_p    = hex_align_up(sizeof(struct dma_proxy_s), HEX_L2_LINE_SIZE);
     size_t size_desc = hex_align_up(capacity * sizeof(struct dma_proxy_desc), HEX_L2_LINE_SIZE);
 
@@ -180,10 +191,10 @@ void dma_proxy_free(dma_proxy_t p) {
     }
 
     dma_proxy_flush(p);
-    atomic_store_explicit(&p->killed, true, memory_order_release);
+    atomic_store_explicit(&p->killed, true, memory_order_seq_cst);
 
     unsigned int seqn = atomic_load_explicit(&p->seqn, memory_order_relaxed) + 1;
-    atomic_store_explicit(&p->seqn, seqn, memory_order_release);
+    atomic_store_explicit(&p->seqn, seqn, memory_order_seq_cst);
     qurt_futex_wake(&p->seqn, 1);
 
     if (p->thread) {
