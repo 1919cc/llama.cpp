@@ -2834,7 +2834,11 @@ static bool htp_kparams_solve_sum_rows(
     };
 
     if (op->op == GGML_OP_SUM) {
-        const uint32_t total_elems = (uint32_t) ggml_nelements(src0);
+        const int64_t total_elems_i64 = ggml_nelements(src0);
+        if (total_elems_i64 <= 0 || total_elems_i64 > (int64_t) UINT32_MAX) {
+            return false;
+        }
+        const uint32_t total_elems = (uint32_t) total_elems_i64;
         uint32_t       n_hvx       = (total_elems >= 1024) ? max_hvx_sess : 1;
         uint32_t       chunk_elems = (std::min)(4096u, (uint32_t) hex_round_up((std::max)(1u, total_elems), elems_per_vec));
 
@@ -2891,6 +2895,9 @@ static bool htp_kparams_solve_unary_mul_glu(
     const struct ggml_tensor * dst,
     struct htp_glu_kernel_params * kparams
 ) {
+    if (!sess || !src0 || !dst || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     if (!htp_op_is_glu((htp_op_code) op)) {
@@ -2909,22 +2916,32 @@ static bool htp_kparams_solve_unary_mul_glu(
                (t->ne[1] <= 1 || t->nb[1] >= (size_t) t->ne[0] * elem_size);
     };
 
-    if (!is_valid_src(src0) || !ggml_is_contiguous(dst)) {
+    if (dst->ne[0] <= 0 || dst->ne[0] > INT32_MAX || !is_valid_src(src0) || !ggml_is_contiguous(dst)) {
         return false;
     }
     if (src1 && (src1->type != src0->type || !ggml_are_same_shape(src0, src1) || !is_valid_src(src1))) {
         return false;
     }
 
+    const int64_t  src0_nrows_i64 = ggml_nrows(src0);
     const uint32_t mdev_count     = htp_session_mdev_count(sess);
-    const size_t   dst_row_size   = dst->ne[0] * elem_size;
-    const uint32_t src0_nrows     = (uint32_t) ggml_nrows(src0);
-    const uint32_t nrows_per_mdev = (src0_nrows < mdev_count) ? src0_nrows : (src0_nrows + mdev_count - 1) / mdev_count;
-    const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev));
+    const uint32_t max_hvx_sess   = htp_session_n_hvx(sess);
     const size_t   vtcm_size      = htp_session_vtcm_size(sess);
+    if (src0_nrows_i64 <= 0 || src0_nrows_i64 > (int64_t) UINT32_MAX ||
+        mdev_count == 0 || max_hvx_sess == 0 || vtcm_size == 0) {
+        return false;
+    }
+
+    const size_t   dst_row_size   = (size_t) dst->ne[0] * elem_size;
+    const uint32_t src0_nrows     = (uint32_t) src0_nrows_i64;
+    const uint32_t nrows_per_mdev = (src0_nrows < mdev_count) ? src0_nrows : (src0_nrows + mdev_count - 1) / mdev_count;
+    const uint32_t n_hvx          = (std::min)(max_hvx_sess, (std::max)(1u, nrows_per_mdev));
 
     const size_t   row_size_aligned    = hex_round_up(dst_row_size, 128);
-    uint32_t       vtcm_row_per_hvx    = (uint32_t) (vtcm_size / (n_hvx * 3 * row_size_aligned));
+    if (row_size_aligned == 0 || (uint64_t) n_hvx * 3u > vtcm_size / row_size_aligned) {
+        return false;
+    }
+    uint32_t       vtcm_row_per_hvx    = (uint32_t) (vtcm_size / ((size_t) n_hvx * 3u * row_size_aligned));
     vtcm_row_per_hvx                  &= ~1u;
     if (vtcm_row_per_hvx < 2) {
         return false;
@@ -2938,6 +2955,9 @@ static bool htp_kparams_solve_unary_mul_glu(
 
     struct htp_glu_vtcm_layout L;
     htp_glu_vtcm_layout_build(&L, dst_row_size, n_hvx, vtcm_row_per_hvx);
+    if (L.total_bytes > vtcm_size || L.total_bytes > UINT32_MAX) {
+        return false;
+    }
 
     kparams->n_hvx               = n_hvx;
     kparams->vtcm_row_per_hvx    = L.vtcm_row_per_hvx;
@@ -2951,6 +2971,9 @@ static bool htp_kparams_solve_repeat(
     const struct ggml_tensor * op,
     struct htp_repeat_kernel_params * kparams
 ) {
+    if (!sess || !op || !op->src[0] || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const struct ggml_tensor * src0 = op->src[0];
@@ -2969,16 +2992,30 @@ static bool htp_kparams_solve_repeat(
     if (src0->nb[0] != src_elem_size || dst->nb[0] != dst_elem_size) {
         return false;
     }
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+        dst->ne[0]  <= 0 || dst->ne[1]  <= 0 || dst->ne[2]  <= 0 || dst->ne[3]  <= 0 ||
+        src0->ne[0] > INT32_MAX || src0->ne[1] > INT32_MAX || src0->ne[2] > INT32_MAX || src0->ne[3] > INT32_MAX ||
+        dst->ne[0]  > INT32_MAX || dst->ne[1]  > INT32_MAX || dst->ne[2]  > INT32_MAX || dst->ne[3]  > INT32_MAX ||
+        (uint64_t) dst->ne[1] * (uint64_t) dst->ne[2] > UINT32_MAX) {
+        return false;
+    }
+
+    const int64_t  total_dst_rows_i64 = ggml_nrows(dst);
+    const uint32_t max_hvx_sess       = htp_session_n_hvx(sess);
+    const size_t   vtcm_size          = htp_session_vtcm_size(sess);
+    if (total_dst_rows_i64 <= 0 || total_dst_rows_i64 > (int64_t) UINT32_MAX ||
+        max_hvx_sess == 0 || vtcm_size == 0) {
+        return false;
+    }
 
     const uint32_t ne00                = (uint32_t) src0->ne[0];
     const uint32_t nr0                 = (uint32_t) (dst->ne[0] / src0->ne[0]);
-    const uint32_t total_dst_rows      = (uint32_t) ggml_nrows(dst);
+    const uint32_t total_dst_rows      = (uint32_t) total_dst_rows_i64;
     const size_t   src_row_size        = (size_t) ne00 * src_elem_size;
     const size_t   dst_row_size        = (size_t) dst->ne[0] * dst_elem_size;
     const uint32_t min_rows_per_hvx    = (uint32_t) (std::max<size_t>(1, (128 + dst_row_size - 1) / dst_row_size));
     const uint32_t max_hvx             = (std::max)(1u, total_dst_rows / min_rows_per_hvx);
-    const uint32_t orig_n_hvx          = (std::min)(htp_session_n_hvx(sess), max_hvx);
-    const size_t   vtcm_size           = htp_session_vtcm_size(sess);
+    const uint32_t orig_n_hvx          = (std::min)(max_hvx_sess, max_hvx);
 
     uint32_t n_hvx      = orig_n_hvx;
     uint32_t tile_elems = ne00;
@@ -3034,7 +3071,7 @@ static bool htp_kparams_solve_repeat(
         }
     }
 
-    if (L.total_bytes > vtcm_size) {
+    if (L.total_bytes > vtcm_size || L.total_bytes > UINT32_MAX || n_hvx == 0) {
         return false;
     }
 
@@ -5151,7 +5188,7 @@ static bool htp_kparams_solve_fill(
         n_hvx--;
         htp_fill_vtcm_layout_build(&L, tile_bytes, n_hvx);
     }
-    if (L.total_bytes > vtcm_size) {
+    if (L.total_bytes > vtcm_size || L.total_bytes > UINT32_MAX || n_hvx == 0) {
         return false;
     }
 
@@ -5499,7 +5536,7 @@ static bool htp_kparams_solve_solve_tri(
             htp_solve_tri_vtcm_layout_build(&L, n, a_full, n_hvx);
         }
     }
-    if (L.total_bytes > vtcm_size) {
+    if (L.total_bytes > vtcm_size || L.total_bytes > UINT32_MAX || n_hvx == 0) {
         return false;
     }
 
@@ -5523,7 +5560,10 @@ static bool htp_kparams_conv2d_win(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (!sess || !dst || !dst->src[0] || !dst->src[1] || !kp) {
+        return false;
+    }
+    if (htp_session_n_hmx(sess) == 0 || kp->n_hvx == 0 || htp_session_vtcm_size(sess) == 0) {
         return false;
     }
 
@@ -5536,20 +5576,28 @@ static bool htp_kparams_conv2d_win(
     const int32_t d0 = ggml_get_op_params_i32(dst, 4);
     const int32_t d1 = ggml_get_op_params_i32(dst, 5);
 
-    const uint32_t KW   = src0->ne[0];
-    const uint32_t KH   = src0->ne[1];
-    const uint32_t Cin  = src0->ne[2];
-    const uint32_t Cout = src0->ne[3];
-    const uint32_t IW   = src1->ne[0];
-    const uint32_t IH   = src1->ne[1];
-    const uint32_t OW   = dst->ne[0];
-    const uint32_t OH   = dst->ne[1];
-    const uint32_t N    = dst->ne[3];
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+        src1->ne[0] <= 0 || src1->ne[1] <= 0 || dst->ne[0]  <= 0 || dst->ne[1]  <= 0 || dst->ne[3] <= 0 ||
+        src0->ne[0] > INT32_MAX || src0->ne[1] > INT32_MAX || src0->ne[2] > INT32_MAX || src0->ne[3] > INT32_MAX ||
+        src1->ne[0] > INT32_MAX || src1->ne[1] > INT32_MAX || dst->ne[0]  > INT32_MAX || dst->ne[1]  > INT32_MAX ||
+        dst->ne[3]  > INT32_MAX || s0 != 1 || s1 != 1 || p0 < 0 || p1 < 0 || d0 <= 0 || d1 <= 0) {
+        return false;
+    }
+
+    const uint32_t KW   = (uint32_t) src0->ne[0];
+    const uint32_t KH   = (uint32_t) src0->ne[1];
+    const uint32_t Cin  = (uint32_t) src0->ne[2];
+    const uint32_t Cout = (uint32_t) src0->ne[3];
+    const uint32_t IW   = (uint32_t) src1->ne[0];
+    const uint32_t IH   = (uint32_t) src1->ne[1];
+    const uint32_t OW   = (uint32_t) dst->ne[0];
+    const uint32_t OH   = (uint32_t) dst->ne[1];
+    const uint32_t N    = (uint32_t) dst->ne[3];
     const size_t   es   = ggml_type_size(src0->type);
     const size_t   x_es = ggml_type_size(src1->type);
     const size_t   y_es = ggml_type_size(dst->type);
 
-    if (s0 != 1 || s1 != 1 || p0 < 0 || p1 < 0 || dst->nb[0] != y_es) {
+    if (dst->nb[0] != y_es) {
         return false;
     }
     if (dst->nb[1] < OW * y_es || (Cout > 1 && dst->nb[2] < OW * y_es)) {
@@ -5791,15 +5839,28 @@ struct htp_conv_norm_geom {
 };
 
 static bool htp_conv_normalize_geom(const struct ggml_tensor * dst, struct htp_conv_norm_geom * g) {
+    if (!dst || !dst->src[0] || !g) {
+        return false;
+    }
     const struct ggml_tensor * src0 = dst->src[0];
     const bool is3d = dst->op == GGML_OP_CONV_3D;
     const int32_t s0 = ggml_get_op_params_i32(dst, 0);
     const int32_t d0 = ggml_get_op_params_i32(dst, is3d ? 6 : 4);
 
-    const int64_t kh_w  = is3d ? src0->ne[2] * src0->ne[1] : src0->ne[1];
-    const int64_t cin_w = is3d ? ggml_get_op_params_i32(dst, 9) : src0->ne[2];
-    const int64_t oh_w  = is3d ? dst->ne[2] * dst->ne[1] : dst->ne[1];
-    const int64_t n_w   = is3d ? ggml_get_op_params_i32(dst, 10) : dst->ne[3];
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || (is3d && src0->ne[2] <= 0) ||
+        dst->ne[0] <= 0 || dst->ne[1] <= 0 || (is3d && dst->ne[2] <= 0)) {
+        return false;
+    }
+
+    const int64_t kh_w   = is3d ? src0->ne[2] * src0->ne[1] : src0->ne[1];
+    const int64_t cin_w  = is3d ? ggml_get_op_params_i32(dst, 9) : src0->ne[2];
+    const int64_t cout_w = is3d ? ggml_get_op_params_i32(dst, 11) : src0->ne[3];
+    const int64_t oh_w   = is3d ? dst->ne[2] * dst->ne[1] : dst->ne[1];
+    const int64_t n_w    = is3d ? ggml_get_op_params_i32(dst, 10) : dst->ne[3];
+    if (cin_w <= 0 || cout_w <= 0 || cout_w > INT32_MAX || oh_w <= 0 || oh_w > INT32_MAX ||
+        n_w <= 0 || n_w > INT32_MAX || dst->ne[0] > INT32_MAX || src0->ne[0] > INT32_MAX) {
+        return false;
+    }
     const int64_t k_w   = src0->ne[0] * kh_w * cin_w;
     const int64_t ct_w  = n_w * oh_w * ((dst->ne[0] + 31) / 32);
 
@@ -5814,7 +5875,7 @@ static bool htp_conv_normalize_geom(const struct ggml_tensor * dst, struct htp_c
         /* .KW   = */ (uint32_t) src0->ne[0],
         /* .KH   = */ (uint32_t) kh_w,
         /* .Cin  = */ (uint32_t) cin_w,
-        /* .Cout = */ (uint32_t) (is3d ? ggml_get_op_params_i32(dst, 11) : src0->ne[3]),
+        /* .Cout = */ (uint32_t) cout_w,
         /* .OW   = */ (uint32_t) dst->ne[0],
         /* .OH   = */ (uint32_t) oh_w,
         /* .N    = */ (uint32_t) n_w,
@@ -5832,12 +5893,19 @@ static bool htp_kparams_conv2d_tiled(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (!sess || !dst || !dst->src[0] || !dst->src[1] || !kp) {
+        return false;
+    }
+    if (htp_session_n_hmx(sess) == 0 || htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
         return false;
     }
 
     struct htp_conv_norm_geom g;
     if (!htp_conv_normalize_geom(dst, &g)) {
+        return false;
+    }
+    const int32_t d1_param = ggml_get_op_params_i32(dst, g.is3d ? 7 : 5);
+    if (d1_param <= 0) {
         return false;
     }
 
@@ -6024,6 +6092,9 @@ static bool htp_kparams_conv2d_tiled(
     struct htp_conv2d_vtcm_layout L;
     htp_conv2d_vtcm_layout_build(&L, rt_block, w_size, act_size, out_size, spad_per_hvx, n_hvx);
     const size_t total = L.total_bytes;
+    if (total > budget || total > UINT32_MAX) {
+        return false;
+    }
 
     kp->kernel_type        = (uint8_t) HTP_CONV2D_KERNEL_HMX_TILED;
     kp->flags              = (cwhn ? HTP_CONV2D_FLAG_CWHN : 0) |
@@ -6054,7 +6125,7 @@ static bool htp_kparams_conv2d_tiled(
     kp->tiled.div_oh       = init_fastdiv_values(g.OH);
     kp->tiled.div_khr      = init_fastdiv_values(src0->ne[1]);
     kp->tiled.div_ohr      = init_fastdiv_values(dst->ne[1]);
-    kp->tiled.div_d1       = init_fastdiv_values(ggml_get_op_params_i32(dst, g.is3d ? 7 : 5));
+    kp->tiled.div_d1       = init_fastdiv_values(d1_param);
     return true;
 }
 
@@ -6063,11 +6134,19 @@ static bool htp_kparams_solve_conv2d_unchecked(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kparams
 ) {
+    if (!sess || !dst || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
-    const uint32_t total_rows = (uint32_t) ggml_nrows(dst);
+    const int64_t  total_rows_i64 = ggml_nrows(dst);
+    const uint32_t max_hvx_sess   = htp_session_n_hvx(sess);
+    if (total_rows_i64 < 0 || total_rows_i64 > (int64_t) UINT32_MAX || max_hvx_sess == 0) {
+        return false;
+    }
+    const uint32_t total_rows = (uint32_t) total_rows_i64;
     kparams->total_rows = total_rows;
-    kparams->n_hvx      = total_rows == 0 ? 1 : (std::min)((uint32_t) htp_session_n_hvx(sess), total_rows);
+    kparams->n_hvx      = total_rows == 0 ? 1 : (std::min)(max_hvx_sess, total_rows);
 
     if (htp_kparams_conv2d_win(sess, dst, kparams)) {
         return true;
@@ -6081,6 +6160,9 @@ static bool htp_kparams_solve_conv2d(
     const struct ggml_tensor * op,
     struct htp_conv2d_kernel_params * kparams
 ) {
+    if (!sess || !op || !op->src[0] || !op->src[1] || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const struct ggml_tensor * src0 = op->src[0];
@@ -6093,7 +6175,10 @@ static bool htp_kparams_solve_conv2d(
         return false;
     }
 
-    if (src0->ne[2] != src1->ne[2]) {
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+        src1->ne[0] <= 0 || src1->ne[1] <= 0 || src1->ne[2] <= 0 || src1->ne[3] <= 0 ||
+        dst->ne[0]  <= 0 || dst->ne[1]  <= 0 || dst->ne[2]  <= 0 || dst->ne[3]  <= 0 ||
+        src0->ne[2] != src1->ne[2]) {
         return false;
     }
 
@@ -6104,7 +6189,7 @@ static bool htp_kparams_solve_conv2d(
     const int32_t d0 = ggml_get_op_params_i32(op, 4);
     const int32_t d1 = ggml_get_op_params_i32(op, 5);
 
-    if (s0 <= 0 || s1 <= 0 || d0 <= 0 || d1 <= 0) {
+    if (s0 <= 0 || s1 <= 0 || p0 < 0 || p1 < 0 || d0 <= 0 || d1 <= 0) {
         return false;
     }
 
@@ -6122,11 +6207,21 @@ static bool htp_kparams_solve_conv2d_dw(
     const struct ggml_tensor * op,
     struct htp_conv2d_dw_kernel_params * kparams
 ) {
+    if (!sess || !op || !op->src[0] || !op->src[1] || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op;
+
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+        src1->ne[0] <= 0 || src1->ne[1] <= 0 || src1->ne[2] <= 0 || src1->ne[3] <= 0 ||
+        dst->ne[0]  <= 0 || dst->ne[1]  <= 0 || dst->ne[2]  <= 0 || dst->ne[3]  <= 0 ||
+        htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
+        return false;
+    }
 
     // 5x5 s=1 p=2 d=1 depthwise: DMA/HVX kernel (supports f16/f32 weights, inputs, and outputs).
     if ((src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F32) &&
@@ -6186,7 +6281,7 @@ static bool htp_kparams_solve_conv2d_dw(
     const int32_t d0 = ggml_get_op_params_i32(op, 4);
     const int32_t d1 = ggml_get_op_params_i32(op, 5);
 
-    if (s0 <= 0 || s1 <= 0 || d0 <= 0 || d1 <= 0) {
+    if (s0 <= 0 || s1 <= 0 || p0 < 0 || p1 < 0 || d0 <= 0 || d1 <= 0) {
         return false;
     }
 
@@ -6266,13 +6361,20 @@ static bool htp_kparams_solve_conv2d_dw(
     }
 
     const uint32_t n_chunks = (oh_u + oh_chunk - 1) / oh_chunk;
-    const uint32_t total_tasks = cwhn ? (n * n_chunks) : (c * n * n_chunks);
+    const uint64_t total_tasks_u64 = cwhn ? ((uint64_t) n * n_chunks) : ((uint64_t) c * n * n_chunks);
+    if (total_tasks_u64 == 0 || total_tasks_u64 > UINT32_MAX) {
+        return false;
+    }
+    const uint32_t total_tasks = (uint32_t) total_tasks_u64;
     n_hvx = (std::min)(n_hvx, total_tasks);
     if (n_hvx == 0) {
         n_hvx = 1;
     }
 
     htp_conv2d_dw_vtcm_layout_build(&layout, w, h, c, kh, ow_u, oh_chunk, s1, d1, cwhn, fast_k3x3, w_size, n_hvx);
+    if (layout.total_bytes == 0 || layout.total_bytes > vtcm_budget || layout.total_bytes > UINT32_MAX) {
+        return false;
+    }
 
     kparams->kernel_type    = kernel_type;
     kparams->flags          = (cwhn ? HTP_CONV2D_DW_FLAG_CWHN : 0) | (src0->type == GGML_TYPE_F16 ? HTP_CONV2D_DW_FLAG_F16 : 0);
@@ -6308,6 +6410,9 @@ static bool htp_kparams_solve_conv3d(
     const struct ggml_tensor * op,
     struct htp_conv2d_kernel_params * kparams
 ) {
+    if (!sess || !op || !op->src[0] || !op->src[1] || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const struct ggml_tensor * src0 = op->src[0];
@@ -6316,7 +6421,8 @@ static bool htp_kparams_solve_conv3d(
 
     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
         (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F32) ||
-        (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32)) {
+        (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32) ||
+        htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
         return false;
     }
 
@@ -6362,6 +6468,9 @@ static bool htp_kparams_solve_dsv4_hc_pre_impl(
     const struct ggml_tensor * dst,
     struct htp_dsv4_hc_pre_kernel_params * kparams
 ) {
+    if (!sess || !x || !weights || !dst || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const auto is_valid_type = [](const ggml_tensor * t) {
@@ -6370,7 +6479,7 @@ static bool htp_kparams_solve_dsv4_hc_pre_impl(
     if (!is_valid_type(x) || !is_valid_type(weights) || !is_valid_type(dst)) {
         return false;
     }
-    if (x->ne[1] != 4 || x->ne[3] != 1) {
+    if (x->ne[0] <= 0 || x->ne[0] > INT32_MAX || x->ne[1] != 4 || x->ne[2] < 0 || x->ne[2] > UINT32_MAX || x->ne[3] != 1) {
         return false;
     }
     if (x->ne[0] % HTP_DSV4_HC_CHUNK_ELEMS != 0) {
@@ -6394,15 +6503,24 @@ static bool htp_kparams_solve_dsv4_hc_pre_impl(
         }
     }
 
-    const uint32_t n_tokens = (uint32_t) x->ne[2];
-    kparams->kernel_type    = gated ? HTP_DSV4_HC_PRE_KERNEL_GATED : HTP_DSV4_HC_PRE_KERNEL_PLAIN;
+    const uint32_t n_tokens     = (uint32_t) x->ne[2];
+    const uint32_t max_hvx_sess = htp_session_n_hvx(sess);
+    const size_t   vtcm_budget  = htp_session_vtcm_size(sess);
+    kparams->kernel_type        = gated ? HTP_DSV4_HC_PRE_KERNEL_GATED : HTP_DSV4_HC_PRE_KERNEL_PLAIN;
 
     kparams->n_chunks   = ((uint32_t) x->ne[0] + HTP_DSV4_HC_CHUNK_ELEMS - 1) / HTP_DSV4_HC_CHUNK_ELEMS;
-    kparams->total_jobs = n_tokens * kparams->n_chunks;
+    const uint64_t total_jobs_u64 = (uint64_t) n_tokens * (uint64_t) kparams->n_chunks;
+    if (total_jobs_u64 > UINT32_MAX) {
+        return false;
+    }
+    kparams->total_jobs = (uint32_t) total_jobs_u64;
     if (kparams->total_jobs == 0) {
         return true;
     }
-    kparams->n_hvx        = (std::min)(htp_session_n_hvx(sess), kparams->total_jobs);
+    if (max_hvx_sess == 0 || vtcm_budget == 0) {
+        return false;
+    }
+    kparams->n_hvx        = (std::min)(max_hvx_sess, kparams->total_jobs);
     kparams->jobs_per_hvx = (kparams->total_jobs + kparams->n_hvx - 1) / kparams->n_hvx;
 
     const uint32_t x_es   = (uint32_t) ggml_type_size(x->type);
@@ -6410,13 +6528,12 @@ static bool htp_kparams_solve_dsv4_hc_pre_impl(
     const uint32_t dst_es = (uint32_t) ggml_type_size(dst->type);
     const uint32_t max_es = gated ? std::max({ x_es, w_es, dst_es }) : std::max(x_es, dst_es);
 
-    const size_t vtcm_budget = htp_session_vtcm_size(sess);
     const uint32_t n_rows    = gated ? HTP_DSV4_HC_PRE_GATED_ROWS : HTP_DSV4_HC_PRE_PLAIN_ROWS;
     uint32_t block_chunks    = (std::min)((uint32_t) HTP_DSV4_HC_MAX_CHUNKS, kparams->n_chunks);
     while (block_chunks > 16) {
         const uint32_t stride = std::max<uint32_t>(128, GGML_PAD(block_chunks * HTP_DSV4_HC_CHUNK_ELEMS * max_es, 128));
-        const uint32_t buf_sz = n_rows * stride;
-        if (2 * buf_sz * kparams->n_hvx <= vtcm_budget) {
+        const uint64_t buf_sz = (uint64_t) n_rows * stride;
+        if (2ULL * buf_sz * kparams->n_hvx <= vtcm_budget) {
             break;
         }
         block_chunks /= 2;
@@ -6425,10 +6542,11 @@ static bool htp_kparams_solve_dsv4_hc_pre_impl(
     kparams->dma_block_chunks = block_chunks;
     kparams->dma_row_stride   = std::max<uint32_t>(128, GGML_PAD(block_chunks * HTP_DSV4_HC_CHUNK_ELEMS * max_es, 128));
     kparams->dma_buffer_size  = n_rows * kparams->dma_row_stride;
-    kparams->vtcm_size        = 2 * kparams->dma_buffer_size * kparams->n_hvx;
-    if (kparams->vtcm_size > vtcm_budget) {
+    const uint64_t vtcm_req   = 2ULL * (uint64_t) kparams->dma_buffer_size * kparams->n_hvx;
+    if (vtcm_req > vtcm_budget || vtcm_req > UINT32_MAX) {
         return false;
     }
+    kparams->vtcm_size        = (uint32_t) vtcm_req;
 
     kparams->div_n_chunks  = init_fastdiv_values(kparams->n_chunks);
     kparams->div_n_hvx     = init_fastdiv_values(kparams->n_hvx);
@@ -6441,6 +6559,9 @@ static inline bool htp_kparams_solve_dsv4_hc_pre(
     const struct ggml_tensor * op,
     struct htp_dsv4_hc_pre_kernel_params * kparams
 ) {
+    if (!op) {
+        return false;
+    }
     if (htp_dsv4_hc_pre_can_collapse(op->src[0], op->src[1], op)) {
         struct ggml_tensor x_c, w_c, d_c;
         htp_dsv4_hc_pre_collapse_tensors(op->src[0], op->src[1], op, &x_c, &w_c, &d_c);
@@ -6458,6 +6579,9 @@ static bool htp_kparams_solve_dsv4_hc_post_impl(
     const struct ggml_tensor * dst,
     struct htp_dsv4_hc_post_kernel_params * kparams
 ) {
+    if (!sess || !x || !residual || !post || !dst || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const auto is_valid_type = [](const ggml_tensor * t) {
@@ -6469,7 +6593,7 @@ static bool htp_kparams_solve_dsv4_hc_post_impl(
     if (comb && !is_valid_type(comb)) {
         return false;
     }
-    if (x->ne[2] != 1 || x->ne[3] != 1) {
+    if (x->ne[0] <= 0 || x->ne[0] > INT32_MAX || x->ne[1] < 0 || x->ne[1] > UINT32_MAX || x->ne[2] != 1 || x->ne[3] != 1) {
         return false;
     }
     if (x->ne[0] % HTP_DSV4_HC_CHUNK_ELEMS != 0) {
@@ -6491,16 +6615,25 @@ static bool htp_kparams_solve_dsv4_hc_post_impl(
         return false;
     }
 
-    const uint32_t n_tokens = (uint32_t) x->ne[1];
+    const uint32_t n_tokens     = (uint32_t) x->ne[1];
+    const uint32_t max_hvx_sess = htp_session_n_hvx(sess);
+    const size_t   vtcm_budget  = htp_session_vtcm_size(sess);
 
     kparams->has_comb    = comb != nullptr;
     kparams->kernel_type = kparams->has_comb ? HTP_DSV4_HC_POST_KERNEL_COMB : HTP_DSV4_HC_POST_KERNEL_IDENTITY;
     kparams->n_chunks    = ((uint32_t) x->ne[0] + HTP_DSV4_HC_CHUNK_ELEMS - 1) / HTP_DSV4_HC_CHUNK_ELEMS;
-    kparams->total_jobs  = n_tokens * kparams->n_chunks;
+    const uint64_t total_jobs_u64 = (uint64_t) n_tokens * (uint64_t) kparams->n_chunks;
+    if (total_jobs_u64 > UINT32_MAX) {
+        return false;
+    }
+    kparams->total_jobs  = (uint32_t) total_jobs_u64;
     if (kparams->total_jobs == 0) {
         return true;
     }
-    kparams->n_hvx        = (std::min)(htp_session_n_hvx(sess), kparams->total_jobs);
+    if (max_hvx_sess == 0 || vtcm_budget == 0) {
+        return false;
+    }
+    kparams->n_hvx        = (std::min)(max_hvx_sess, kparams->total_jobs);
     kparams->jobs_per_hvx = (kparams->total_jobs + kparams->n_hvx - 1) / kparams->n_hvx;
 
     const uint32_t x_es   = (uint32_t) ggml_type_size(x->type);
@@ -6508,12 +6641,11 @@ static bool htp_kparams_solve_dsv4_hc_post_impl(
     const uint32_t dst_es = (uint32_t) ggml_type_size(dst->type);
     const uint32_t max_es = std::max({ x_es, r_es, dst_es });
 
-    const size_t vtcm_budget = htp_session_vtcm_size(sess);
     uint32_t block_chunks    = (std::min)((uint32_t) HTP_DSV4_HC_MAX_CHUNKS, kparams->n_chunks);
     while (block_chunks > 16) {
         const uint32_t stride = std::max<uint32_t>(256, GGML_PAD(block_chunks * HTP_DSV4_HC_CHUNK_ELEMS * max_es, 128));
-        const uint32_t buf_sz = HTP_DSV4_HC_POST_ROWS * stride;
-        if (2 * buf_sz * kparams->n_hvx <= vtcm_budget) {
+        const uint64_t buf_sz = (uint64_t) HTP_DSV4_HC_POST_ROWS * stride;
+        if (2ULL * buf_sz * kparams->n_hvx <= vtcm_budget) {
             break;
         }
         block_chunks /= 2;
@@ -6522,10 +6654,11 @@ static bool htp_kparams_solve_dsv4_hc_post_impl(
     kparams->dma_block_chunks = block_chunks;
     kparams->dma_row_stride   = std::max<uint32_t>(256, GGML_PAD(block_chunks * HTP_DSV4_HC_CHUNK_ELEMS * max_es, 128));
     kparams->dma_buffer_size  = HTP_DSV4_HC_POST_ROWS * kparams->dma_row_stride;
-    kparams->vtcm_size        = 2 * kparams->dma_buffer_size * kparams->n_hvx;
-    if (kparams->vtcm_size > vtcm_budget) {
+    const uint64_t vtcm_req   = 2ULL * (uint64_t) kparams->dma_buffer_size * kparams->n_hvx;
+    if (vtcm_req > vtcm_budget || vtcm_req > UINT32_MAX) {
         return false;
     }
+    kparams->vtcm_size        = (uint32_t) vtcm_req;
 
     kparams->div_n_chunks  = init_fastdiv_values(kparams->n_chunks);
     kparams->div_n_hvx     = init_fastdiv_values(kparams->n_hvx);
@@ -6538,6 +6671,9 @@ static inline bool htp_kparams_solve_dsv4_hc_post(
     const struct ggml_tensor * op,
     struct htp_dsv4_hc_post_kernel_params * kparams
 ) {
+    if (!op) {
+        return false;
+    }
     if (htp_dsv4_hc_post_can_collapse(op->src[0], op->src[1], op->src[2], op->src[3], op)) {
         struct ggml_tensor x_c, r_c, p_c, c_c, d_c;
         htp_dsv4_hc_post_collapse_tensors(op->src[0], op->src[1], op->src[2], op->src[3], op, &x_c, &r_c, &p_c, op->src[3] ? &c_c : nullptr, &d_c);
@@ -6554,6 +6690,9 @@ static bool htp_kparams_solve_dsv4_hc_comb_impl(
     const struct ggml_tensor * dst,
     struct htp_dsv4_hc_comb_kernel_params * kparams
 ) {
+    if (!sess || !mixes || !scale || !base || !dst || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const auto is_f32_or_f16 = [](const ggml_tensor * t) {
@@ -6622,6 +6761,9 @@ static inline bool htp_kparams_solve_dsv4_hc_comb(
     const struct ggml_tensor * op,
     struct htp_dsv4_hc_comb_kernel_params * kparams
 ) {
+    if (!op) {
+        return false;
+    }
     return htp_kparams_solve_dsv4_hc_comb_impl(sess, op->src[0], op->src[1], op->src[2], op, kparams);
 }
 
@@ -6634,7 +6776,10 @@ static bool htp_kparams_solve_lightning_indexer_impl(
     const struct ggml_tensor * op,
     struct htp_lid_kernel_params * kparams
 ) {
-    if (opt_li_select < 1) {
+    if (!sess || !q || !k || !w || !m || !op || !kparams) {
+        return false;
+    }
+    if (opt_li_select < 1 || htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
         return false;
     }
 
@@ -6646,15 +6791,19 @@ static bool htp_kparams_solve_lightning_indexer_impl(
         return false;
     }
 
-    if (q->ne[0] % 32 != 0 ||
+    if (q->ne[0] <= 0 || q->ne[1] <= 0 || q->ne[2] <= 0 || q->ne[3] <= 0 ||
+        k->ne[2] <= 0 || m->ne[3] <= 0 ||
+        q->ne[0] > INT32_MAX || q->ne[1] > INT32_MAX || q->ne[2] > INT32_MAX || q->ne[3] > INT32_MAX ||
+        k->ne[2] > INT32_MAX || m->ne[3] > INT32_MAX ||
+        q->ne[0] % 32 != 0 ||
         !ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) ||
         !ggml_is_contiguous_rows(w) || !ggml_is_contiguous_rows(m) ||
         !ggml_is_contiguous_rows(op)) {
         return false;
     }
 
-    const uint32_t n_kv_blocks = (k->ne[2] + HTP_LID_KV_BLOCK - 1) / HTP_LID_KV_BLOCK;
-    if (n_kv_blocks == 0 || q->ne[2] == 0) {
+    const uint32_t n_kv_blocks = (uint32_t) ((k->ne[2] + HTP_LID_KV_BLOCK - 1) / HTP_LID_KV_BLOCK);
+    if (n_kv_blocks == 0) {
         return false;
     }
 
@@ -6762,6 +6911,9 @@ static bool htp_kparams_solve_lightning_indexer(
     const struct ggml_tensor * op,
     struct htp_lid_kernel_params * kparams
 ) {
+    if (!op) {
+        return false;
+    }
     if (htp_lightning_indexer_can_collapse(op->src[0], op->src[1], op->src[2], op->src[3], op)) {
         struct ggml_tensor q_c, k_c, w_c, m_c, d_c;
         htp_lightning_indexer_collapse_tensors(op->src[0], op->src[1], op->src[2], op->src[3], op,
@@ -7218,11 +7370,10 @@ static bool htp_kparams_solve_rel_mask(
     const struct ggml_tensor * dst,
     struct htp_rel_mask_kernel_params * kparams
 ) {
-    memset(kparams, 0, sizeof(*kparams));
-
-    if (!m || !sinks || !idx || !mask || !dst) {
+    if (!sess || !m || !sinks || !idx || !mask || !dst || !kparams) {
         return false;
     }
+    memset(kparams, 0, sizeof(*kparams));
     if ((m->type != GGML_TYPE_F32 && m->type != GGML_TYPE_F16) ||
         (sinks->type != GGML_TYPE_F32 && sinks->type != GGML_TYPE_F16) ||
         idx->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F16) {
@@ -7242,13 +7393,18 @@ static bool htp_kparams_solve_rel_mask(
         dst->ne[1] != T || dst->ne[2] != H || dst->ne[3] != 1 || dst->nb[0] != sizeof(ggml_fp16_t)) {
         return false;
     }
-    if (E <= 0 || H <= 0 || T <= 0 || n_kv <= 0) {
+    if (E <= 0 || H <= 0 || T <= 0 || n_kv <= 0 ||
+        E > INT32_MAX || H > INT32_MAX || T > INT32_MAX || n_kv > INT32_MAX ||
+        (uint64_t) H * (uint64_t) T > UINT32_MAX) {
         return false;
     }
 
     const uint32_t m_es      = (uint32_t) ggml_type_size(m->type);
     const size_t   vtcm_size = htp_session_vtcm_size(sess);
     const uint32_t max_hvx   = htp_session_n_hvx(sess);
+    if (max_hvx == 0 || vtcm_size == 0) {
+        return false;
+    }
 
     uint32_t jc   = (std::min)(hex_round_up((uint32_t) n_kv, 64), 1024u);
     uint32_t n_jc = (uint32_t) ((n_kv + jc - 1) / jc);
@@ -7265,11 +7421,15 @@ static bool htp_kparams_solve_rel_mask(
     struct htp_rel_mask_vtcm_layout layout;
     while (true) {
         n_hc    = (uint32_t) ((H + hc - 1) / hc);
-        n_tasks = (uint32_t) (T * n_hc * n_jc);
+        const uint64_t n_tasks_u64 = (uint64_t) T * (uint64_t) n_hc * (uint64_t) n_jc;
+        if (n_tasks_u64 == 0 || n_tasks_u64 > UINT32_MAX) {
+            return false;
+        }
+        n_tasks = (uint32_t) n_tasks_u64;
         n_hvx   = (std::min)(max_hvx, n_tasks);
         htp_rel_mask_vtcm_layout_build(&layout, (uint32_t) E, hc, jc, m_es, (uint32_t) (H * T), (uint32_t) ggml_type_size(sinks->type), n_hvx);
         const bool fits_gather = m_es != sizeof(ggml_fp16_t) || (uint64_t) hc * E * m_es <= 65536;
-        if (fits_gather && layout.total_bytes <= vtcm_size) {
+        if (fits_gather && layout.total_bytes <= vtcm_size && layout.total_bytes <= UINT32_MAX) {
             break;
         }
         if (hc > 1) {
