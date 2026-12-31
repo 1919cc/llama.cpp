@@ -234,12 +234,73 @@ static int test_worst_case_int16_overflow_guard() {
     return 0;
 }
 
+static int test_tsar_zero_lut_equivalence() {
+    uint32_t rng = 0x55AA1285u;
+    const uint32_t ks[2] = { 259u, 1536u };
+    for (uint32_t ki = 0; ki < 2u; ++ki) {
+        const uint32_t K = ks[ki];
+        std::vector<int8_t> act(K);
+        for (uint32_t k = 0; k < K; ++k) {
+            act[k] = (k == 0u) ? (int8_t) -128 : (int8_t) ((int32_t) ((next_rng(rng) >> 24) % 256u) - 128);
+        }
+
+        // Q1_0 zero-LUT vs materialized LUT
+        {
+            const uint32_t nb = hvx_q1_0_n_bytes_for_k(K);
+            const uint32_t nn = hvx_q1_0_n_nibbles_for_k(K);
+            std::vector<int8_t>  w(HVX_Q2_VLUT_TILE_ROWS * K);
+            std::vector<uint8_t> pk(nb * HVX_Q2_VLUT_TILE_ROWS, 0u);
+            for (size_t i = 0; i < w.size(); ++i) w[i] = (next_rng(rng) & 0x1000000u) ? (int8_t) 1 : (int8_t) -1;
+            hvx_q1_0_pack_tile128(pk.data(), w.data(), 109u, K, K);
+            std::vector<int16_t> lut(nn * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+            hvx_q1_0_build_lut(lut.data(), act.data(), K);
+            std::vector<int32_t> o_ref(HVX_Q2_VLUT_TILE_ROWS, 0), o_tsar(HVX_Q2_VLUT_TILE_ROWS, 0);
+            hvx_vlut16_nibble_gemv_128x1_scalar(o_ref.data(), pk.data(), lut.data(), nb);
+            hvx_q1_0_tsar_gemv_128x1_scalar(o_tsar.data(), pk.data(), act.data(), K);
+            if (std::memcmp(o_ref.data(), o_tsar.data(), HVX_Q2_VLUT_TILE_ROWS * sizeof(int32_t)) != 0) {
+                std::printf("FAIL suite5: Q1_0 zero-LUT mismatch K=%u\n", K);
+                return 1;
+            }
+        }
+
+        // Q2_0 symmetric + Q2_K unsigned zero-LUT vs materialized LUT
+        {
+            const uint32_t nb = hvx_q2_n_bytes_for_k(K);
+            const uint32_t nn = hvx_q2_n_nibbles_for_k(K);
+            std::vector<uint8_t> q(HVX_Q2_VLUT_TILE_ROWS * K);
+            std::vector<uint8_t> pk(nb * HVX_Q2_VLUT_TILE_ROWS, 0u);
+            for (size_t i = 0; i < q.size(); ++i) q[i] = (uint8_t) ((next_rng(rng) >> 22) & 3u);
+            hvx_q2_pack_codes_tile128(pk.data(), q.data(), 115u, K, K, 2u);
+            std::vector<int16_t> lut(nn * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+            hvx_q2_0_sym_build_lut(lut.data(), act.data(), K);
+            std::vector<int32_t> o_ref(HVX_Q2_VLUT_TILE_ROWS, 0), o_tsar(HVX_Q2_VLUT_TILE_ROWS, 0);
+            hvx_vlut16_nibble_gemv_128x1_scalar(o_ref.data(), pk.data(), lut.data(), nb);
+            hvx_q2_0_tsar_gemv_128x1_scalar(o_tsar.data(), pk.data(), act.data(), K);
+            if (std::memcmp(o_ref.data(), o_tsar.data(), HVX_Q2_VLUT_TILE_ROWS * sizeof(int32_t)) != 0) {
+                std::printf("FAIL suite5: Q2_0 zero-LUT mismatch K=%u\n", K);
+                return 1;
+            }
+
+            const int32_t sum_ref  = hvx_q2_k_u2_build_lut(lut.data(), act.data(), K);
+            hvx_vlut16_nibble_gemv_128x1_scalar(o_ref.data(), pk.data(), lut.data(), nb);
+            const int32_t sum_tsar = hvx_q2_k_tsar_gemv_128x1_scalar(o_tsar.data(), pk.data(), act.data(), K);
+            if (sum_ref != sum_tsar || std::memcmp(o_ref.data(), o_tsar.data(), HVX_Q2_VLUT_TILE_ROWS * sizeof(int32_t)) != 0) {
+                std::printf("FAIL suite5: Q2_K zero-LUT mismatch K=%u sum=%d/%d\n", K, sum_ref, sum_tsar);
+                return 1;
+            }
+        }
+    }
+    std::printf("PASS suite5: T-SAR zero-LUT Q1_0 / Q2_0 / Q2_K exactness (K=259,1536, incl. -128)\n");
+    return 0;
+}
+
 int main() {
     int fails = 0;
     fails += test_q1_0_pack_and_gemv();
     fails += test_q2_0_sym_and_tail();
     fails += test_q2_k_asymmetric_dequant();
     fails += test_worst_case_int16_overflow_guard();
-    std::printf("HVX_Q2_VLUT_SUITES_PASSED=%d/4 FAILS=%d\n", 4 - fails, fails);
+    fails += test_tsar_zero_lut_equivalence();
+    std::printf("HVX_Q2_VLUT_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
     return fails ? 1 : 0;
 }
