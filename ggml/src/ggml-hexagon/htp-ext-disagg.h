@@ -212,3 +212,61 @@ private:
     std::vector<uint8_t>        wire_scratch_;
     std::vector<float>          decode_scratch_;
 };
+
+// Heterogeneous SoC (<= 3.60 GiB hard cap) + K discrete eNPU thermal/fault-aware layer balancer
+struct htp_ext_enpu_card_state {
+    uint32_t card_id         = 0;
+    uint64_t vram_bytes      = 8ULL * 1024 * 1024 * 1024;
+    double   bw_gbps         = 128.0;
+    double   temp_c          = 45.0;
+    double   throttle_temp_c = 75.0;
+    double   power_w         = 8.0;
+    bool     healthy         = true;
+};
+
+struct htp_ext_multi_enpu_plan {
+    bool                  ok                 = false;
+    bool                  vmem_cap_respected = true;
+    uint32_t              soc_layers         = 0;
+    uint64_t              soc_total_bytes    = 0;
+    std::vector<uint32_t> card_layers;
+    std::vector<uint64_t> card_bytes;
+    uint32_t              healthy_cards      = 0;
+    uint32_t              throttled_cards    = 0;
+    double                est_tok_s          = 0.0;
+    double                est_mj_per_tok     = 0.0;
+};
+
+struct htp_ext_multi_enpu_stats {
+    uint64_t n_rebalances       = 0;
+    uint64_t n_thermal_sheds    = 0;
+    uint64_t n_fault_exclusions = 0;
+    uint64_t n_infeasible       = 0;
+    uint64_t peak_soc_bytes     = 0;
+};
+
+class htp_ext_multi_enpu_balancer {
+public:
+    static constexpr uint64_t SOC_VMEM_HARD_CAP_BYTES = 3865470566ULL; // 3.60 GiB CDSP hard limit
+
+    explicit htp_ext_multi_enpu_balancer(
+        uint64_t soc_vmem_budget_bytes = SOC_VMEM_HARD_CAP_BYTES,
+        double   soc_bw_gbps           = 68.0,
+        double   soc_power_w           = 2.2);
+
+    htp_ext_multi_enpu_plan rebalance(
+        uint32_t                                     n_layers,
+        uint64_t                                     layer_bytes,
+        uint64_t                                     kv_bytes_soc,
+        const std::vector<htp_ext_enpu_card_state> & cards);
+
+    const htp_ext_multi_enpu_stats & stats() const { return stats_; }
+    uint64_t effective_soc_budget() const { return soc_budget_; }
+    void reset() { stats_ = {}; }
+
+private:
+    uint64_t                 soc_budget_  = SOC_VMEM_HARD_CAP_BYTES;
+    double                   soc_bw_gbps_ = 68.0;
+    double                   soc_power_w_ = 2.2;
+    htp_ext_multi_enpu_stats stats_;
+};

@@ -2083,6 +2083,135 @@ static int test_mhi_channel_credits_nan_guard_and_tree_allreduce() {
     return 0;
 }
 
+static int test_auto_allreduce_crossover_and_multi_enpu_thermal_balancer() {
+    // 1. Adaptive auto_allreduce_sum on 8 PCIe eNPUs: picks tree for small decode, ring for large prefill
+    const auto eps = htp_transport_enumerate("dragonwing:8");
+    CHECK(eps.size() == 8u);
+
+    std::vector<std::unique_ptr<htp_ext_loopback_device>>   devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sessions;
+    std::vector<htp_mhi_transport_session *>                sess_ptrs;
+    std::vector<uint64_t> small_addrs(8, 0), large_addrs(8, 0);
+
+    constexpr size_t N_SMALL = 256;
+    constexpr size_t N_LARGE = 262144;
+    for (size_t r = 0; r < 8; ++r) {
+        devs.push_back(std::make_unique<htp_ext_loopback_device>(eps[r].caps, 8ull * 1024 * 1024));
+        sessions.push_back(std::make_unique<htp_mhi_transport_session>(eps[r], devs.back().get()));
+        sess_ptrs.push_back(sessions.back().get());
+        small_addrs[r] = devs.back()->alloc_device(N_SMALL * sizeof(float), 128, HTP_EXT_MEM_SCRATCH);
+        large_addrs[r] = devs.back()->alloc_device(N_LARGE * sizeof(float), 128, HTP_EXT_MEM_SCRATCH);
+        CHECK(small_addrs[r] != 0 && large_addrs[r] != 0);
+    }
+
+    htp_mhi_p2p_fabric fabric(sess_ptrs);
+    const double small_ring_us = fabric.estimate_ring_latency_us(N_SMALL, HTP_P2P_WIRE_F32);
+    const double small_tree_us = fabric.estimate_tree_latency_us(N_SMALL, HTP_P2P_WIRE_F32);
+    const double large_ring_us = fabric.estimate_ring_latency_us(N_LARGE, HTP_P2P_WIRE_F32);
+    const double large_tree_us = fabric.estimate_tree_latency_us(N_LARGE, HTP_P2P_WIRE_F32);
+    CHECK(small_tree_us * 2.0 < small_ring_us);
+    CHECK(large_ring_us < large_tree_us);
+
+    // Execute auto_allreduce_sum on small decode tensor -> must pick binomial tree
+    std::vector<float> exp_small(N_SMALL, 0.0f);
+    for (size_t r = 0; r < 8; ++r) {
+        std::vector<float> v(N_SMALL);
+        for (size_t i = 0; i < N_SMALL; ++i) {
+            v[i] = 0.25f * (float) (r + 1) + 0.01f * (float) i;
+            exp_small[i] += v[i];
+        }
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(small_addrs[r], v.data(), N_SMALL * sizeof(float))));
+    }
+    bool used_tree = false;
+    CHECK(fabric.auto_allreduce_sum(small_addrs, N_SMALL, HTP_P2P_WIRE_F32, &used_tree));
+    CHECK(used_tree == true);
+    std::vector<float> got_small(N_SMALL, 0.0f);
+    CHECK(devs[7]->wait_ticket(devs[7]->submit_d2h_raw(got_small.data(), small_addrs[7], N_SMALL * sizeof(float))));
+    for (size_t i = 0; i < N_SMALL; ++i) {
+        CHECK(std::fabs(got_small[i] - exp_small[i]) < 1e-4f);
+    }
+
+    // Execute auto_allreduce_sum on large prefill tensor -> must pick ring
+    std::vector<float> exp_large(N_LARGE, 0.0f);
+    for (size_t r = 0; r < 8; ++r) {
+        std::vector<float> v(N_LARGE, 0.125f * (float) (r + 1));
+        for (size_t i = 0; i < N_LARGE; ++i) exp_large[i] += v[i];
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(large_addrs[r], v.data(), N_LARGE * sizeof(float))));
+    }
+    CHECK(fabric.auto_allreduce_sum(large_addrs, N_LARGE, HTP_P2P_WIRE_F32, &used_tree));
+    CHECK(used_tree == false);
+    CHECK(fabric.stats().n_auto_allreduce_calls == 2u);
+    CHECK(fabric.stats().n_auto_selected_tree == 1u);
+    CHECK(fabric.stats().n_auto_selected_ring == 1u);
+    std::vector<float> got_large(N_LARGE, 0.0f);
+    CHECK(devs[3]->wait_ticket(devs[3]->submit_d2h_raw(got_large.data(), large_addrs[3], N_LARGE * sizeof(float))));
+    CHECK(std::fabs(got_large[0] - exp_large[0]) < 1e-4f);
+    CHECK(std::fabs(got_large[N_LARGE - 1] - exp_large[N_LARGE - 1]) < 1e-4f);
+
+    for (size_t r = 0; r < 8; ++r) {
+        sessions[r]->drain_cq();
+        devs[r]->free_device(small_addrs[r]);
+        devs[r]->free_device(large_addrs[r]);
+    }
+
+    // 2. Heterogeneous SoC (<= 3.60 GiB hard cap) + 3 discrete eNPU thermal & fault-aware balancer
+    htp_ext_multi_enpu_balancer bal(8ULL * 1024 * 1024 * 1024, 68.0, 2.2); // over-request verifies 3.60 GiB clamp
+    CHECK(bal.effective_soc_budget() == htp_ext_multi_enpu_balancer::SOC_VMEM_HARD_CAP_BYTES);
+
+    const uint32_t N_LAYERS    = 48;
+    const uint64_t LAYER_BYTES = 256ULL * 1024 * 1024; // 256 MiB / layer (12 GiB total)
+    const uint64_t KV_SOC      = 1024ULL * 1024 * 1024; // 1.0 GiB KV pinned on SoC
+
+    std::vector<htp_ext_enpu_card_state> cards(3);
+    for (uint32_t i = 0; i < 3; ++i) {
+        cards[i].card_id         = i;
+        cards[i].vram_bytes      = 6ULL * 1024 * 1024 * 1024; // 24 layers max/card
+        cards[i].bw_gbps         = 128.0;
+        cards[i].temp_c          = 46.0;
+        cards[i].throttle_temp_c = 75.0;
+        cards[i].power_w         = 8.0;
+        cards[i].healthy         = true;
+    }
+
+    // 2a. Nominal cool state: even 16/16/16 split across 3 cards, SoC <= 3.60 GiB
+    const auto p_cool = bal.rebalance(N_LAYERS, LAYER_BYTES, KV_SOC, cards);
+    CHECK(p_cool.ok && p_cool.vmem_cap_respected);
+    CHECK(p_cool.healthy_cards == 3u && p_cool.throttled_cards == 0u);
+    CHECK(p_cool.soc_layers == 0u);
+    CHECK(p_cool.card_layers[0] == 16u && p_cool.card_layers[1] == 16u && p_cool.card_layers[2] == 16u);
+    CHECK(p_cool.est_tok_s > 5.0 && p_cool.est_mj_per_tok > 0.0);
+
+    // 2b. Card 1 overheats (84 C): thermal shed shifts layers onto cooler Cards 0 and 2
+    cards[1].temp_c = 84.0;
+    const auto p_hot = bal.rebalance(N_LAYERS, LAYER_BYTES, KV_SOC, cards);
+    CHECK(p_hot.ok && p_hot.vmem_cap_respected);
+    CHECK(p_hot.throttled_cards == 1u);
+    CHECK(p_hot.card_layers[1] < p_hot.card_layers[0] && p_hot.card_layers[1] < p_hot.card_layers[2]);
+    CHECK(p_hot.soc_layers + p_hot.card_layers[0] + p_hot.card_layers[1] + p_hot.card_layers[2] == N_LAYERS);
+
+    // 2c. Card 2 hits AER fault (healthy=false) and Card 0/1 capped at 20 layers each -> 8 layers spill safely to SoC!
+    cards[0].vram_bytes = 5ULL * 1024 * 1024 * 1024; // 20 layers
+    cards[1].vram_bytes = 5ULL * 1024 * 1024 * 1024; // 20 layers
+    cards[2].healthy    = false;
+    const auto p_fault = bal.rebalance(N_LAYERS, LAYER_BYTES, KV_SOC, cards);
+    CHECK(p_fault.ok && p_fault.vmem_cap_respected);
+    CHECK(p_fault.healthy_cards == 2u && p_fault.card_layers[2] == 0u);
+    CHECK(p_fault.soc_layers == 8u);
+    CHECK(p_fault.soc_total_bytes == KV_SOC + 8ULL * LAYER_BYTES);
+    CHECK(p_fault.soc_total_bytes <= htp_ext_multi_enpu_balancer::SOC_VMEM_HARD_CAP_BYTES);
+
+    // 2d. All cards down -> 48 layers (12 GiB) cannot fit in 3.60 GiB SoC -> must fail closed!
+    cards[0].healthy = false;
+    cards[1].healthy = false;
+    const auto p_oom = bal.rebalance(N_LAYERS, LAYER_BYTES, KV_SOC, cards);
+    CHECK(!p_oom.ok && p_oom.vmem_cap_respected);
+    CHECK(bal.stats().n_thermal_sheds >= 2u);
+    CHECK(bal.stats().n_fault_exclusions >= 4u);
+    CHECK(bal.stats().n_infeasible == 1u);
+    CHECK(bal.stats().peak_soc_bytes <= htp_ext_multi_enpu_balancer::SOC_VMEM_HARD_CAP_BYTES);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2118,6 +2247,7 @@ int main() {
     if (test_fastrpc_mhi_fault_circuit_breaker() != 0) return 1;
     if (test_orion_closed_loop_disagg_thermal_fault_controller() != 0) return 1;
     if (test_mhi_channel_credits_nan_guard_and_tree_allreduce() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 34 SUITES PASSED\n");
+    if (test_auto_allreduce_crossover_and_multi_enpu_thermal_balancer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 35 SUITES PASSED\n");
     return 0;
 }

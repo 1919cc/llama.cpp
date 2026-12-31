@@ -618,6 +618,73 @@ bool htp_mhi_p2p_fabric::tree_allreduce_sum(
     return true;
 }
 
+double htp_mhi_p2p_fabric::estimate_ring_latency_us(size_t n_floats, htp_p2p_wire_format wire_fmt) const {
+    const size_t n_ranks = sessions_.size();
+    if (n_ranks < 2 || n_floats == 0) {
+        return 0.0;
+    }
+    double min_bw_gbps = 1e9;
+    double max_rtt_us  = 0.0;
+    for (size_t r = 0; r < n_ranks; ++r) {
+        if (!sessions_[r]) {
+            return 0.0;
+        }
+        min_bw_gbps = std::min(min_bw_gbps, std::max(1.0, sessions_[r]->endpoint().caps.link_bw_gbps));
+        max_rtt_us  = std::max(max_rtt_us, sessions_[r]->endpoint().caps.link_rtt_us);
+    }
+    const size_t wire_total_1rank = p2p_wire_bytes_for_floats(n_floats, wire_fmt);
+    const size_t wire_per_rank    = (2u * (n_ranks - 1u) * wire_total_1rank) / n_ranks;
+    return (double) (2u * (n_ranks - 1u)) * max_rtt_us + ((double) wire_per_rank / (min_bw_gbps * 1e9)) * 1e6;
+}
+
+double htp_mhi_p2p_fabric::estimate_tree_latency_us(size_t n_floats, htp_p2p_wire_format wire_fmt) const {
+    const size_t n_ranks = sessions_.size();
+    if (n_ranks < 2 || n_floats == 0) {
+        return 0.0;
+    }
+    double min_bw_gbps = 1e9;
+    double max_rtt_us  = 0.0;
+    for (size_t r = 0; r < n_ranks; ++r) {
+        if (!sessions_[r]) {
+            return 0.0;
+        }
+        min_bw_gbps = std::min(min_bw_gbps, std::max(1.0, sessions_[r]->endpoint().caps.link_bw_gbps));
+        max_rtt_us  = std::max(max_rtt_us, sessions_[r]->endpoint().caps.link_rtt_us);
+    }
+    size_t n_levels = 0;
+    for (size_t stride = 1; stride < n_ranks; stride <<= 1) {
+        n_levels++;
+    }
+    const size_t wire_1msg     = p2p_wire_bytes_for_floats(n_floats, wire_fmt);
+    const size_t critical_hops = 2u * n_levels;
+    return (double) critical_hops * (max_rtt_us + ((double) wire_1msg / (min_bw_gbps * 1e9)) * 1e6);
+}
+
+bool htp_mhi_p2p_fabric::auto_allreduce_sum(
+        const std::vector<uint64_t> & vram_addrs,
+        size_t                        n_floats,
+        htp_p2p_wire_format           wire_fmt,
+        bool *                        used_tree_out) {
+    const double ring_us  = estimate_ring_latency_us(n_floats, wire_fmt);
+    const double tree_us  = estimate_tree_latency_us(n_floats, wire_fmt);
+    const bool   use_tree = (tree_us <= ring_us);
+    if (used_tree_out) {
+        *used_tree_out = use_tree;
+    }
+    const bool ok = use_tree
+        ? tree_allreduce_sum(vram_addrs, n_floats, wire_fmt)
+        : ring_allreduce_sum(vram_addrs, n_floats, wire_fmt);
+    if (ok) {
+        stats_.n_auto_allreduce_calls++;
+        if (use_tree) {
+            stats_.n_auto_selected_tree++;
+        } else {
+            stats_.n_auto_selected_ring++;
+        }
+    }
+    return ok;
+}
+
 bool htp_mhi_p2p_fabric::alltoall_f32(
         const std::vector<uint64_t> & src_vram_addrs,
         const std::vector<uint64_t> & dst_vram_addrs,

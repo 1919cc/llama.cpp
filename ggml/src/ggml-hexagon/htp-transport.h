@@ -137,6 +137,9 @@ struct htp_p2p_fabric_stats {
     uint64_t n_p2p_copies           = 0;
     uint64_t n_allreduce_calls      = 0;
     uint64_t n_tree_allreduce_calls = 0;
+    uint64_t n_auto_allreduce_calls = 0;
+    uint64_t n_auto_selected_tree   = 0;
+    uint64_t n_auto_selected_ring   = 0;
     uint64_t n_alltoall_calls       = 0;
     uint64_t n_fault_aborts         = 0;
     uint64_t n_nan_aborts           = 0;
@@ -180,6 +183,21 @@ public:
         const std::vector<uint64_t> & vram_addrs,
         size_t                        n_floats,
         htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
+
+    // Analytical PCIe collective latency estimators for automatic ring vs binomial-tree selection.
+    double estimate_ring_latency_us(
+        size_t              n_floats,
+        htp_p2p_wire_format wire_fmt = HTP_P2P_WIRE_F32) const;
+    double estimate_tree_latency_us(
+        size_t              n_floats,
+        htp_p2p_wire_format wire_fmt = HTP_P2P_WIRE_F32) const;
+
+    // Auto-select binomial-tree (RTT-bound decode) vs ring (BW-bound prefill) AllReduce.
+    bool auto_allreduce_sum(
+        const std::vector<uint64_t> & vram_addrs,
+        size_t                        n_floats,
+        htp_p2p_wire_format           wire_fmt      = HTP_P2P_WIRE_F32,
+        bool *                        used_tree_out = nullptr);
 
     // MoE expert-parallel All-to-All across all ranks; off-rank hops use wire_fmt, self-shards stay lossless.
     // Fails closed without mutating device VRAM if any rank has an AER fault or down link.

@@ -618,3 +618,129 @@ htp_ext_orion_step_out htp_ext_orion_controller::step(
     stats_.baseline_energy_mj = enerinfer_.stats().baseline_energy_mj;
     return out;
 }
+
+// ---------------------------------------------------------------------------
+// Heterogeneous SoC + K Discrete eNPU Thermal / Fault-Aware Shard Balancer
+// ---------------------------------------------------------------------------
+
+htp_ext_multi_enpu_balancer::htp_ext_multi_enpu_balancer(
+        uint64_t soc_vmem_budget_bytes,
+        double   soc_bw_gbps,
+        double   soc_power_w)
+    : soc_budget_(std::min(soc_vmem_budget_bytes, SOC_VMEM_HARD_CAP_BYTES)),
+      soc_bw_gbps_(std::max(1.0, soc_bw_gbps)),
+      soc_power_w_(std::max(0.1, soc_power_w)) {}
+
+htp_ext_multi_enpu_plan htp_ext_multi_enpu_balancer::rebalance(
+        uint32_t                                     n_layers,
+        uint64_t                                     layer_bytes,
+        uint64_t                                     kv_bytes_soc,
+        const std::vector<htp_ext_enpu_card_state> & cards) {
+    htp_ext_multi_enpu_plan plan;
+    const size_t k = cards.size();
+    plan.card_layers.assign(k, 0u);
+    plan.card_bytes.assign(k, 0u);
+    stats_.n_rebalances++;
+
+    if (n_layers == 0 || layer_bytes == 0 || kv_bytes_soc > soc_budget_) {
+        plan.ok                 = false;
+        plan.vmem_cap_respected = (kv_bytes_soc <= soc_budget_);
+        stats_.n_infeasible++;
+        return plan;
+    }
+
+    const uint64_t soc_headroom   = soc_budget_ - kv_bytes_soc;
+    const uint32_t soc_max_layers = (uint32_t) std::min<uint64_t>(n_layers, soc_headroom / layer_bytes);
+
+    std::vector<uint32_t> card_cap(k, 0u);
+    std::vector<double>   card_score(k, 0.0);
+    double total_score = 0.0;
+    uint64_t total_card_cap = 0;
+
+    for (size_t i = 0; i < k; ++i) {
+        const auto & c = cards[i];
+        if (!c.healthy) {
+            stats_.n_fault_exclusions++;
+            continue;
+        }
+        plan.healthy_cards++;
+        const uint32_t cap = (uint32_t) std::min<uint64_t>(n_layers, c.vram_bytes / layer_bytes);
+        card_cap[i] = cap;
+        total_card_cap += cap;
+
+        double thermal_factor = 1.0;
+        if (c.temp_c >= c.throttle_temp_c) {
+            const double over = c.temp_c - c.throttle_temp_c;
+            thermal_factor = std::max(0.25, 1.0 - 0.075 * over);
+            plan.throttled_cards++;
+            stats_.n_thermal_sheds++;
+        }
+        card_score[i] = (cap > 0) ? (std::max(1.0, c.bw_gbps) * thermal_factor) : 0.0;
+        total_score  += card_score[i];
+    }
+
+    if (total_card_cap + (uint64_t) soc_max_layers < (uint64_t) n_layers) {
+        plan.ok                 = false;
+        plan.vmem_cap_respected = true;
+        stats_.n_infeasible++;
+        return plan;
+    }
+
+    // Reserve layers for eNPU cards proportionally to thermal-derated score, spilling overflow cleanly to SoC
+    uint32_t remaining = n_layers;
+    if (total_score > 0.0) {
+        const uint32_t target_enpu = (uint32_t) std::min<uint64_t>(remaining, total_card_cap);
+        uint32_t assigned = 0;
+        for (size_t i = 0; i < k; ++i) {
+            if (card_score[i] <= 0.0) continue;
+            const double raw = (double) target_enpu * (card_score[i] / total_score);
+            const uint32_t cnt = std::min(card_cap[i], (uint32_t) std::floor(raw));
+            plan.card_layers[i] = cnt;
+            assigned += cnt;
+        }
+        // Greedy remainder assignment to highest thermal-derated score card with spare VRAM
+        while (assigned < target_enpu) {
+            size_t best = k;
+            double best_ratio = -1.0;
+            for (size_t i = 0; i < k; ++i) {
+                if (plan.card_layers[i] < card_cap[i] && card_score[i] > 0.0) {
+                    const double ratio = card_score[i] / (double) (plan.card_layers[i] + 1u);
+                    if (ratio > best_ratio) {
+                        best_ratio = ratio;
+                        best       = i;
+                    }
+                }
+            }
+            if (best == k) break;
+            plan.card_layers[best]++;
+            assigned++;
+        }
+        remaining -= assigned;
+    }
+
+    plan.soc_layers      = remaining;
+    plan.soc_total_bytes = kv_bytes_soc + (uint64_t) plan.soc_layers * layer_bytes;
+    plan.vmem_cap_respected = (plan.soc_total_bytes <= soc_budget_);
+    if (plan.soc_total_bytes > stats_.peak_soc_bytes) {
+        stats_.peak_soc_bytes = plan.soc_total_bytes;
+    }
+
+    double decode_time_s = 0.0;
+    double active_power_w = soc_power_w_;
+    if (plan.soc_layers > 0) {
+        decode_time_s += ((double) plan.soc_layers * (double) layer_bytes) / (soc_bw_gbps_ * 1e9);
+    }
+    for (size_t i = 0; i < k; ++i) {
+        plan.card_bytes[i] = (uint64_t) plan.card_layers[i] * layer_bytes;
+        if (plan.card_layers[i] > 0) {
+            const double eff_bw = std::max(1.0, cards[i].bw_gbps * (cards[i].temp_c >= cards[i].throttle_temp_c ? 0.65 : 1.0));
+            decode_time_s  += ((double) plan.card_bytes[i]) / (eff_bw * 1e9);
+            active_power_w += std::max(0.5, cards[i].power_w);
+        }
+    }
+
+    plan.est_tok_s      = decode_time_s > 0.0 ? (1.0 / decode_time_s) : 0.0;
+    plan.est_mj_per_tok = (plan.est_tok_s > 0.0) ? ((active_power_w * 1000.0) / plan.est_tok_s) : 0.0;
+    plan.ok             = plan.vmem_cap_respected && (plan.soc_layers <= soc_max_layers);
+    return plan;
+}
