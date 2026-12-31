@@ -3597,29 +3597,42 @@ static void hadamard_f16(const void * restrict src,
     }
 }
 
-static __attribute__((noinline)) HVX_Vector unary_vec_tanh_f32(HVX_Vector x) {
-    return hvx_vec_tanh_f32(x);
+static __attribute__((noinline)) void unary_tanh_f32_pair_vec(
+        HVX_Vector * restrict vdst, const HVX_Vector * restrict vsrc, uint32_t npairs) {
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i < npairs; i++) {
+        HVX_VectorPair p = hvx_vec_tanh_f32_pair(vsrc[2 * i], vsrc[2 * i + 1]);
+        vdst[2 * i]      = Q6_V_lo_W(p);
+        vdst[2 * i + 1]  = Q6_V_hi_W(p);
+    }
+}
+
+static __attribute__((noinline)) void unary_tanh_f32_tail(
+        HVX_Vector * restrict vdst, const HVX_Vector * restrict vsrc, uint32_t has_odd, uint32_t nloe) {
+    if (has_odd) {
+        vdst[0] = hvx_vec_tanh_f32(vsrc[0]);
+        vdst++;
+        vsrc++;
+    }
+    if (nloe) {
+        hvx_vec_store_a(vdst, nloe * sizeof(float), hvx_vec_tanh_f32(vsrc[0]));
+    }
 }
 
 static inline void unary_tanh_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
     HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
 
-    const uint32_t nvec = n / VLEN_FP32;
-    const uint32_t nloe = n % VLEN_FP32;
+    const uint32_t nvec   = n / VLEN_FP32;
+    const uint32_t nloe   = n % VLEN_FP32;
+    const uint32_t npairs = nvec >> 1;
+    const uint32_t odd    = nvec & 1u;
 
-    uint32_t i = 0;
-    _Pragma("clang loop unroll(disable)")
-    for (; i + 1 < nvec; i += 2) {
-        HVX_VectorPair p = hvx_vec_tanh_f32_pair(vsrc[i], vsrc[i + 1]);
-        vdst[i]          = Q6_V_lo_W(p);
-        vdst[i + 1]      = Q6_V_hi_W(p);
+    if (npairs) {
+        unary_tanh_f32_pair_vec(vdst, vsrc, npairs);
     }
-    if (i < nvec) {
-        vdst[i] = unary_vec_tanh_f32(vsrc[i]);
-    }
-    if (nloe) {
-        hvx_vec_store_a(&vdst[nvec], nloe * sizeof(float), unary_vec_tanh_f32(vsrc[nvec]));
+    if (odd || nloe) {
+        unary_tanh_f32_tail(vdst + (npairs << 1), vsrc + (npairs << 1), odd, nloe);
     }
 }
 
@@ -3629,6 +3642,13 @@ static void tanh_f32(const void * restrict src,
                      const uint32_t ne0,
                      const struct htp_unary_context * uctx) {
     htp_unary_op_preamble;
+
+    const size_t row_bytes = (size_t) ne0 * sizeof(float);
+    if (row_bytes == src0_row_size_aligned && row_bytes == dst_row_size_aligned &&
+        (uint64_t) num_rows * (uint64_t) ne0 <= UINT32_MAX) {
+        unary_tanh_f32_aa((uint8_t *) dst, (const uint8_t *) src, num_rows * ne0);
+        return;
+    }
 
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
