@@ -246,6 +246,61 @@ static inline void hvx_tvlut_tsar_gemv_128x1_i32_scalar(
     }
 }
 
+// Portable T-SAR zero-LUT-memory batched N=4 ternary GEMV (int32[4][128]).
+static inline void hvx_tvlut_tsar_gemv_128x4_i32_scalar(
+        int32_t * __restrict__ out32,
+        const uint8_t * __restrict__ packed,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t K) {
+    const int8_t * acts[4] = { act0, act1, act2, act3 };
+    const uint32_t n_chunks = (K + HVX_TVLUT_CHUNK_K - 1u) / HVX_TVLUT_CHUNK_K;
+    for (uint32_t i = 0; i < 4u * HVX_TVLUT_M; ++i) {
+        out32[i] = 0;
+    }
+    for (uint32_t ch = 0; ch < n_chunks; ++ch) {
+        int16_t ch_luts[4][HVX_TVLUT_CHUNK_TRIADS][HVX_TVLUT_LUT_HALFWORDS];
+        const uint32_t base_k = ch * HVX_TVLUT_CHUNK_K;
+        for (uint32_t t = 0; t < 4u; ++t) {
+            const int8_t * a = acts[t];
+            for (uint32_t g = 0; g < HVX_TVLUT_CHUNK_TRIADS; ++g) {
+                const uint32_t k0 = base_k + 3u * g;
+                const int8_t a0 = (k0 + 0u < K) ? a[k0 + 0u] : 0;
+                const int8_t a1 = (k0 + 1u < K) ? a[k0 + 1u] : 0;
+                const int8_t a2 = (k0 + 2u < K) ? a[k0 + 2u] : 0;
+                hvx_tvlut_build_lut16(ch_luts[t][g], a0, a1, a2);
+            }
+        }
+        const uint8_t * pk = packed + (size_t) ch * HVX_TVLUT_CHUNK_BYTES;
+        for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+            const uint8_t b0 = pk[0u * HVX_TVLUT_M + r];
+            const uint8_t b1 = pk[1u * HVX_TVLUT_M + r];
+            const uint8_t b2 = pk[2u * HVX_TVLUT_M + r];
+            const uint8_t b3 = pk[3u * HVX_TVLUT_M + r];
+            const uint8_t b4 = pk[4u * HVX_TVLUT_M + r];
+            const uint8_t c[8] = {
+                (uint8_t) (b0 & 31u),
+                (uint8_t) ((b0 >> 5) | ((b1 & 3u) << 3)),
+                (uint8_t) ((b1 >> 2) & 31u),
+                (uint8_t) ((b1 >> 7) | ((b2 & 15u) << 1)),
+                (uint8_t) ((b2 >> 4) | ((b3 & 1u) << 4)),
+                (uint8_t) ((b3 >> 1) & 31u),
+                (uint8_t) ((b3 >> 6) | ((b4 & 7u) << 2)),
+                (uint8_t) (b4 >> 3),
+            };
+            for (uint32_t t = 0; t < 4u; ++t) {
+                int32_t acc = out32[t * HVX_TVLUT_M + r];
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    acc += (int32_t) ch_luts[t][g][2u * c[g]];
+                }
+                out32[t * HVX_TVLUT_M + r] = acc;
+            }
+        }
+    }
+}
+
 #ifdef __HVX_ARCH__
 
 // T-SAR (arXiv:2511.13676) triad basis vectors at even halfwords 2*k (k=0..26) for
@@ -513,6 +568,155 @@ static inline void hvx_tvlut_gemv_128x4_i32(
         ov[4 * t + 1] = w[t][1];
         ov[4 * t + 2] = w[t][2];
         ov[4 * t + 3] = w[t][3];
+    }
+}
+
+static inline void hvx_tvlut_widen_acc_i16_to_mem(
+        HVX_Vector acc_e, HVX_Vector acc_o,
+        HVX_Vector * __restrict__ dst4,
+        int accumulate) {
+    const HVX_VectorPair ord = Q6_W_vshuff_VVR(acc_o, acc_e, -2);
+    const HVX_VectorPair p01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(ord));
+    const HVX_VectorPair p23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(ord));
+    if (accumulate) {
+        dst4[0] = Q6_Vw_vadd_VwVw(dst4[0], Q6_V_lo_W(p01));
+        dst4[1] = Q6_Vw_vadd_VwVw(dst4[1], Q6_V_hi_W(p01));
+        dst4[2] = Q6_Vw_vadd_VwVw(dst4[2], Q6_V_lo_W(p23));
+        dst4[3] = Q6_Vw_vadd_VwVw(dst4[3], Q6_V_hi_W(p23));
+    } else {
+        dst4[0] = Q6_V_lo_W(p01);
+        dst4[1] = Q6_V_hi_W(p01);
+        dst4[2] = Q6_V_lo_W(p23);
+        dst4[3] = Q6_V_hi_W(p23);
+    }
+}
+
+// T-SAR zero-LUT batched N=4 HVX GEMM (speculative/MTP decode): amortizes 5-vector weight loads
+// and 8-triad 5-bit unpacks across 4 tokens while building 27-entry vlut16 tables in HVX registers
+// (0 B LUT footprint in VTCM/L1D) and flushing int32 accumulators directly to out32 per 192-col block.
+static inline void hvx_tvlut_tsar_gemv_128x4_i32(
+        int32_t * __restrict__ out32,
+        const HVX_Vector * __restrict__ packed,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t K) {
+    const HVX_Vector m1f = Q6_Vb_vsplat_R(0x1F);
+    const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector m07 = Q6_Vb_vsplat_R(0x07);
+    const HVX_Vector m03 = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector m01 = Q6_Vb_vsplat_R(0x01);
+
+    const HVX_Vector c0 = *(const HVX_Vector *) hvx_tvlut_tsar_c0;
+    const HVX_Vector c1 = *(const HVX_Vector *) hvx_tvlut_tsar_c1;
+    const HVX_Vector c2 = *(const HVX_Vector *) hvx_tvlut_tsar_c2;
+
+    const uint32_t n_chunks      = (K + HVX_TVLUT_CHUNK_K - 1u) / HVX_TVLUT_CHUNK_K;
+    const uint32_t n_full_chunks = K / HVX_TVLUT_CHUNK_K;
+    HVX_Vector * ov = (HVX_Vector *) out32;
+
+    if (n_chunks == 0u) {
+        const HVX_Vector z = Q6_V_vzero();
+        for (uint32_t i = 0; i < 16u; ++i) {
+            ov[i] = z;
+        }
+        return;
+    }
+
+    for (uint32_t ch0 = 0; ch0 < n_chunks; ch0 += HVX_TVLUT_MAX_I16_CHUNKS) {
+        const uint32_t ch1 = (ch0 + HVX_TVLUT_MAX_I16_CHUNKS < n_chunks) ? (ch0 + HVX_TVLUT_MAX_I16_CHUNKS) : n_chunks;
+        HVX_Vector e0 = Q6_V_vzero(), o0 = Q6_V_vzero();
+        HVX_Vector e1 = Q6_V_vzero(), o1 = Q6_V_vzero();
+        HVX_Vector e2 = Q6_V_vzero(), o2 = Q6_V_vzero();
+        HVX_Vector e3 = Q6_V_vzero(), o3 = Q6_V_vzero();
+
+        for (uint32_t ch = ch0; ch < ch1; ++ch) {
+            HVX_Vector codes[8];
+            hvx_tvlut_unpack_8triads(packed + ch * 5u, codes, m1f, m0f, m07, m03, m01);
+            const uint32_t base_k = ch * HVX_TVLUT_CHUNK_K;
+            if (ch < n_full_chunks) {
+                const int8_t * a0p = act0 + base_k;
+                const int8_t * a1p = act1 + base_k;
+                const int8_t * a2p = act2 + base_k;
+                const int8_t * a3p = act3 + base_k;
+                #pragma unroll(8)
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    const HVX_Vector cg = codes[g];
+                    const uint32_t off = 3u * g;
+                    {
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a0p[off + 0u], a0p[off + 1u], a0p[off + 2u]);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e0 = Q6_Vh_vadd_VhVh(e0, Q6_V_lo_W(d));
+                        o0 = Q6_Vh_vadd_VhVh(o0, Q6_V_hi_W(d));
+                    }
+                    {
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a1p[off + 0u], a1p[off + 1u], a1p[off + 2u]);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e1 = Q6_Vh_vadd_VhVh(e1, Q6_V_lo_W(d));
+                        o1 = Q6_Vh_vadd_VhVh(o1, Q6_V_hi_W(d));
+                    }
+                    {
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a2p[off + 0u], a2p[off + 1u], a2p[off + 2u]);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e2 = Q6_Vh_vadd_VhVh(e2, Q6_V_lo_W(d));
+                        o2 = Q6_Vh_vadd_VhVh(o2, Q6_V_hi_W(d));
+                    }
+                    {
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, a3p[off + 0u], a3p[off + 1u], a3p[off + 2u]);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e3 = Q6_Vh_vadd_VhVh(e3, Q6_V_lo_W(d));
+                        o3 = Q6_Vh_vadd_VhVh(o3, Q6_V_hi_W(d));
+                    }
+                }
+            } else {
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    const HVX_Vector cg = codes[g];
+                    const uint32_t k0 = base_k + 3u * g;
+                    {
+                        const int8_t x0 = (k0 + 0u < K) ? act0[k0 + 0u] : 0;
+                        const int8_t x1 = (k0 + 1u < K) ? act0[k0 + 1u] : 0;
+                        const int8_t x2 = (k0 + 2u < K) ? act0[k0 + 2u] : 0;
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, x0, x1, x2);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e0 = Q6_Vh_vadd_VhVh(e0, Q6_V_lo_W(d));
+                        o0 = Q6_Vh_vadd_VhVh(o0, Q6_V_hi_W(d));
+                    }
+                    {
+                        const int8_t x0 = (k0 + 0u < K) ? act1[k0 + 0u] : 0;
+                        const int8_t x1 = (k0 + 1u < K) ? act1[k0 + 1u] : 0;
+                        const int8_t x2 = (k0 + 2u < K) ? act1[k0 + 2u] : 0;
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, x0, x1, x2);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e1 = Q6_Vh_vadd_VhVh(e1, Q6_V_lo_W(d));
+                        o1 = Q6_Vh_vadd_VhVh(o1, Q6_V_hi_W(d));
+                    }
+                    {
+                        const int8_t x0 = (k0 + 0u < K) ? act2[k0 + 0u] : 0;
+                        const int8_t x1 = (k0 + 1u < K) ? act2[k0 + 1u] : 0;
+                        const int8_t x2 = (k0 + 2u < K) ? act2[k0 + 2u] : 0;
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, x0, x1, x2);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e2 = Q6_Vh_vadd_VhVh(e2, Q6_V_lo_W(d));
+                        o2 = Q6_Vh_vadd_VhVh(o2, Q6_V_hi_W(d));
+                    }
+                    {
+                        const int8_t x0 = (k0 + 0u < K) ? act3[k0 + 0u] : 0;
+                        const int8_t x1 = (k0 + 1u < K) ? act3[k0 + 1u] : 0;
+                        const int8_t x2 = (k0 + 2u < K) ? act3[k0 + 2u] : 0;
+                        const HVX_Vector lt = hvx_tvlut_build_lut16_hvx_basis(c0, c1, c2, x0, x1, x2);
+                        HVX_VectorPair d = Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(cg, lt, 0), cg, lt, 1);
+                        e3 = Q6_Vh_vadd_VhVh(e3, Q6_V_lo_W(d));
+                        o3 = Q6_Vh_vadd_VhVh(o3, Q6_V_hi_W(d));
+                    }
+                }
+            }
+        }
+        const int acc = (ch0 != 0u);
+        hvx_tvlut_widen_acc_i16_to_mem(e0, o0, ov + 0,  acc);
+        hvx_tvlut_widen_acc_i16_to_mem(e1, o1, ov + 4,  acc);
+        hvx_tvlut_widen_acc_i16_to_mem(e2, o2, ov + 8,  acc);
+        hvx_tvlut_widen_acc_i16_to_mem(e3, o3, ov + 12, acc);
     }
 }
 

@@ -252,6 +252,66 @@ static int suite5_tsar_register_resident_gemv() {
     return (max_diff == 0 && saved_lut_bytes_k2304 == 98304u) ? 0 : 1;
 }
 
+static int suite6_tsar_batched_128x4_mtp() {
+    // Verify batched N=4 zero-LUT T-SAR ternary GEMM across aligned, tail, saturation, and zero-row cases.
+    uint32_t rng = 0x91827364u;
+    const uint32_t ks[3] = { 768u, 781u, 1536u };
+    int32_t max_diff = 0;
+
+    for (uint32_t ki = 0; ki < 3u; ++ki) {
+        const uint32_t K = ks[ki];
+        const uint32_t n_chunks = (K + HVX_TVLUT_CHUNK_K - 1u) / HVX_TVLUT_CHUNK_K;
+        std::vector<int8_t> W(HVX_TVLUT_M * K);
+        std::vector<int8_t> A(4u * K);
+        for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+            for (uint32_t c = 0; c < K; ++c) {
+                if (r == 0u) {
+                    W[r * K + c] = 0; // all-zero row stability check
+                } else if (ki == 2u) {
+                    W[r * K + c] = (r & 1u) ? -1 : 1; // saturation check
+                } else {
+                    W[r * K + c] = static_cast<int8_t>(static_cast<int32_t>(next_u32(rng) % 3u) - 1);
+                }
+            }
+        }
+        for (uint32_t t = 0; t < 4u; ++t) {
+            for (uint32_t c = 0; c < K; ++c) {
+                if (ki == 2u) {
+                    A[t * K + c] = (t == 0u) ? 127 : ((t == 1u) ? -128 : ((t == 2u) ? -127 : 0));
+                } else {
+                    A[t * K + c] = static_cast<int8_t>(static_cast<int32_t>(next_u32(rng) % 256u) - 128);
+                }
+            }
+        }
+
+        std::vector<uint8_t> packed(n_chunks * HVX_TVLUT_CHUNK_BYTES, 0);
+        for (uint32_t ch = 0; ch < n_chunks; ++ch) {
+            const uint32_t k0 = ch * HVX_TVLUT_CHUNK_K;
+            const uint32_t vk = (k0 + HVX_TVLUT_CHUNK_K <= K) ? HVX_TVLUT_CHUNK_K : (K - k0);
+            hvx_tvlut_pack_chunk24(packed.data() + ch * HVX_TVLUT_CHUNK_BYTES, W.data() + k0, K, HVX_TVLUT_M, vk);
+        }
+
+        int32_t out4[4u * HVX_TVLUT_M];
+        hvx_tvlut_tsar_gemv_128x4_i32_scalar(
+            out4, packed.data(), A.data() + 0u * K, A.data() + 1u * K, A.data() + 2u * K, A.data() + 3u * K, K);
+
+        for (uint32_t t = 0; t < 4u; ++t) {
+            for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+                int32_t ref = 0;
+                for (uint32_t c = 0; c < K; ++c) {
+                    ref += static_cast<int32_t>(W[r * K + c]) * static_cast<int32_t>(A[t * K + c]);
+                }
+                const int32_t d = std::abs(out4[t * HVX_TVLUT_M + r] - ref);
+                if (d > max_diff) max_diff = d;
+            }
+        }
+    }
+
+    const size_t saved_lut_bytes_n4 = 4u * (2304u / 3u) * HVX_TVLUT_LUT_HALFWORDS * sizeof(int16_t);
+    std::printf("SUITE6_TSAR_128X4_MTP max_i32_diff=%d saved_lut_bytes_k2304_n4=%zu\n", max_diff, saved_lut_bytes_n4);
+    return (max_diff == 0 && saved_lut_bytes_n4 == 393216u) ? 0 : 1;
+}
+
 int main() {
     int fails = 0;
     fails += suite1_lossless_pack_bpw();
@@ -259,6 +319,7 @@ int main() {
     fails += suite3_overflow_stress_k1536();
     fails += suite4_lut_build_and_footprint();
     fails += suite5_tsar_register_resident_gemv();
-    std::printf("HVX_TERNARY_VLUT_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
+    fails += suite6_tsar_batched_128x4_mtp();
+    std::printf("HVX_TERNARY_VLUT_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
     return fails ? 1 : 0;
 }
