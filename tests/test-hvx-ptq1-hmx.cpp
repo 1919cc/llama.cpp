@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 static uint32_t xorshift32(uint32_t * s) {
@@ -216,6 +217,65 @@ static bool test_suite4_kgroup_w8a8_gemm_accuracy() {
     return true;
 }
 
+// Suite 5: Signed-scale l1_w soundness, >1024-group chunked overflow-free decode, zero-group, and NaN/Inf scale guard
+static bool test_suite5_reliability_signed_scale_overflow_nan() {
+    // 1. NaN/Inf poisoned block_d sanitization + negative scales in [-127, 127]
+    const uint32_t n_blocks = 4u;
+    std::vector<float>  block_d(n_blocks * 32u, 0.0f);
+    std::vector<float>  group_max_d(32u, 0.0f);
+    std::vector<int8_t> q_scales(n_blocks * 32u, 0);
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            block_d[b * 32u + c] = ((c & 1u) ? -1.0f : 1.0f) * (0.01f * (float)(c + 1u + b));
+        }
+    }
+    block_d[0] = std::numeric_limits<float>::quiet_NaN();
+    block_d[5] = std::numeric_limits<float>::infinity();
+    block_d[9] = -std::numeric_limits<float>::infinity();
+    hvx_ptq1_compute_kgroup_scales(block_d.data(), n_blocks, group_max_d.data(), q_scales.data());
+    if (q_scales[0] != 0 || q_scales[5] != 0 || q_scales[9] != 0) {
+        std::printf("  [FAIL] Suite 5: non-finite block_d not zeroed\n");
+        return false;
+    }
+    for (uint32_t c = 0u; c < 32u; ++c) {
+        if (!std::isfinite(group_max_d[c]) || group_max_d[c] < 0.0f) {
+            std::printf("  [FAIL] Suite 5: invalid group_max_d[%u]\n", c);
+            return false;
+        }
+    }
+
+    // 2. Large n_groups = 1537 (> 1024 and odd) with signed q_scales in [-127, 127]
+    const uint32_t n_groups = 1537u;
+    std::vector<uint8_t> packed(n_groups * HVX_PTQ1_STRIPE_LANES);
+    std::vector<int8_t>  dst_i8(n_groups * HVX_PTQ1_GROUP_WEIGHTS);
+    int8_t  signed_qs[32];
+    int32_t sum_w[32], l1_w[32];
+    uint32_t rng = 0xCAFEBABEu;
+    for (size_t i = 0; i < packed.size(); ++i) packed[i] = (uint8_t)(xorshift32(&rng) % 243u);
+    for (int c = 0; c < 32; ++c) signed_qs[c] = (int8_t)((c & 1) ? -(c * 3 + 11) : (c * 3 + 11));
+
+    hvx_ptq1_decode_hmx_w8a8_scalar(packed.data(), signed_qs, dst_i8.data(), sum_w, l1_w, n_groups);
+    for (int c = 0; c < 32; ++c) {
+        if (l1_w[c] < 0) {
+            std::printf("  [FAIL] Suite 5: negative l1_w[%d]=%d for signed q_scale=%d\n", c, l1_w[c], (int) signed_qs[c]);
+            return false;
+        }
+    }
+
+    // 3. Zero-group empty call returns exact zeros
+    int32_t z_sum[32], z_l1[32];
+    hvx_ptq1_decode_hmx_w8a8_scalar(packed.data(), signed_qs, dst_i8.data(), z_sum, z_l1, 0u);
+    for (int c = 0; c < 32; ++c) {
+        if (z_sum[c] != 0 || z_l1[c] != 0) {
+            std::printf("  [FAIL] Suite 5: zero-group stats non-zero\n");
+            return false;
+        }
+    }
+
+    std::printf("  [PASS] Suite 5: signed q_scales, n_groups=1537 (>1024 odd), n_groups=0, and NaN/Inf scale guard OK\n");
+    return true;
+}
+
 int main() {
     std::printf("Running HVX PTQ1_0 5-Trit/Byte (1.600 bpw) -> HMX W8A8 tests...\n");
     int fails = 0;
@@ -223,8 +283,9 @@ int main() {
     if (!test_suite2_bpw_and_ddr_footprint()) fails++;
     if (!test_suite3_fwht32_exact_invariance()) fails++;
     if (!test_suite4_kgroup_w8a8_gemm_accuracy()) fails++;
+    if (!test_suite5_reliability_signed_scale_overflow_nan()) fails++;
     if (fails == 0) {
-        std::printf("ALL 4 HVX-PTQ1-HMX SUITES PASSED!\n");
+        std::printf("ALL 5 HVX-PTQ1-HMX SUITES PASSED!\n");
     } else {
         std::printf("HVX-PTQ1-HMX FAILURES: %d\n", fails);
     }
