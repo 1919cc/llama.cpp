@@ -946,3 +946,105 @@ private:
     std::vector<pool_entry>   entries_;
     htp_ext_prefix_pool_stats stats_;
 };
+
+// Phase 25: Predictive Top-K MoE Expert Placement, Async PCIe/HBC Prefetch Overlap,
+// Orion Thermal Shedding, and PCIe AER Failover Cache for SoC CDSP + Discrete eNPU.
+enum htp_ext_moe_tier {
+    HTP_EXT_MOE_TIER_SOC_CDSP  = 0,
+    HTP_EXT_MOE_TIER_ENPU_VRAM = 1,
+    HTP_EXT_MOE_TIER_HOST_DRAM = 2,
+};
+
+struct htp_ext_moe_cache_config {
+    uint64_t soc_expert_cap_bytes       = 2000ULL * 1024ULL * 1024ULL;
+    uint64_t enpu_expert_cap_bytes      = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    double   pcie_bw_gbps               = 13.5;
+    double   pcie_wake_overhead_us      = 18.0;
+    double   soc_compute_us_per_expert  = 110.0;
+    double   enpu_compute_us_per_expert = 65.0;
+    double   host_cpu_us_per_expert     = 240.0;
+    double   pcie_pj_per_byte           = 42.0;
+    double   soc_mj_per_expert          = 0.24;
+    double   enpu_mj_per_expert         = 0.16;
+    double   host_cpu_mj_per_expert     = 0.55;
+    double   ewma_alpha                 = 0.25;
+    double   skin_limit_c               = 42.0;
+};
+
+struct htp_ext_moe_expert_desc {
+    uint32_t layer_id     = 0;
+    uint32_t expert_id    = 0;
+    uint64_t weight_bytes = 0;
+    bool     pin_shared   = false;
+};
+
+struct htp_ext_moe_step_plan {
+    bool     ok                  = false;
+    uint32_t n_soc_hits          = 0;
+    uint32_t n_enpu_hits         = 0;
+    uint32_t n_prefetch_hits     = 0;
+    uint32_t n_cold_fetches      = 0;
+    uint32_t n_cpu_fallbacks     = 0;
+    uint64_t pcie_bytes_moved    = 0;
+    double   critical_latency_us = 0.0;
+    double   estimated_mj        = 0.0;
+    double   baseline_cold_mj    = 0.0;
+};
+
+struct htp_ext_moe_cache_stats {
+    uint64_t n_registered          = 0;
+    uint64_t n_steps               = 0;
+    uint64_t n_soc_hits            = 0;
+    uint64_t n_enpu_hits           = 0;
+    uint64_t n_prefetch_issued     = 0;
+    uint64_t n_prefetch_hits       = 0;
+    uint64_t n_cold_fetches        = 0;
+    uint64_t n_evictions           = 0;
+    uint64_t n_thermal_demotions   = 0;
+    uint64_t n_aer_failovers       = 0;
+    uint64_t n_invalid_rejects     = 0;
+    uint64_t peak_soc_bytes        = 0;
+    uint64_t peak_enpu_bytes       = 0;
+    uint64_t total_pcie_bytes_saved = 0;
+};
+
+class htp_ext_moe_expert_cache {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+
+    explicit htp_ext_moe_expert_cache(const htp_ext_moe_cache_config & cfg = htp_ext_moe_cache_config{});
+
+    bool                  register_expert(const htp_ext_moe_expert_desc & desc, htp_ext_moe_tier initial_tier);
+    uint32_t              prefetch_layer_topk(uint32_t layer_id, const std::vector<uint32_t> & predicted_experts, htp_ext_moe_tier dst_tier);
+    htp_ext_moe_step_plan execute_layer_topk(uint32_t layer_id, const std::vector<uint32_t> & active_experts, double overlap_budget_us);
+    uint32_t              set_device_state(bool enpu_online, double skin_temp_c, double pcie_bw_gbps);
+
+    uint64_t used_bytes(htp_ext_moe_tier tier) const;
+    bool     resident_in(uint32_t layer_id, uint32_t expert_id, htp_ext_moe_tier tier) const;
+    const htp_ext_moe_cache_stats & stats() const { return stats_; }
+    void     reset();
+
+private:
+    struct expert_entry {
+        htp_ext_moe_expert_desc desc;
+        bool                    in_soc        = false;
+        bool                    in_enpu       = false;
+        bool                    in_host       = true;
+        bool                    prefetched    = false;
+        double                  ewma_hotness  = 0.0;
+        uint64_t                last_use_tick = 0;
+    };
+
+    bool     valid_cfg(const htp_ext_moe_cache_config & c) const;
+    uint64_t tier_cap(htp_ext_moe_tier tier) const;
+    bool     make_room(htp_ext_moe_tier tier, uint64_t needed_bytes, uint32_t prot_layer, uint32_t prot_expert);
+    expert_entry * find_expert(uint32_t layer_id, uint32_t expert_id);
+    const expert_entry * find_expert(uint32_t layer_id, uint32_t expert_id) const;
+
+    htp_ext_moe_cache_config  cfg_;
+    bool                      enpu_online_ = true;
+    double                    skin_temp_c_ = 34.0;
+    uint64_t                  tick_        = 1;
+    std::vector<expert_entry> entries_;
+    htp_ext_moe_cache_stats   stats_;
+};

@@ -3015,6 +3015,91 @@ static int test_hierarchical_prefix_kv_pool_prefetch_thermal_and_aer() {
     return 0;
 }
 
+// Suite 45: Phase 25 Predictive Top-K MoE Expert Placement, Async Prefetch Overlap, Thermal Shedding & AER Failover
+static int test_predictive_moe_expert_cache_prefetch_thermal_and_aer() {
+    htp_ext_moe_cache_config cfg;
+    cfg.soc_expert_cap_bytes  = 4ULL * 1024ULL * 1024ULL; // 4 MiB tight test cap (4 experts of 1 MiB)
+    cfg.enpu_expert_cap_bytes = 6ULL * 1024ULL * 1024ULL; // 6 MiB eNPU cap (6 experts of 1 MiB)
+    cfg.pcie_bw_gbps          = 13.5;
+    cfg.skin_limit_c          = 42.0;
+    htp_ext_moe_expert_cache cache(cfg);
+
+    const uint64_t exp_sz = 1ULL * 1024ULL * 1024ULL; // 1 MiB per 2-bit/ternary expert
+    // Register 10 experts in layer 0: expert 0 pinned shared on SoC, 1..4 hot on eNPU, 5..9 cold on Host DRAM
+    CHECK(cache.register_expert({ 0, 0, exp_sz, true },  HTP_EXT_MOE_TIER_SOC_CDSP));
+    for (uint32_t e = 1; e <= 4; ++e) {
+        CHECK(cache.register_expert({ 0, e, exp_sz, false }, HTP_EXT_MOE_TIER_ENPU_VRAM));
+    }
+    for (uint32_t e = 5; e <= 9; ++e) {
+        CHECK(cache.register_expert({ 0, e, exp_sz, false }, HTP_EXT_MOE_TIER_HOST_DRAM));
+    }
+    CHECK(cache.used_bytes(HTP_EXT_MOE_TIER_SOC_CDSP) == exp_sz);
+    CHECK(cache.used_bytes(HTP_EXT_MOE_TIER_ENPU_VRAM) == 4ULL * exp_sz);
+
+    // 1. Hot resident hit step: zero PCIe movement, substantial mJ savings vs cold baseline
+    auto p_hot = cache.execute_layer_topk(0, { 0, 1, 2, 3 }, 220.0);
+    CHECK(p_hot.ok);
+    CHECK(p_hot.n_soc_hits == 1u);
+    CHECK(p_hot.n_enpu_hits == 3u);
+    CHECK(p_hot.n_cold_fetches == 0u);
+    CHECK(p_hot.pcie_bytes_moved == 0u);
+    CHECK(p_hot.estimated_mj < p_hot.baseline_cold_mj);
+
+    // 2. Predictive lookahead prefetch of cold experts {5, 6} overlapped behind 220 us previous-layer budget
+    CHECK(cache.prefetch_layer_topk(0, { 5, 6 }, HTP_EXT_MOE_TIER_ENPU_VRAM) == 2u);
+    CHECK(cache.resident_in(0, 5, HTP_EXT_MOE_TIER_ENPU_VRAM));
+    CHECK(cache.resident_in(0, 6, HTP_EXT_MOE_TIER_ENPU_VRAM));
+    auto p_pre = cache.execute_layer_topk(0, { 1, 2, 5, 6 }, 220.0);
+    CHECK(p_pre.ok);
+    CHECK(p_pre.n_enpu_hits == 4u);
+    CHECK(p_pre.n_prefetch_hits == 2u);
+    CHECK(p_pre.n_cold_fetches == 0u);
+
+    // Compare against unprefetched cold fetch of {7, 8}: prefetch overlap must beat cold latency
+    auto p_cold = cache.execute_layer_topk(0, { 1, 2, 7, 8 }, 220.0);
+    CHECK(p_cold.ok);
+    CHECK(p_cold.n_cold_fetches == 2u);
+    CHECK(p_pre.critical_latency_us < p_cold.critical_latency_us);
+    CHECK(cache.used_bytes(HTP_EXT_MOE_TIER_ENPU_VRAM) <= cfg.enpu_expert_cap_bytes);
+    CHECK(cache.stats().n_evictions > 0u);
+
+    // 3. Orion 42 C thermal guard: demote unpinned SoC expert while keeping pinned shared expert 0
+    CHECK(cache.prefetch_layer_topk(0, { 9 }, HTP_EXT_MOE_TIER_SOC_CDSP) == 1u);
+    CHECK(cache.resident_in(0, 9, HTP_EXT_MOE_TIER_SOC_CDSP));
+    uint32_t therm_acts = cache.set_device_state(true, 40.5, 13.5);
+    CHECK(therm_acts == 1u);
+    CHECK(cache.resident_in(0, 0, HTP_EXT_MOE_TIER_SOC_CDSP));   // pinned shared preserved
+    CHECK(!cache.resident_in(0, 9, HTP_EXT_MOE_TIER_SOC_CDSP));  // unpinned shed
+    CHECK(cache.prefetch_layer_topk(0, { 9 }, HTP_EXT_MOE_TIER_SOC_CDSP) == 0u); // blocked while hot
+
+    // 4. PCIe AER failover: eNPU goes offline -> invalidate VRAM, fall back to SoC / ARMv8.7 CPU safely
+    uint32_t aer_acts = cache.set_device_state(false, 40.5, 13.5);
+    CHECK(aer_acts >= 4u);
+    CHECK(cache.used_bytes(HTP_EXT_MOE_TIER_ENPU_VRAM) == 0u);
+    CHECK(cache.stats().n_aer_failovers == aer_acts);
+    auto p_aer = cache.execute_layer_topk(0, { 0, 1, 2, 3 }, 220.0);
+    CHECK(p_aer.ok);
+    CHECK(p_aer.n_soc_hits == 1u);
+    CHECK(p_aer.n_cpu_fallbacks == 3u); // skin still >= 40 C so SoC promotion blocked -> CPU i8mm fallback
+
+    // Cool down below 40 C while eNPU offline -> cold experts promote onto SoC up to cap without overflow
+    CHECK(cache.set_device_state(false, 35.0, 13.5) == 0u);
+    auto p_cool = cache.execute_layer_topk(0, { 0, 1, 2, 3, 4 }, 220.0);
+    CHECK(p_cool.ok);
+    CHECK(cache.used_bytes(HTP_EXT_MOE_TIER_SOC_CDSP) <= cfg.soc_expert_cap_bytes);
+
+    // 5. Fail-closed validation: 0-byte, >3.60 GiB, NaN temp, negative overlap, unknown expert
+    CHECK(!cache.register_expert({ 1, 0, 0, false }, HTP_EXT_MOE_TIER_SOC_CDSP));
+    CHECK(!cache.register_expert({ 1, 1, htp_ext_moe_expert_cache::SOC_HARD_CEILING_BYTES + 1ULL, false }, HTP_EXT_MOE_TIER_SOC_CDSP));
+    CHECK(cache.set_device_state(false, std::numeric_limits<double>::quiet_NaN(), 13.5) == 0u);
+    CHECK(!cache.execute_layer_topk(0, { 0 }, -1.0).ok);
+    CHECK(!cache.execute_layer_topk(0, { 99 }, 100.0).ok);
+    CHECK(cache.stats().n_invalid_rejects == 5u);
+    CHECK(cache.stats().peak_soc_bytes <= cfg.soc_expert_cap_bytes);
+    CHECK(cache.stats().peak_enpu_bytes <= cfg.enpu_expert_cap_bytes);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3060,6 +3145,7 @@ int main() {
     if (test_live_splitzip_lossless_kv_wire_and_p2p_fabric() != 0) return 1;
     if (test_adaptive_kv_tier_router_vmem_thermal_and_aer() != 0) return 1;
     if (test_hierarchical_prefix_kv_pool_prefetch_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 44 SUITES PASSED\n");
+    if (test_predictive_moe_expert_cache_prefetch_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 45 SUITES PASSED\n");
     return 0;
 }

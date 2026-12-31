@@ -2536,3 +2536,363 @@ uint32_t htp_ext_prefix_kv_pool::set_device_state(bool enpu_online, double skin_
     }
     return actions;
 }
+
+// -----------------------------------------------------------------------------
+// Phase 25: Predictive Top-K MoE Expert Placement & Async Prefetch Cache
+// -----------------------------------------------------------------------------
+
+bool htp_ext_moe_expert_cache::valid_cfg(const htp_ext_moe_cache_config & c) const {
+    return std::isfinite(c.pcie_bw_gbps) && c.pcie_bw_gbps > 0.0 &&
+           std::isfinite(c.pcie_wake_overhead_us) && c.pcie_wake_overhead_us >= 0.0 &&
+           std::isfinite(c.soc_compute_us_per_expert) && c.soc_compute_us_per_expert >= 0.0 &&
+           std::isfinite(c.enpu_compute_us_per_expert) && c.enpu_compute_us_per_expert >= 0.0 &&
+           std::isfinite(c.host_cpu_us_per_expert) && c.host_cpu_us_per_expert >= 0.0 &&
+           std::isfinite(c.pcie_pj_per_byte) && c.pcie_pj_per_byte >= 0.0 &&
+           std::isfinite(c.soc_mj_per_expert) && c.soc_mj_per_expert >= 0.0 &&
+           std::isfinite(c.enpu_mj_per_expert) && c.enpu_mj_per_expert >= 0.0 &&
+           std::isfinite(c.host_cpu_mj_per_expert) && c.host_cpu_mj_per_expert >= 0.0 &&
+           std::isfinite(c.ewma_alpha) && c.ewma_alpha > 0.0 && c.ewma_alpha <= 1.0 &&
+           std::isfinite(c.skin_limit_c) && c.skin_limit_c >= 25.0 && c.skin_limit_c <= 65.0;
+}
+
+htp_ext_moe_expert_cache::htp_ext_moe_expert_cache(const htp_ext_moe_cache_config & cfg) {
+    if (valid_cfg(cfg)) {
+        cfg_ = cfg;
+    } else {
+        cfg_ = htp_ext_moe_cache_config{};
+    }
+    if (cfg_.soc_expert_cap_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_expert_cap_bytes = SOC_HARD_CEILING_BYTES;
+    }
+}
+
+void htp_ext_moe_expert_cache::reset() {
+    entries_.clear();
+    stats_       = htp_ext_moe_cache_stats{};
+    enpu_online_ = true;
+    skin_temp_c_ = 34.0;
+    tick_        = 1;
+}
+
+uint64_t htp_ext_moe_expert_cache::tier_cap(htp_ext_moe_tier tier) const {
+    switch (tier) {
+        case HTP_EXT_MOE_TIER_SOC_CDSP:  return cfg_.soc_expert_cap_bytes;
+        case HTP_EXT_MOE_TIER_ENPU_VRAM: return cfg_.enpu_expert_cap_bytes;
+        case HTP_EXT_MOE_TIER_HOST_DRAM: return UINT64_MAX;
+    }
+    return 0;
+}
+
+uint64_t htp_ext_moe_expert_cache::used_bytes(htp_ext_moe_tier tier) const {
+    uint64_t sum = 0;
+    for (const auto & e : entries_) {
+        if ((tier == HTP_EXT_MOE_TIER_SOC_CDSP  && e.in_soc) ||
+            (tier == HTP_EXT_MOE_TIER_ENPU_VRAM && e.in_enpu) ||
+            (tier == HTP_EXT_MOE_TIER_HOST_DRAM && e.in_host)) {
+            sum += e.desc.weight_bytes;
+        }
+    }
+    return sum;
+}
+
+htp_ext_moe_expert_cache::expert_entry * htp_ext_moe_expert_cache::find_expert(uint32_t layer_id, uint32_t expert_id) {
+    for (auto & e : entries_) {
+        if (e.desc.layer_id == layer_id && e.desc.expert_id == expert_id) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+const htp_ext_moe_expert_cache::expert_entry * htp_ext_moe_expert_cache::find_expert(uint32_t layer_id, uint32_t expert_id) const {
+    for (const auto & e : entries_) {
+        if (e.desc.layer_id == layer_id && e.desc.expert_id == expert_id) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+bool htp_ext_moe_expert_cache::resident_in(uint32_t layer_id, uint32_t expert_id, htp_ext_moe_tier tier) const {
+    const auto * e = find_expert(layer_id, expert_id);
+    if (!e) {
+        return false;
+    }
+    switch (tier) {
+        case HTP_EXT_MOE_TIER_SOC_CDSP:  return e->in_soc;
+        case HTP_EXT_MOE_TIER_ENPU_VRAM: return e->in_enpu;
+        case HTP_EXT_MOE_TIER_HOST_DRAM: return e->in_host;
+    }
+    return false;
+}
+
+bool htp_ext_moe_expert_cache::make_room(htp_ext_moe_tier tier, uint64_t needed_bytes, uint32_t prot_layer, uint32_t prot_expert) {
+    if (tier == HTP_EXT_MOE_TIER_HOST_DRAM) {
+        return true;
+    }
+    const uint64_t cap = tier_cap(tier);
+    if (needed_bytes > cap) {
+        return false;
+    }
+    while (used_bytes(tier) + needed_bytes > cap) {
+        expert_entry * victim = nullptr;
+        for (auto & e : entries_) {
+            const bool present = (tier == HTP_EXT_MOE_TIER_SOC_CDSP) ? e.in_soc : e.in_enpu;
+            if (!present || e.desc.pin_shared) {
+                continue;
+            }
+            if (e.desc.layer_id == prot_layer && e.desc.expert_id == prot_expert) {
+                continue;
+            }
+            if (!victim ||
+                e.ewma_hotness < victim->ewma_hotness ||
+                (e.ewma_hotness == victim->ewma_hotness && e.last_use_tick < victim->last_use_tick)) {
+                victim = &e;
+            }
+        }
+        if (!victim) {
+            return false;
+        }
+        if (tier == HTP_EXT_MOE_TIER_SOC_CDSP) {
+            victim->in_soc = false;
+        } else {
+            victim->in_enpu = false;
+        }
+        victim->prefetched = false;
+        stats_.n_evictions++;
+    }
+    return true;
+}
+
+bool htp_ext_moe_expert_cache::register_expert(const htp_ext_moe_expert_desc & desc, htp_ext_moe_tier initial_tier) {
+    if (desc.weight_bytes == 0 || desc.weight_bytes > SOC_HARD_CEILING_BYTES) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    if (initial_tier == HTP_EXT_MOE_TIER_ENPU_VRAM && !enpu_online_) {
+        initial_tier = HTP_EXT_MOE_TIER_HOST_DRAM;
+    }
+
+    expert_entry * existing = find_expert(desc.layer_id, desc.expert_id);
+    if (existing) {
+        existing->desc.pin_shared = desc.pin_shared;
+        existing->last_use_tick   = tick_++;
+        return true;
+    }
+
+    expert_entry e;
+    e.desc          = desc;
+    e.in_host       = true;
+    e.last_use_tick = tick_++;
+
+    if (initial_tier == HTP_EXT_MOE_TIER_SOC_CDSP) {
+        if (make_room(HTP_EXT_MOE_TIER_SOC_CDSP, desc.weight_bytes, desc.layer_id, desc.expert_id)) {
+            e.in_soc = true;
+        }
+    } else if (initial_tier == HTP_EXT_MOE_TIER_ENPU_VRAM) {
+        if (make_room(HTP_EXT_MOE_TIER_ENPU_VRAM, desc.weight_bytes, desc.layer_id, desc.expert_id)) {
+            e.in_enpu = true;
+        }
+    }
+
+    entries_.push_back(e);
+    stats_.n_registered++;
+
+    const uint64_t soc_now  = used_bytes(HTP_EXT_MOE_TIER_SOC_CDSP);
+    const uint64_t enpu_now = used_bytes(HTP_EXT_MOE_TIER_ENPU_VRAM);
+    if (soc_now > stats_.peak_soc_bytes) {
+        stats_.peak_soc_bytes = soc_now;
+    }
+    if (enpu_now > stats_.peak_enpu_bytes) {
+        stats_.peak_enpu_bytes = enpu_now;
+    }
+    return true;
+}
+
+uint32_t htp_ext_moe_expert_cache::prefetch_layer_topk(uint32_t layer_id, const std::vector<uint32_t> & predicted_experts, htp_ext_moe_tier dst_tier) {
+    if (predicted_experts.empty() || dst_tier == HTP_EXT_MOE_TIER_HOST_DRAM) {
+        return 0;
+    }
+    if (dst_tier == HTP_EXT_MOE_TIER_ENPU_VRAM && !enpu_online_) {
+        return 0;
+    }
+    if (dst_tier == HTP_EXT_MOE_TIER_SOC_CDSP && skin_temp_c_ >= cfg_.skin_limit_c - 2.0) {
+        return 0;
+    }
+
+    uint32_t issued = 0;
+    for (uint32_t eid : predicted_experts) {
+        expert_entry * e = find_expert(layer_id, eid);
+        if (!e) {
+            stats_.n_invalid_rejects++;
+            continue;
+        }
+        const bool already = (dst_tier == HTP_EXT_MOE_TIER_SOC_CDSP) ? e->in_soc : e->in_enpu;
+        if (already) {
+            continue;
+        }
+        if (!make_room(dst_tier, e->desc.weight_bytes, layer_id, eid)) {
+            continue;
+        }
+        if (dst_tier == HTP_EXT_MOE_TIER_SOC_CDSP) {
+            e->in_soc = true;
+        } else {
+            e->in_enpu = true;
+        }
+        e->prefetched    = true;
+        e->last_use_tick = tick_++;
+        stats_.n_prefetch_issued++;
+        issued++;
+    }
+
+    const uint64_t soc_now  = used_bytes(HTP_EXT_MOE_TIER_SOC_CDSP);
+    const uint64_t enpu_now = used_bytes(HTP_EXT_MOE_TIER_ENPU_VRAM);
+    if (soc_now > stats_.peak_soc_bytes) {
+        stats_.peak_soc_bytes = soc_now;
+    }
+    if (enpu_now > stats_.peak_enpu_bytes) {
+        stats_.peak_enpu_bytes = enpu_now;
+    }
+    return issued;
+}
+
+htp_ext_moe_step_plan htp_ext_moe_expert_cache::execute_layer_topk(uint32_t layer_id, const std::vector<uint32_t> & active_experts, double overlap_budget_us) {
+    htp_ext_moe_step_plan plan;
+    if (active_experts.empty() || !std::isfinite(overlap_budget_us) || overlap_budget_us < 0.0) {
+        stats_.n_invalid_rejects++;
+        return plan;
+    }
+
+    // Decay hotness of all registered experts in this layer
+    for (auto & e : entries_) {
+        if (e.desc.layer_id == layer_id) {
+            e.ewma_hotness *= (1.0 - cfg_.ewma_alpha);
+        }
+    }
+
+    double prefetch_dma_us = 0.0;
+    double cold_dma_us     = 0.0;
+    double compute_us      = 0.0;
+    bool   had_pcie_burst  = false;
+
+    for (uint32_t eid : active_experts) {
+        expert_entry * e = find_expert(layer_id, eid);
+        if (!e) {
+            stats_.n_invalid_rejects++;
+            return htp_ext_moe_step_plan{};
+        }
+        e->ewma_hotness += cfg_.ewma_alpha;
+        e->last_use_tick = tick_++;
+
+        const double bytes_d     = (double) e->desc.weight_bytes;
+        const double xfer_us     = bytes_d / (cfg_.pcie_bw_gbps * 1e3); // bytes / (GB/s * 1e3) = us
+        const double xfer_mj     = bytes_d * cfg_.pcie_pj_per_byte * 1e-9;
+        plan.baseline_cold_mj   += xfer_mj + cfg_.enpu_mj_per_expert;
+
+        if (enpu_online_ && e->in_enpu) {
+            plan.n_enpu_hits++;
+            stats_.n_enpu_hits++;
+            compute_us        += cfg_.enpu_compute_us_per_expert;
+            plan.estimated_mj += cfg_.enpu_mj_per_expert;
+            if (e->prefetched) {
+                plan.n_prefetch_hits++;
+                stats_.n_prefetch_hits++;
+                plan.pcie_bytes_moved += e->desc.weight_bytes;
+                prefetch_dma_us       += xfer_us;
+                plan.estimated_mj     += xfer_mj;
+                had_pcie_burst         = true;
+                e->prefetched          = false;
+            } else {
+                stats_.total_pcie_bytes_saved += e->desc.weight_bytes;
+            }
+        } else if (e->in_soc) {
+            plan.n_soc_hits++;
+            stats_.n_soc_hits++;
+            compute_us        += cfg_.soc_compute_us_per_expert;
+            plan.estimated_mj += cfg_.soc_mj_per_expert;
+            if (e->prefetched) {
+                plan.n_prefetch_hits++;
+                stats_.n_prefetch_hits++;
+                e->prefetched = false;
+            }
+            stats_.total_pcie_bytes_saved += e->desc.weight_bytes;
+        } else if (enpu_online_) {
+            plan.n_cold_fetches++;
+            stats_.n_cold_fetches++;
+            plan.pcie_bytes_moved += e->desc.weight_bytes;
+            cold_dma_us           += xfer_us;
+            compute_us            += cfg_.enpu_compute_us_per_expert;
+            plan.estimated_mj     += xfer_mj + cfg_.enpu_mj_per_expert;
+            had_pcie_burst         = true;
+            if (make_room(HTP_EXT_MOE_TIER_ENPU_VRAM, e->desc.weight_bytes, layer_id, eid)) {
+                e->in_enpu = true;
+            }
+        } else {
+            // AER failover: eNPU offline -> try SoC CDSP (respecting thermal & 3.60 GiB cap), else ARMv8.7 i8mm CPU
+            if (skin_temp_c_ < cfg_.skin_limit_c - 2.0 &&
+                make_room(HTP_EXT_MOE_TIER_SOC_CDSP, e->desc.weight_bytes, layer_id, eid)) {
+                e->in_soc = true;
+                plan.n_cold_fetches++;
+                stats_.n_cold_fetches++;
+                compute_us        += cfg_.soc_compute_us_per_expert;
+                plan.estimated_mj += cfg_.soc_mj_per_expert;
+            } else {
+                plan.n_cpu_fallbacks++;
+                compute_us        += cfg_.host_cpu_us_per_expert;
+                plan.estimated_mj += cfg_.host_cpu_mj_per_expert;
+            }
+        }
+    }
+
+    const double hidden_prefetch_us = (prefetch_dma_us > overlap_budget_us) ? (prefetch_dma_us - overlap_budget_us) : 0.0;
+    const double wake_us            = had_pcie_burst ? cfg_.pcie_wake_overhead_us : 0.0;
+    plan.critical_latency_us        = wake_us + hidden_prefetch_us + cold_dma_us + compute_us;
+    plan.ok                         = true;
+    stats_.n_steps++;
+
+    const uint64_t soc_now  = used_bytes(HTP_EXT_MOE_TIER_SOC_CDSP);
+    const uint64_t enpu_now = used_bytes(HTP_EXT_MOE_TIER_ENPU_VRAM);
+    if (soc_now > stats_.peak_soc_bytes) {
+        stats_.peak_soc_bytes = soc_now;
+    }
+    if (enpu_now > stats_.peak_enpu_bytes) {
+        stats_.peak_enpu_bytes = enpu_now;
+    }
+    return plan;
+}
+
+uint32_t htp_ext_moe_expert_cache::set_device_state(bool enpu_online, double skin_temp_c, double pcie_bw_gbps) {
+    if (!std::isfinite(skin_temp_c) || !std::isfinite(pcie_bw_gbps) || pcie_bw_gbps <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return 0;
+    }
+    const bool went_offline = (enpu_online_ && !enpu_online);
+    enpu_online_      = enpu_online;
+    skin_temp_c_      = skin_temp_c;
+    cfg_.pcie_bw_gbps = pcie_bw_gbps;
+
+    uint32_t actions = 0;
+    if (went_offline) {
+        for (auto & e : entries_) {
+            if (e.in_enpu) {
+                e.in_enpu    = false;
+                e.prefetched = false;
+                stats_.n_aer_failovers++;
+                actions++;
+            }
+        }
+    }
+
+    // Orion 42 C thermal guard: shed unpinned SoC CDSP experts when skin >= limit - 2 C
+    if (skin_temp_c_ >= cfg_.skin_limit_c - 2.0) {
+        for (auto & e : entries_) {
+            if (e.in_soc && !e.desc.pin_shared) {
+                e.in_soc     = false;
+                e.prefetched = false;
+                stats_.n_thermal_demotions++;
+                actions++;
+            }
+        }
+    }
+    return actions;
+}
