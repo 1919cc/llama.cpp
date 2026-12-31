@@ -291,6 +291,110 @@ static bool test_suite_5_deltas_state_drift() {
             d_needle > d_bg * 3.0f);
 }
 
+static bool test_suite_6_gdn2_decoupled_gates_and_ftz(void) {
+    // 1. Exact equivalence to GDN-1 when b_erase[r] == beta and w_write[c] == beta
+    std::vector<float> s1(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+    std::vector<float> s2(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+    float q[HTP_GDN_LQ_SK], k[HTP_GDN_LQ_SK], v[HTP_GDN_LQ_SV];
+    float b_eq[HTP_GDN_LQ_SK], w_eq[HTP_GDN_LQ_SV];
+    float out1[HTP_GDN_LQ_SV], out2[HTP_GDN_LQ_SV];
+
+    const float alpha = 0.94f;
+    const float beta  = 0.37f;
+    for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+        b_eq[i] = beta;
+        w_eq[i] = beta;
+    }
+
+    double max_eq_diff = 0.0;
+    for (uint32_t step = 0; step < 32u; ++step) {
+        double kn = 0.0, qn = 0.0;
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            k[i] = rand_sym();
+            q[i] = rand_sym();
+            v[i] = rand_sym() * 2.0f;
+            kn += (double) k[i] * k[i];
+            qn += (double) q[i] * q[i];
+        }
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            k[i] /= (float) sqrt(kn + 1e-6);
+            q[i] /= (float) sqrt(qn + 1e-6);
+        }
+        htp_gdn_lq_step_f32_scalar(s1.data(), q, k, v, alpha, beta, out1);
+        htp_gdn2_step_f32(s2.data(), q, k, v, alpha, b_eq, w_eq, out2);
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            double d = fabs((double) out1[c] - (double) out2[c]);
+            if (d > max_eq_diff) max_eq_diff = d;
+        }
+    }
+
+    // 2. Decoupled channel-wise erase=0 / write=0 isolation + LeapQuant W=32 + FTZ/NaN guard
+    htp_gdn_lq_window_t win;
+    htp_gdn_lq_state_t  ckpt;
+    std::memset(&ckpt, 0, sizeof(ckpt));
+    htp_gdn_lq_window_init(&win, nullptr, 32u);
+    std::vector<float> ref_dec(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 0.0f);
+
+    float b_dec[HTP_GDN_LQ_SK], w_dec[HTP_GDN_LQ_SV];
+    for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+        b_dec[i] = (i < 16u) ? 0.0f : (0.15f + 0.5f * ((float) (i & 7u) / 7.0f));
+        w_dec[i] = (i >= 112u) ? 0.0f : (0.20f + 0.6f * ((float) (i & 3u) / 3.0f));
+    }
+
+    double sum_cos = 0.0;
+    for (uint32_t step = 0; step < 64u; ++step) {
+        double kn = 0.0, qn = 0.0;
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            k[i] = rand_sym();
+            q[i] = rand_sym();
+            v[i] = rand_sym();
+            kn += (double) k[i] * k[i];
+            qn += (double) q[i] * q[i];
+        }
+        for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+            k[i] /= (float) sqrt(kn + 1e-6);
+            q[i] /= (float) sqrt(qn + 1e-6);
+        }
+        htp_gdn2_step_f32(ref_dec.data(), q, k, v, 0.95f, b_dec, w_dec, out1);
+        htp_gdn2_window_step(&win, &ckpt, q, k, v, 0.95f, b_dec, w_dec, HTP_GDN_LQ_MAX_COMP, out2);
+        sum_cos += cosine_sim(out1, out2, HTP_GDN_LQ_SV);
+    }
+
+    // Columns c >= 112 had w_write[c] == 0 from zero init -> must stay exactly 0
+    bool write_zero_ok = true;
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK && write_zero_ok; ++r) {
+        for (uint32_t c = 112u; c < HTP_GDN_LQ_SV; ++c) {
+            if (ref_dec[(size_t) r * HTP_GDN_LQ_SV + c] != 0.0f) {
+                write_zero_ok = false;
+                break;
+            }
+        }
+    }
+
+    // FTZ / NaN / subnormal sanitization check
+    std::vector<float> s_nan(HTP_GDN_LQ_SK * HTP_GDN_LQ_SV, 1e-38f);
+    k[0] = NAN;
+    b_dec[0] = INFINITY;
+    w_dec[0] = -INFINITY;
+    v[0] = 1e-39f;
+    htp_gdn2_step_f32(s_nan.data(), q, k, v, 0.95f, b_dec, w_dec, out1);
+    bool finite_ok = true;
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        if (!std::isfinite(out1[c])) finite_ok = false;
+    }
+    for (size_t i = 0; i < s_nan.size(); ++i) {
+        if (!std::isfinite(s_nan[i])) {
+            finite_ok = false;
+            break;
+        }
+    }
+
+    const double avg_cos = sum_cos / 64.0;
+    std::printf("  [Suite 6] GDN-2 decoupled gates: gdn1_eq_diff=%.3e lq_cos=%.6f leaps=%u write_zero=%d finite_ftz=%d\n",
+                max_eq_diff, avg_cos, (unsigned) win.n_leaps, (int) write_zero_ok, (int) finite_ok);
+    return (max_eq_diff < 1e-5 && avg_cos >= 0.9995 && win.n_leaps == 2u && write_zero_ok && finite_ok);
+}
+
 int main(void) {
     std::printf("=== HVX-GDN-LeapQuant Unit & Recurrence Verification ===\n");
     const bool s1 = test_suite_1_footprint_and_outliers();
@@ -298,10 +402,11 @@ int main(void) {
     const bool s3 = test_suite_3_per_window_leaping_vs_naive();
     const bool s4 = test_suite_4_prefix_checkpoint_resume();
     const bool s5 = test_suite_5_deltas_state_drift();
-    if (s1 && s2 && s3 && s4 && s5) {
-        std::printf("ALL 5 HVX-GDN-LEAPQUANT SUITES PASSED\n");
+    const bool s6 = test_suite_6_gdn2_decoupled_gates_and_ftz();
+    if (s1 && s2 && s3 && s4 && s5 && s6) {
+        std::printf("ALL 6 HVX-GDN-LEAPQUANT SUITES PASSED\n");
         return 0;
     }
-    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d s5=%d\n", (int) s1, (int) s2, (int) s3, (int) s4, (int) s5);
+    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d s5=%d s6=%d\n", (int) s1, (int) s2, (int) s3, (int) s4, (int) s5, (int) s6);
     return 1;
 }

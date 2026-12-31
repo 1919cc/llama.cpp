@@ -581,6 +581,201 @@ static inline float htp_gdn_deltas_drift_f32(
     return htp_gdn_deltas_drift_f32_scalar(s_before, s_after, n);
 }
 
+// Gated DeltaNet-2 (NeurIPS 2026) decoupled channel-wise erase/write recurrence:
+//   mem[c]      = sum_r S[r, c] * k[r]
+//   S_new[r, c] = FTZ(alpha * S[r, c] - (alpha * b_erase[r] * k[r]) * mem[c] + k[r] * (w_write[c] * v[c]))
+//   out[c]      = sum_r S_new[r, c] * q[r]
+// Reduces identically to GDN-1 when b_erase[r] == beta and w_write[c] == beta.
+static inline float htp_gdn2_sanitize_f32(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    const uint32_t mag = u & 0x7fffffffu;
+    return (mag > HTP_GDN_LQ_FTZ_BITS && mag < 0x7f800000u) ? x : 0.0f;
+}
+
+static inline void htp_gdn2_step_f32_scalar(
+        float *       state_f32,
+        const float * q,
+        const float * k,
+        const float * v,
+        float         alpha,
+        const float * b_erase,
+        const float * w_write,
+        float *       out_vec) {
+    const float a = htp_gdn2_sanitize_f32(alpha);
+    float mem[HTP_GDN_LQ_SV];
+    float wv[HTP_GDN_LQ_SV];
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        mem[c]     = 0.0f;
+        wv[c]      = htp_gdn2_sanitize_f32(htp_gdn2_sanitize_f32(w_write[c]) * htp_gdn2_sanitize_f32(v[c]));
+        out_vec[c] = 0.0f;
+    }
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const float * row = state_f32 + (size_t) r * HTP_GDN_LQ_SV;
+        const float   kr  = htp_gdn2_sanitize_f32(k[r]);
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            mem[c] += row[c] * kr;
+        }
+    }
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        mem[c] = htp_gdn2_sanitize_f32(mem[c]);
+    }
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        float *     row  = state_f32 + (size_t) r * HTP_GDN_LQ_SV;
+        const float kr   = htp_gdn2_sanitize_f32(k[r]);
+        const float qr   = htp_gdn2_sanitize_f32(q[r]);
+        const float ek_r = htp_gdn2_sanitize_f32(a * htp_gdn2_sanitize_f32(b_erase[r]) * kr);
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            const float s_new = htp_gdn2_sanitize_f32(a * row[c] - ek_r * mem[c] + kr * wv[c]);
+            row[c]      = s_new;
+            out_vec[c] += s_new * qr;
+        }
+    }
+    for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+        out_vec[c] = htp_gdn2_sanitize_f32(out_vec[c]);
+    }
+}
+
+#if defined(__hexagon__) && defined(__HVX__)
+
+static inline HVX_Vector hvx_gdn2_sanitize_vec(HVX_Vector v, HVX_Vector v_abs_mask, HVX_Vector v_ftz_lim, HVX_Vector v_inf_bits) {
+    const HVX_Vector v_abs = Q6_V_vand_VV(v, v_abs_mask);
+    const HVX_VectorPred q_ok = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VwVw(v_abs, v_ftz_lim), Q6_Q_vcmp_gt_VwVw(v_inf_bits, v_abs));
+    return Q6_V_vmux_QVV(q_ok, v, Q6_V_vzero());
+}
+
+// Process one 64-column half (2 HVX vectors/row = 32 KiB L1D working set) with <=10 persistent HVX regs (0 spills).
+static inline void hvx_gdn2_half_step_hvx(
+        HVX_Vector * restrict       vs,
+        const HVX_Vector * restrict vv,
+        const HVX_Vector * restrict vw,
+        HVX_Vector * restrict       vout,
+        uint32_t                    col_voff,
+        const float * restrict      q,
+        const float * restrict      k,
+        float                       a_clean,
+        const float * restrict      b_erase) {
+    const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_ftz_lim  = Q6_V_vsplat_R((int32_t) HTP_GDN_LQ_FTZ_BITS);
+    const HVX_Vector v_inf_bits = Q6_V_vsplat_R(0x7f800000);
+    const HVX_Vector v_alpha    = hvx_gdn_lq_splat_f32(a_clean);
+
+    // Pass 1: mem = S^T k (2 Vqf32 accumulators)
+    HVX_Vector m0 = Q6_V_vzero();
+    HVX_Vector m1 = Q6_V_vzero();
+
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const HVX_Vector v_kr = hvx_gdn_lq_splat_f32(htp_gdn2_sanitize_f32(k[r]));
+        const HVX_Vector * restrict row = vs + 4u * r + col_voff;
+        m0 = Q6_Vqf32_vadd_Vqf32Vqf32(m0, Q6_Vqf32_vmpy_VsfVsf(row[0], v_kr));
+        m1 = Q6_Vqf32_vadd_Vqf32Vqf32(m1, Q6_Vqf32_vmpy_VsfVsf(row[1], v_kr));
+    }
+
+    m0 = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(m0), v_abs_mask, v_ftz_lim, v_inf_bits);
+    m1 = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(m1), v_abs_mask, v_ftz_lim, v_inf_bits);
+
+    const HVX_Vector wv0 = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+        hvx_gdn2_sanitize_vec(vw[col_voff + 0u], v_abs_mask, v_ftz_lim, v_inf_bits),
+        hvx_gdn2_sanitize_vec(vv[col_voff + 0u], v_abs_mask, v_ftz_lim, v_inf_bits))), v_abs_mask, v_ftz_lim, v_inf_bits);
+    const HVX_Vector wv1 = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+        hvx_gdn2_sanitize_vec(vw[col_voff + 1u], v_abs_mask, v_ftz_lim, v_inf_bits),
+        hvx_gdn2_sanitize_vec(vv[col_voff + 1u], v_abs_mask, v_ftz_lim, v_inf_bits))), v_abs_mask, v_ftz_lim, v_inf_bits);
+
+    // Pass 2: decoupled erase/write state update + output projection (FTZ before every store)
+    HVX_Vector o0 = Q6_V_vzero();
+    HVX_Vector o1 = Q6_V_vzero();
+
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        const float kr_f = htp_gdn2_sanitize_f32(k[r]);
+        const float qr_f = htp_gdn2_sanitize_f32(q[r]);
+        const float ek_f = htp_gdn2_sanitize_f32(a_clean * htp_gdn2_sanitize_f32(b_erase[r]) * kr_f);
+
+        const HVX_Vector v_kr = hvx_gdn_lq_splat_f32(kr_f);
+        const HVX_Vector v_qr = hvx_gdn_lq_splat_f32(qr_f);
+        const HVX_Vector v_ek = hvx_gdn_lq_splat_f32(ek_f);
+
+        HVX_Vector * restrict row = vs + 4u * r + col_voff;
+
+        HVX_Vector s0 = Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(row[0], v_alpha), Q6_Vqf32_vmpy_VsfVsf(m0, v_ek));
+        s0 = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s0, Q6_Vqf32_vmpy_VsfVsf(wv0, v_kr))), v_abs_mask, v_ftz_lim, v_inf_bits);
+        row[0] = s0;
+        o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0, Q6_Vqf32_vmpy_VsfVsf(s0, v_qr));
+
+        HVX_Vector s1 = Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(row[1], v_alpha), Q6_Vqf32_vmpy_VsfVsf(m1, v_ek));
+        s1 = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s1, Q6_Vqf32_vmpy_VsfVsf(wv1, v_kr))), v_abs_mask, v_ftz_lim, v_inf_bits);
+        row[1] = s1;
+        o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o1, Q6_Vqf32_vmpy_VsfVsf(s1, v_qr));
+    }
+
+    vout[col_voff + 0u] = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(o0), v_abs_mask, v_ftz_lim, v_inf_bits);
+    vout[col_voff + 1u] = hvx_gdn2_sanitize_vec(Q6_Vsf_equals_Vqf32(o1), v_abs_mask, v_ftz_lim, v_inf_bits);
+}
+
+// Native HVX Gated DeltaNet-2 step (128x128 FP32 state, zero HVX/Vqf32 spills, FTZ+finite guarded).
+static inline void hvx_gdn2_step_f32_hvx(
+        float * restrict       state_f32,
+        const float * restrict q,
+        const float * restrict k,
+        const float * restrict v,
+        float                  alpha,
+        const float * restrict b_erase,
+        const float * restrict w_write,
+        float * restrict       out_vec) {
+    HVX_Vector * restrict       vs   = (HVX_Vector *) state_f32;
+    const HVX_Vector * restrict vv   = (const HVX_Vector *) v;
+    const HVX_Vector * restrict vw   = (const HVX_Vector *) w_write;
+    HVX_Vector * restrict       vout = (HVX_Vector *) out_vec;
+    const float a_clean = htp_gdn2_sanitize_f32(alpha);
+
+    hvx_gdn2_half_step_hvx(vs, vv, vw, vout, 0u, q, k, a_clean, b_erase);
+    hvx_gdn2_half_step_hvx(vs, vv, vw, vout, 2u, q, k, a_clean, b_erase);
+}
+
+#endif // __hexagon__ && __HVX__
+
+static inline void htp_gdn2_step_f32(
+        float *       state_f32,
+        const float * q,
+        const float * k,
+        const float * v,
+        float         alpha,
+        const float * b_erase,
+        const float * w_write,
+        float *       out_vec) {
+#if defined(__hexagon__) && defined(__HVX__)
+    if ((((uintptr_t) state_f32 | (uintptr_t) v | (uintptr_t) w_write | (uintptr_t) out_vec) & 127u) == 0u) {
+        hvx_gdn2_step_f32_hvx(state_f32, q, k, v, alpha, b_erase, w_write, out_vec);
+        return;
+    }
+#endif
+    htp_gdn2_step_f32_scalar(state_f32, q, k, v, alpha, b_erase, w_write, out_vec);
+}
+
+static inline void htp_gdn2_window_step(
+        htp_gdn_lq_window_t * win,
+        htp_gdn_lq_state_t *  checkpoint_out,
+        const float *         q,
+        const float *         k,
+        const float *         v,
+        float                 alpha,
+        const float *         b_erase,
+        const float *         w_write,
+        uint32_t              max_comp,
+        float *               out_vec) {
+    htp_gdn2_step_f32(win->state_f32, q, k, v, alpha, b_erase, w_write, out_vec);
+    win->step_in_window++;
+    win->dirty_window = true;
+    if (win->step_in_window >= win->window_len) {
+        htp_gdn_lq_quant_state_scalar(win->state_f32, checkpoint_out, max_comp);
+        htp_gdn_lq_dequant_state_scalar(checkpoint_out, win->state_f32);
+        win->step_in_window = 0u;
+        win->dirty_window   = false;
+        win->n_leaps++;
+        checkpoint_out->window_len     = win->window_len;
+        checkpoint_out->step_in_window = 0u;
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif
