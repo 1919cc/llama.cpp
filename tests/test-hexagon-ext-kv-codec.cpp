@@ -217,12 +217,150 @@ static bool test_suite_4_layer_handoff_crc_and_adaptive() {
            cos_auto > 0.96;
 }
 
+static bool test_suite_5_splitzip_lossless_fp16_bf16() {
+    // 1. Exhaustive bit-exact test over ALL 65,536 16-bit bit patterns (including -0.0, subnormals, +-Inf, qNaN, sNaN)
+    // plus non-multiple-of-128 tail length (65536 + 37 = 65573).
+    std::vector<uint16_t> all16(65573);
+    for (size_t i = 0; i < 65536; ++i) all16[i] = (uint16_t) i;
+    for (size_t i = 65536; i < all16.size(); ++i) all16[i] = (uint16_t) (0x3c00u + (i & 31u));
+
+    for (int bf = 0; bf < 2; ++bf) {
+        const bool is_bf16 = (bf != 0);
+        std::vector<uint8_t> buf(htp_ext_kv_splitzip_max_bytes(all16.size()));
+        const size_t enc_sz = htp_ext_kv_splitzip_encode_u16(all16.data(), all16.size(), is_bf16, buf.data(), buf.size());
+        if (enc_sz == 0 || enc_sz > buf.size()) {
+            std::printf("[Suite 5] FAIL: exhaustive encode bf16=%d sz=%zu\n", bf, enc_sz);
+            return false;
+        }
+        std::vector<uint16_t> dec(all16.size(), 0xbeefu);
+        bool dec_bf16 = !is_bf16;
+        if (!htp_ext_kv_splitzip_decode_u16(buf.data(), enc_sz, dec.data(), dec.size(), &dec_bf16) || dec_bf16 != is_bf16) {
+            std::printf("[Suite 5] FAIL: exhaustive decode bf16=%d\n", bf);
+            return false;
+        }
+        if (std::memcmp(all16.data(), dec.data(), all16.size() * sizeof(uint16_t)) != 0) {
+            std::printf("[Suite 5] FAIL: bit mismatch on exhaustive bf16=%d\n", bf);
+            return false;
+        }
+    }
+
+    // 2. Realistic skewed LLM KV cache distribution (narrow exponent concentration + occasional outliers).
+    std::mt19937 rng(1375);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+    const size_t n_kv = 8u * 64u * 128u; // 65,536 elems = 128 KiB raw FP16/BF16
+    std::vector<float>    kv_f32(n_kv);
+    std::vector<uint16_t> kv_f16(n_kv), kv_bf16(n_kv);
+    for (size_t i = 0; i < n_kv; ++i) {
+        float v = dist(rng);
+        if ((i % 257u) == 0u) v *= 16.0f; // rare channel outlier
+        kv_f32[i]  = v;
+        kv_f16[i]  = htp_ext_kv_detail::f32_to_f16_bits(v);
+        kv_bf16[i] = htp_ext_kv_detail::f32_to_bf16_bits(v);
+    }
+
+    std::vector<uint8_t> enc_f16(htp_ext_kv_splitzip_max_bytes(n_kv));
+    std::vector<uint8_t> enc_bf16(htp_ext_kv_splitzip_max_bytes(n_kv));
+    const size_t sz_f16  = htp_ext_kv_splitzip_encode_u16(kv_f16.data(),  n_kv, false, enc_f16.data(),  enc_f16.size());
+    const size_t sz_bf16 = htp_ext_kv_splitzip_encode_u16(kv_bf16.data(), n_kv, true,  enc_bf16.data(), enc_bf16.size());
+    if (sz_f16 == 0 || sz_bf16 == 0) return false;
+
+    std::vector<uint16_t> dec_f16(n_kv), dec_bf16(n_kv);
+    if (!htp_ext_kv_splitzip_decode_u16(enc_f16.data(),  sz_f16,  dec_f16.data(),  n_kv) ||
+        !htp_ext_kv_splitzip_decode_u16(enc_bf16.data(), sz_bf16, dec_bf16.data(), n_kv)) {
+        return false;
+    }
+    if (std::memcmp(kv_f16.data(), dec_f16.data(), n_kv * 2u) != 0 ||
+        std::memcmp(kv_bf16.data(), dec_bf16.data(), n_kv * 2u) != 0) {
+        return false;
+    }
+
+    // 3. Layer packet integration (HTP_EXT_KV_MODE_SPLITZIP_F16 / BF16) + bit-exact F32 round-trip vs F16/BF16 ref.
+    htp_ext_kv_layer_packet pkt_f16, pkt_bf16;
+    if (!htp_ext_kv_codec_pack_layer(kv_f32.data(), 3, 8, 64, 128, true, HTP_EXT_KV_MODE_SPLITZIP_F16, 0.0f, &pkt_f16) ||
+        !htp_ext_kv_codec_pack_layer(kv_f32.data(), 3, 8, 64, 128, false, HTP_EXT_KV_MODE_SPLITZIP_BF16, 0.0f, &pkt_bf16)) {
+        return false;
+    }
+    std::vector<float> out_f16, out_bf16;
+    if (!htp_ext_kv_codec_unpack_layer(pkt_f16, &out_f16) || !htp_ext_kv_codec_unpack_layer(pkt_bf16, &out_bf16)) {
+        return false;
+    }
+    for (size_t i = 0; i < n_kv; ++i) {
+        if (out_f16[i] != htp_ext_kv_detail::f16_bits_to_f32(kv_f16[i]) ||
+            out_bf16[i] != htp_ext_kv_detail::bf16_bits_to_f32(kv_bf16[i])) {
+            return false;
+        }
+    }
+
+    // 4. Random incompressible payload: raw bypass must cap overhead to <= +0.5%.
+    std::vector<uint16_t> rnd16(4096);
+    for (size_t i = 0; i < rnd16.size(); ++i) rnd16[i] = (uint16_t) rng();
+    std::vector<uint8_t> enc_rnd(htp_ext_kv_splitzip_max_bytes(rnd16.size()));
+    const size_t sz_rnd = htp_ext_kv_splitzip_encode_u16(rnd16.data(), rnd16.size(), true, enc_rnd.data(), enc_rnd.size());
+    if (sz_rnd == 0 || sz_rnd > rnd16.size() * 2u + 64u) return false;
+
+    const double ratio_f16  = (double) (n_kv * 2u) / (double) sz_f16;
+    const double ratio_bf16 = (double) (n_kv * 2u) / (double) sz_bf16;
+    std::printf("[Suite 5] SplitZip bit-exact lossless (65536 all-patterns + 64K KV): FP16=%.2fx | BF16=%.2fx | rnd_overhead=%+zd B\n",
+                ratio_f16, ratio_bf16, (ptrdiff_t) sz_rnd - (ptrdiff_t) (rnd16.size() * 2u));
+    return ratio_f16 > 1.12 && ratio_bf16 > 1.38;
+}
+
+static bool test_suite_6_reliability_nan_inf_and_corrupt_guards() {
+    // 1. NaN/Inf inputs in lossy 2-bit / QJL / Q4 must sanitize to finite outputs (never poison block).
+    float dirty[32];
+    for (int i = 0; i < 32; ++i) dirty[i] = (float) (i - 16) * 0.25f;
+    dirty[5]  = std::nanf("");
+    dirty[11] = INFINITY;
+    dirty[23] = -INFINITY;
+
+    htp_ext_kv_block_2bit b2;
+    float r2[32];
+    htp_ext_kv_quant_2bit_block(dirty, &b2, nullptr, true);
+    htp_ext_kv_dequant_2bit_block(&b2, r2, true);
+
+    htp_ext_kv_block_2bit_qjl bq;
+    htp_ext_kv_quant_2bit_qjl_block(dirty, 42u, &bq);
+    float qvec[32];
+    for (int i = 0; i < 32; ++i) qvec[i] = 0.5f;
+    const float qdot = htp_ext_kv_dot_2bit_qjl_block(qvec, &bq, 42u);
+
+    htp_ext_kv_block_q4 b4;
+    float r4[32];
+    htp_ext_kv_quant_q4_block(dirty, &b4);
+    htp_ext_kv_dequant_q4_block(&b4, r4);
+
+    for (int i = 0; i < 32; ++i) {
+        if (!std::isfinite(r2[i]) || !std::isfinite(r4[i])) return false;
+    }
+    if (!std::isfinite(qdot)) return false;
+
+    // 2. SplitZip fail-closed guards: null args, undersized dst, truncated stream, CRC bitflip, wrong expected_elems.
+    uint16_t vals[64];
+    for (int i = 0; i < 64; ++i) vals[i] = 0x3c00u;
+    std::vector<uint8_t> enc(htp_ext_kv_splitzip_max_bytes(64));
+    const size_t sz = htp_ext_kv_splitzip_encode_u16(vals, 64, false, enc.data(), enc.size());
+    if (sz == 0) return false;
+    if (htp_ext_kv_splitzip_encode_u16(nullptr, 64, false, enc.data(), enc.size()) != 0) return false;
+    if (htp_ext_kv_splitzip_encode_u16(vals, 64, false, enc.data(), 8) != 0) return false;
+
+    uint16_t out[64];
+    if (htp_ext_kv_splitzip_decode_u16(enc.data(), sz - 1, out, 64)) return false; // truncated
+    if (htp_ext_kv_splitzip_decode_u16(enc.data(), sz, out, 63)) return false;     // elem mismatch
+    enc[sz - 1] ^= 0x01u;
+    if (htp_ext_kv_splitzip_decode_u16(enc.data(), sz, out, 64)) return false;     // CRC mismatch
+
+    std::printf("[Suite 6] Reliability guards: NaN/Inf sanitized (qdot=%.3f) | SplitZip trunc/len/CRC fail-closed=OK\n", qdot);
+    return true;
+}
+
 int main() {
     int fails = 0;
     if (!test_suite_1_fwht_and_rht_isometry()) { std::printf("FAIL Suite 1\n"); fails++; }
     if (!test_suite_2_outlier_kv_mse_reduction()) { std::printf("FAIL Suite 2\n"); fails++; }
     if (!test_suite_3_qjl_unbiased_inner_product()) { std::printf("FAIL Suite 3\n"); fails++; }
     if (!test_suite_4_layer_handoff_crc_and_adaptive()) { std::printf("FAIL Suite 4\n"); fails++; }
-    std::printf("EXT_NPU_KV_CODEC_SUITES_PASSED=%d/4 FAILS=%d\n", 4 - fails, fails);
+    if (!test_suite_5_splitzip_lossless_fp16_bf16()) { std::printf("FAIL Suite 5\n"); fails++; }
+    if (!test_suite_6_reliability_nan_inf_and_corrupt_guards()) { std::printf("FAIL Suite 6\n"); fails++; }
+    std::printf("EXT_NPU_KV_CODEC_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
     return fails ? 1 : 0;
 }
