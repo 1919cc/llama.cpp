@@ -232,6 +232,83 @@ int main() {
                (int) ok, (int) safe_ok, max_dot_err, max_pv_err);
     }
 
-    printf("HVX_KV_2BIT_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
+    // Suite 6: End-to-end online-softmax rotated FA decode (unmasked, softcap=50.0, masked tail, all-masked/NaN guards)
+    {
+        constexpr uint32_t D  = 128;
+        constexpr uint32_t NB = D / 32;
+        constexpr uint32_t T  = 131; // non-multiple of 4 (exercises 4-token main loop + 3-token tail)
+        std::vector<float> Q(D), K(T * D), V(T * D), mask(T, 0.0f);
+        std::vector<kv2_fwht32_block> K2(T * NB), V2(T * NB);
+
+        for (uint32_t i = 0; i < D; ++i) Q[i] = rand_normal(rng) * 0.45f;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t i = 0; i < D; ++i) {
+                K[t * D + i] = rand_normal(rng) * 0.5f;
+                V[t * D + i] = rand_normal(rng) * 0.5f;
+            }
+            if (t == 67) {
+                for (uint32_t i = 0; i < D; ++i) K[t * D + i] = Q[i] * 3.0f;
+            }
+            if (t >= 115) mask[t] = -std::numeric_limits<float>::infinity(); // causal/window mask
+            for (uint32_t nb = 0; nb < NB; ++nb) {
+                kv2_quantize_block_f32_scalar(&K[t * D + nb * 32], &K2[t * NB + nb]);
+                kv2_quantize_block_f32_scalar(&V[t * D + nb * 32], &V2[t * NB + nb]);
+            }
+        }
+
+        const float scale = 1.0f / std::sqrt((float) D);
+        std::vector<float> out_online(D, 0.0f), out_two_pass(D, 0.0f);
+        const int rc = kv2_fa_decode_seq_f32_scalar(
+                Q.data(), K2.data(), V2.data(), NB, T, scale, 50.0f, mask.data(), out_online.data());
+
+        // Independent two-pass reference on exact same K2/V2 + softcap + mask
+        std::vector<float> Q_rot(D);
+        for (uint32_t nb = 0; nb < NB; ++nb) kv2_fwht32_f32_scalar(&Q[nb * 32], &Q_rot[nb * 32]);
+        std::vector<float> scores(T, -1e30f);
+        float smax = -1e30f;
+        for (uint32_t t = 0; t < T; ++t) {
+            if (!std::isfinite(mask[t]) || mask[t] <= -1e9f) continue;
+            float s = kv2_dot_qrot_k2_scalar(Q_rot.data(), &K2[t * NB], NB) * scale;
+            s = 50.0f * std::tanh(s / 50.0f) + mask[t];
+            scores[t] = s;
+            if (s > smax) smax = s;
+        }
+        std::vector<float> acc_rot(D, 0.0f);
+        float z = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            if (!std::isfinite(mask[t]) || mask[t] <= -1e9f) continue;
+            const float p = std::exp(scores[t] - smax);
+            z += p;
+            kv2_accum_pv_rot_scalar(p, &V2[t * NB], NB, acc_rot.data());
+        }
+        for (uint32_t i = 0; i < D; ++i) acc_rot[i] /= z;
+        for (uint32_t nb = 0; nb < NB; ++nb) kv2_fwht32_f32_scalar(&acc_rot[nb * 32], &out_two_pass[nb * 32]);
+
+        double max_diff = 0.0;
+        for (uint32_t i = 0; i < D; ++i) {
+            max_diff = std::fmax(max_diff, std::fabs((double) out_online[i] - (double) out_two_pass[i]));
+        }
+
+        // Edge cases: all-masked -> clean zero output; NaN in Q -> finite output; invalid args -> fail-closed 0
+        std::vector<float> all_mask(T, -std::numeric_limits<float>::infinity());
+        std::vector<float> out_zero(D, 1.0f), out_nan(D, 1.0f);
+        const int rc_z = kv2_fa_decode_seq_f32_scalar(Q.data(), K2.data(), V2.data(), NB, T, scale, 0.0f, all_mask.data(), out_zero.data());
+        std::vector<float> Q_nan = Q;
+        Q_nan[3] = std::numeric_limits<float>::quiet_NaN();
+        Q_nan[17] = std::numeric_limits<float>::infinity();
+        const int rc_n = kv2_fa_decode_seq_f32_scalar(Q_nan.data(), K2.data(), V2.data(), NB, T, scale, 50.0f, nullptr, out_nan.data());
+        const int rc_bad = kv2_fa_decode_seq_f32_scalar(Q.data(), K2.data(), V2.data(), NB, T, scale, -1.0f, nullptr, out_zero.data());
+
+        bool edge_ok = (rc == 1 && rc_z == 1 && rc_n == 1 && rc_bad == 0);
+        for (uint32_t i = 0; i < D; ++i) {
+            if (out_zero[i] != 0.0f || !std::isfinite(out_nan[i])) edge_ok = false;
+        }
+        const bool ok = edge_ok && (max_diff < 1e-5);
+        if (!ok) ++fails;
+        printf("Suite 6 (Online-softmax rotated FA T=131 softcap+mask+NaN): ok=%d max_diff=%.2e edge_ok=%d\n",
+               (int) ok, max_diff, (int) edge_ok);
+    }
+
+    printf("HVX_KV_2BIT_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
     return fails ? 1 : 0;
 }

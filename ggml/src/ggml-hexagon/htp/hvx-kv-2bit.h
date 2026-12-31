@@ -213,6 +213,119 @@ static inline void kv2_accum4_pv_rot_scalar(
     kv2_accum_pv_rot_scalar(w[3], v3, n_blocks, acc_rot);
 }
 
+#define KV2_FA_MAX_BLOCKS 16u // supports head_dim up to 512 (16 * 32)
+
+// Zero-libm Cody-Waite degree-5 expf (max rel err < 2e-7 for x <= 0, safe underflow flush to 0).
+static inline float kv2_expf_inline(float x) {
+    if (!(x > -87.3f)) {
+        return 0.0f;
+    }
+    if (x > 88.0f) {
+        x = 88.0f;
+    }
+    const float    kf = x * 1.4426950408889634f;
+    const int32_t  k  = (int32_t) (kf >= 0.0f ? (kf + 0.5f) : (kf - 0.5f));
+    const float    fk = (float) k;
+    const float    r  = (x - fk * 0.693145751953125f) - fk * 1.428606765330187e-6f;
+    const float    p  = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.008333334f))));
+    const uint32_t eb = (uint32_t) (k + 127) << 23;
+    float          sc = 0.0f;
+    memcpy(&sc, &eb, sizeof(sc));
+    return p * sc;
+}
+
+static inline float kv2_tanhf_inline(float x) {
+    if (!isfinite(x)) {
+        return 0.0f;
+    }
+    const float ax = x < 0.0f ? -x : x;
+    if (ax >= 9.0f) {
+        return x < 0.0f ? -1.0f : 1.0f;
+    }
+    const float e = kv2_expf_inline(-2.0f * ax);
+    const float t = (1.0f - e) / (1.0f + e);
+    return x < 0.0f ? -t : t;
+}
+
+static inline float kv2_fa_apply_score(float dot, float scale, float logit_softcap, float mask_val) {
+    float s = dot * scale;
+    if (logit_softcap > 0.0f) {
+        s = logit_softcap * kv2_tanhf_inline(s / logit_softcap);
+    }
+    s += mask_val;
+    return isfinite(s) ? s : -1e30f;
+}
+
+// End-to-end scalar reference: online-softmax rotated-space 2-bit KV FlashAttention decode.
+// Rotates Q once and inverse-rotates O once (zero per-token FWHT); supports optional softcap & additive mask.
+static inline int kv2_fa_decode_seq_f32_scalar(
+        const float *            q_in,
+        const kv2_fwht32_block * k_cache,
+        const kv2_fwht32_block * v_cache,
+        uint32_t                 n_blocks,
+        uint32_t                 n_kv,
+        float                    scale,
+        float                    logit_softcap,
+        const float *            mask,
+        float *                  out) {
+    if (!out || n_blocks == 0 || n_blocks > KV2_FA_MAX_BLOCKS) {
+        return 0;
+    }
+    const uint32_t head_dim = n_blocks * QK_KV2_FWHT32;
+    if (!q_in || !k_cache || !v_cache || n_kv == 0 || !isfinite(scale) ||
+        !isfinite(logit_softcap) || logit_softcap < 0.0f) {
+        memset(out, 0, head_dim * sizeof(float));
+        return 0;
+    }
+
+    float q_rot[KV2_FA_MAX_BLOCKS * QK_KV2_FWHT32];
+    float acc_rot[KV2_FA_MAX_BLOCKS * QK_KV2_FWHT32];
+    memset(acc_rot, 0, head_dim * sizeof(float));
+    for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+        float q_clean[32];
+        for (uint32_t i = 0; i < 32u; ++i) {
+            const float v = q_in[nb * 32u + i];
+            q_clean[i] = isfinite(v) ? v : 0.0f;
+        }
+        kv2_fwht32_f32_scalar(q_clean, &q_rot[nb * 32u]);
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    for (uint32_t t = 0; t < n_kv; ++t) {
+        const float mv = mask ? mask[t] : 0.0f;
+        if (!isfinite(mv) || mv <= -1e9f) {
+            continue;
+        }
+        const float dot   = kv2_dot_qrot_k2_scalar(q_rot, &k_cache[t * n_blocks], n_blocks);
+        const float s     = kv2_fa_apply_score(dot, scale, logit_softcap, mv);
+        const float m_new = (s > m) ? s : m;
+        const float alpha = (l > 0.0f) ? kv2_expf_inline(m - m_new) : 0.0f;
+        const float p     = kv2_expf_inline(s - m_new);
+        if (l > 0.0f && alpha != 1.0f) {
+            for (uint32_t i = 0; i < head_dim; ++i) {
+                acc_rot[i] *= alpha;
+            }
+        }
+        kv2_accum_pv_rot_scalar(p, &v_cache[t * n_blocks], n_blocks, acc_rot);
+        l = l * alpha + p;
+        m = m_new;
+    }
+
+    if (!(l > 0.0f) || !isfinite(l)) {
+        memset(out, 0, head_dim * sizeof(float));
+        return 1;
+    }
+    const float inv_l = 1.0f / l;
+    for (uint32_t i = 0; i < head_dim; ++i) {
+        acc_rot[i] *= inv_l;
+    }
+    for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+        kv2_fwht32_f32_scalar(&acc_rot[nb * 32u], &out[nb * 32u]);
+    }
+    return 1;
+}
+
 #ifdef __HVX_ARCH__
 
 static inline HVX_Vector hvx_kv2_splat_f32(float f) {
@@ -530,6 +643,147 @@ static inline void hvx_kv2_accum4_pv_rot_f32(
     hvx_kv2_accum_pv_rot_const_f32(w[1], v1, n_blocks, acc_qf, vsh, v1_mask, vsign_mask);
     hvx_kv2_accum_pv_rot_const_f32(w[2], v2, n_blocks, acc_qf, vsh, v1_mask, vsign_mask);
     hvx_kv2_accum_pv_rot_const_f32(w[3], v3, n_blocks, acc_qf, vsh, v1_mask, vsign_mask);
+}
+
+static inline void hvx_kv2_accum_pv_rot_sf_const_f32(
+        float                             weight,
+        const kv2_fwht32_block * restrict v_blks,
+        uint32_t                          n_blocks,
+        HVX_Vector * restrict             acc_sf,
+        HVX_Vector                        vsh,
+        HVX_Vector                        v1,
+        HVX_Vector                        vsign_mask) {
+    if (weight == 0.0f) {
+        return;
+    }
+    for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+        const HVX_Vector vr = hvx_kv2_dequant_rot_blk32_scaled_f32(&v_blks[nb], weight, vsh, v1, vsign_mask);
+        acc_sf[nb] = hvx_kv2_add_f32(acc_sf[nb], vr);
+    }
+}
+
+// End-to-end HVX 4-token tiled online-softmax FlashAttention decode in rotated 2-bit KV space.
+// Keeps accumulators in IEEE Vsf (zero Vqf32 stack-spill risk) and hoists HVX constants across the full sequence.
+static inline int hvx_kv2_fa_decode_seq_f32(
+        const float * restrict            q_in,
+        const kv2_fwht32_block * restrict k_cache,
+        const kv2_fwht32_block * restrict v_cache,
+        uint32_t                          n_blocks,
+        uint32_t                          n_kv,
+        float                             scale,
+        float                             logit_softcap,
+        const float * restrict            mask,
+        float * restrict                  out) {
+    if (!out || n_blocks == 0 || n_blocks > KV2_FA_MAX_BLOCKS) {
+        return 0;
+    }
+    const uint32_t head_dim = n_blocks * QK_KV2_FWHT32;
+    if (!q_in || !k_cache || !v_cache || n_kv == 0 || !isfinite(scale) ||
+        !isfinite(logit_softcap) || logit_softcap < 0.0f) {
+        memset(out, 0, head_dim * sizeof(float));
+        return 0;
+    }
+
+    HVX_Vector q_rot[KV2_FA_MAX_BLOCKS];
+    HVX_Vector acc_sf[KV2_FA_MAX_BLOCKS];
+    const HVX_Vector v_exp_mask = Q6_V_vsplat_R((int32_t) 0x7F800000u);
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+        HVX_Vector vq;
+        memcpy(&vq, q_in + nb * 32u, sizeof(HVX_Vector));
+        // Sanitize NaN/Inf lanes in Q to 0.0f before forward FWHT32
+        const HVX_VectorPred q_bad = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(vq, v_exp_mask), v_exp_mask);
+        vq = Q6_V_vmux_QVV(q_bad, v_zero, vq);
+        q_rot[nb]  = hvx_kv2_fwht32_f32(vq);
+        acc_sf[nb] = v_zero;
+    }
+
+    const HVX_Vector vsh        = *(const HVX_Vector *) hvx_kv2_shift_tab;
+    const HVX_Vector v1_mask    = Q6_V_vsplat_R(1);
+    const HVX_Vector vsign_mask = Q6_V_vsplat_R((int32_t) 0x80000000u);
+
+    float m = -1e30f;
+    float l = 0.0f;
+    uint32_t t = 0;
+
+    for (; t + 4u <= n_kv; t += 4u) {
+        float s[4];
+        int   active = 0;
+        float m_tile = -1e30f;
+
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const float mv = mask ? mask[t + j] : 0.0f;
+            if (!isfinite(mv) || mv <= -1e9f) {
+                s[j] = -1e30f;
+            } else {
+                const float dot = hvx_kv2_dot_qrot_k2_const_f32(
+                        q_rot, &k_cache[(t + j) * n_blocks], n_blocks, vsh, v1_mask, vsign_mask);
+                s[j] = kv2_fa_apply_score(dot, scale, logit_softcap, mv);
+                if (s[j] > m_tile) {
+                    m_tile = s[j];
+                }
+                active |= (1 << j);
+            }
+        }
+        if (active == 0) {
+            continue;
+        }
+
+        const float m_new = (m_tile > m) ? m_tile : m;
+        const float alpha = (l > 0.0f) ? kv2_expf_inline(m - m_new) : 0.0f;
+        if (l > 0.0f && alpha != 1.0f) {
+            const HVX_Vector valpha = hvx_kv2_splat_f32(alpha);
+            for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+                acc_sf[nb] = hvx_kv2_mul_f32(acc_sf[nb], valpha);
+            }
+        }
+
+        float tile_sum = 0.0f;
+        for (uint32_t j = 0; j < 4u; ++j) {
+            if (active & (1 << j)) {
+                const float pj = kv2_expf_inline(s[j] - m_new);
+                tile_sum += pj;
+                hvx_kv2_accum_pv_rot_sf_const_f32(
+                        pj, &v_cache[(t + j) * n_blocks], n_blocks, acc_sf, vsh, v1_mask, vsign_mask);
+            }
+        }
+        l = l * alpha + tile_sum;
+        m = m_new;
+    }
+
+    for (; t < n_kv; ++t) {
+        const float mv = mask ? mask[t] : 0.0f;
+        if (!isfinite(mv) || mv <= -1e9f) {
+            continue;
+        }
+        const float dot   = hvx_kv2_dot_qrot_k2_const_f32(
+                q_rot, &k_cache[t * n_blocks], n_blocks, vsh, v1_mask, vsign_mask);
+        const float s     = kv2_fa_apply_score(dot, scale, logit_softcap, mv);
+        const float m_new = (s > m) ? s : m;
+        const float alpha = (l > 0.0f) ? kv2_expf_inline(m - m_new) : 0.0f;
+        const float pj    = kv2_expf_inline(s - m_new);
+        if (l > 0.0f && alpha != 1.0f) {
+            const HVX_Vector valpha = hvx_kv2_splat_f32(alpha);
+            for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+                acc_sf[nb] = hvx_kv2_mul_f32(acc_sf[nb], valpha);
+            }
+        }
+        hvx_kv2_accum_pv_rot_sf_const_f32(
+                pj, &v_cache[t * n_blocks], n_blocks, acc_sf, vsh, v1_mask, vsign_mask);
+        l = l * alpha + pj;
+        m = m_new;
+    }
+
+    if (!(l > 0.0f) || !isfinite(l)) {
+        memset(out, 0, head_dim * sizeof(float));
+        return 1;
+    }
+    const HVX_Vector v_inv_l = hvx_kv2_splat_f32(1.0f / l);
+    for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+        const HVX_Vector vo = hvx_kv2_fwht32_f32(hvx_kv2_mul_f32(acc_sf[nb], v_inv_l));
+        memcpy(out + nb * 32u, &vo, sizeof(HVX_Vector));
+    }
+    return 1;
 }
 
 #endif // __HVX_ARCH__
