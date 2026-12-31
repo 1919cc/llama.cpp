@@ -5,10 +5,13 @@
 #include <string.h>
 
 static inline uint32_t pow2_ceil(uint32_t x) {
-    if (x <= 1) {
-        return 1;
+    if (x <= 1u) {
+        return 1u;
     }
-    int p = 2;
+    if (x > (1u << 31)) {
+        return (1u << 31);
+    }
+    uint32_t p = 2u;
     x--;
     while (x >>= 1) {
         p <<= 1;
@@ -131,8 +134,8 @@ bool dma_queue_push_fallback_2d(dma_queue * q, dma_data ddata, size_t dst_stride
             dma_ring_flush(r1);
             dma_ring_push_single_2d(r1, cur_data, dst_stride, src_stride, row_size, cur_rows);
         }
-        cur_dst  += cur_rows * dst_stride;
-        cur_src  += cur_rows * src_stride;
+        cur_dst  += (dma_addr_t) cur_rows * (dma_addr_t) dst_stride;
+        cur_src  += (dma_addr_t) cur_rows * (dma_addr_t) src_stride;
         rem_rows -= cur_rows;
     }
 

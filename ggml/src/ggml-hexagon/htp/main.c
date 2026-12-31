@@ -286,12 +286,12 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
     return AEE_SUCCESS;
 }
 
-static void vtcm_acquire(struct htp_context * ctx) {
+static int vtcm_acquire(struct htp_context * ctx) {
     if (!atomic_load(&ctx->vtcm_valid)) {
         int err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
         if (err != 0) {
             FARF(ERROR, "ggml-hex: failed to acquire VTCM: 0x%08x", (unsigned)err);
-            abort();
+            return err;
         }
 
         atomic_store(&ctx->vtcm_needs_release, false);
@@ -300,6 +300,7 @@ static void vtcm_acquire(struct htp_context * ctx) {
         // Drop the priority to make sure we get the release callback from other GGML-HTP and QNN-HTP sessions
         HAP_compute_res_update_priority(ctx->vtcm_rctx, ctx->thread_prio + 10);
     }
+    return AEE_SUCCESS;
 }
 
 static void vtcm_release(struct htp_context * ctx) {
@@ -916,12 +917,14 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     qurt_sysenv_get_max_hw_threads(&hw_threads);
     uint32_t hw_nhvx = (qurt_hvx_get_units() >> 8) & 0xFF;
     uint32_t hw_nth  = hw_threads.max_hthreads;
-    if (hw_nth > HTP_MAX_NTHREADS) {
+    if (hw_nth == 0) {
+        hw_nth = 1;
+    } else if (hw_nth > HTP_MAX_NTHREADS) {
         hw_nth = HTP_MAX_NTHREADS;
     }
 
     if (n_hvx == 0) {
-        n_hvx = hw_nhvx;
+        n_hvx = hw_nhvx > 0 ? hw_nhvx : 1;
     }
     if (n_hvx > HTP_MAX_NHVX) {
         n_hvx = HTP_MAX_NHVX;
@@ -1286,6 +1289,11 @@ static int op_fence(struct htp_ops_context * octx) {
     htp_trace_event_start(tr, HTP_TRACE_EVT_FENCE, (uint16_t) seq);
 
     const struct htp_tensor * sync = octx->src[0];
+    if (!sync || !sync->data) {
+        FARF(ERROR, "ggml-hex: op_fence missing sync tensor\n");
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_FENCE, (uint16_t) seq);
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     atomic_uint * sync_fence = (atomic_uint *) (uintptr_t) sync->data;
 
     if (mode == 1) {
@@ -1329,11 +1337,17 @@ static int op_fence(struct htp_ops_context * octx) {
 static int op_mdev_group(struct htp_ops_context * octx) {
     struct htp_context * ctx = octx->ctx;
     const struct htp_tensor * sync = octx->src[0];
+    if (!sync || (sync->ne[1] > 1 && !sync->data)) {
+        FARF(ERROR, "ggml-hex: op_mdev_group invalid sync tensor\n");
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     ctx->mdev.idx   = (uint16_t) octx->op_params[0];
     ctx->mdev.count = (uint16_t) sync->ne[1];
     if (ctx->mdev.count > 1) {
         ctx->mdev.count_div = init_fastdiv_values(ctx->mdev.count);
-        ctx->mdev.fence_base = (uint8_t *) sync->data;
+        ctx->mdev.fence_base = (uint8_t *) (uintptr_t) sync->data;
+    } else {
+        ctx->mdev.fence_base = NULL;
     }
     return HTP_STATUS_OK;
 }
@@ -1532,7 +1546,9 @@ static int execute_op(struct htp_ops_context * octx) {
     return HTP_STATUS_NO_SUPPORT;
 }
 
-static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct htp_buf_desc *b) {
+_Static_assert(HTP_MAX_MMAPS <= 64, "HTP_MAX_MMAPS exceeds uint64_t reuse mask");
+
+static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct htp_buf_desc *b) {
     if (b->fd == ctx->shm.fd) {
         b->base = ctx->shm.base;
         return true;
@@ -1544,7 +1560,7 @@ static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct 
         struct htp_mmap *m = ctx->mmap + i;
         if (m->size && m->fd == b->fd && m->flags == b->flags) {
             b->base   = m->base;
-            *m_reuse |= (1 << i);
+            *m_reuse |= (UINT64_C(1) << i);
             return true;
         }
     }
@@ -1591,7 +1607,7 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
 }
 
 static bool prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
-    uint32_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
+    uint64_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
     uint32_t b_reuse = 0; // buf reuse count
 
     uint64_t m_vmem  = 0; // mapped vmem
@@ -1620,10 +1636,10 @@ static bool prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
     FARF(HIGH, "prep-bufs : pass1 mmap-vmem %zu extra-vmem %zu max-vmem %zu : n-bufs %u b-reuse %u",
             (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
 
-    if ((m_vmem + e_vmem) > ctx->max_vmem) {
+    if (m_vmem > ctx->max_vmem || e_vmem > (ctx->max_vmem - m_vmem)) {
         // Drop unused mappings
         for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            bool used = m_reuse & (1<<i);
+            const bool used = (m_reuse & (UINT64_C(1) << i)) != 0;
             if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
                 drop_mmap(ctx, ctx->mmap + i);
             }
@@ -1955,7 +1971,20 @@ static void process_ops(struct htp_context * ctx) {
     uint32_t poll_count = poll_max;
     uint32_t spin_count = spin_max;
 
-    vtcm_acquire(ctx);
+    if (vtcm_acquire(ctx) != AEE_SUCCESS) {
+        // Drain one queued batch with an error response so the host never hangs on VTCM contention
+        struct htp_opbatch_req req;
+        uint32_t r_size = sizeof(req);
+        struct dspqueue_buffer dbuf;
+        uint32_t n_dbufs = 1;
+        uint32_t flags   = 0;
+        if (dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req) == 0 &&
+            r_size >= sizeof(req) && n_dbufs == 1) {
+            send_opbatch_rsp(ctx, &req, &dbuf, HTP_STATUS_INTERNAL_ERR, NULL);
+        }
+        qurt_sleep(1000);
+        return;
+    }
 
     while (!atomic_load(&ctx->vtcm_needs_release) && !atomic_load(&ctx->killed)) {
         struct htp_opbatch_req req;

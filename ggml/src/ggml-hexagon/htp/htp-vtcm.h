@@ -8,6 +8,9 @@
 #define HTP_VTCM_GUARD_SIZE 128
 
 static inline size_t htp_vtcm_usable_size(size_t raw_size) {
+    if (raw_size <= HTP_VTCM_GUARD_SIZE) {
+        return 0;
+    }
     return (raw_size - HTP_VTCM_GUARD_SIZE) & ~(size_t) 127;
 }
 
