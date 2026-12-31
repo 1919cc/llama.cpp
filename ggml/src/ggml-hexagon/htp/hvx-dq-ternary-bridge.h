@@ -428,6 +428,230 @@ static inline void hvx_dq_oasis_quantize_bulk_f32(
         }
     }
 }
+
+// Native HVX 1-pass OASIS activation RMS and max-abs profiler with bitwise NaN/Inf sanitization.
+// Requires 128-byte aligned x_f32 (any k_dim; tail < 128 handled safely without OOB reads).
+static inline void hvx_dq_oasis_rms_max_f32(
+        const float * __restrict x_f32,
+        uint32_t                 k_dim,
+        float *                  rms_out,
+        float *                  max_out) {
+    if (!x_f32 || k_dim == 0u) {
+        if (rms_out) *rms_out = 0.0f;
+        if (max_out) *max_out = 0.0f;
+        return;
+    }
+    const HVX_Vector v_exp_mask = Q6_V_vsplat_R(0x7F800000);
+    const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7FFFFFFF);
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector * __restrict vsrc = (const HVX_Vector *) x_f32;
+    const uint32_t n_vec = k_dim >> 5;
+    const uint32_t n_vec4 = n_vec & ~3u;
+
+    HVX_Vector sq0 = v_zero, sq1 = v_zero, sq2 = v_zero, sq3 = v_zero;
+    HVX_Vector mx0 = v_zero, mx1 = v_zero, mx2 = v_zero, mx3 = v_zero;
+
+    #pragma clang loop unroll(disable)
+    for (uint32_t v = 0u; v < n_vec4; v += 4u) {
+        HVX_Vector x0 = vsrc[v + 0u];
+        HVX_Vector x1 = vsrc[v + 1u];
+        HVX_Vector x2 = vsrc[v + 2u];
+        HVX_Vector x3 = vsrc[v + 3u];
+        x0 = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(x0, v_exp_mask), v_exp_mask), v_zero, Q6_V_vand_VV(x0, v_abs_mask));
+        x1 = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(x1, v_exp_mask), v_exp_mask), v_zero, Q6_V_vand_VV(x1, v_abs_mask));
+        x2 = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(x2, v_exp_mask), v_exp_mask), v_zero, Q6_V_vand_VV(x2, v_abs_mask));
+        x3 = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(x3, v_exp_mask), v_exp_mask), v_zero, Q6_V_vand_VV(x3, v_abs_mask));
+        sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(x0, x0));
+        sq1 = Q6_Vqf32_vadd_Vqf32Vqf32(sq1, Q6_Vqf32_vmpy_VsfVsf(x1, x1));
+        sq2 = Q6_Vqf32_vadd_Vqf32Vqf32(sq2, Q6_Vqf32_vmpy_VsfVsf(x2, x2));
+        sq3 = Q6_Vqf32_vadd_Vqf32Vqf32(sq3, Q6_Vqf32_vmpy_VsfVsf(x3, x3));
+        mx0 = Q6_Vsf_vmax_VsfVsf(mx0, x0);
+        mx1 = Q6_Vsf_vmax_VsfVsf(mx1, x1);
+        mx2 = Q6_Vsf_vmax_VsfVsf(mx2, x2);
+        mx3 = Q6_Vsf_vmax_VsfVsf(mx3, x3);
+    }
+    for (uint32_t v = n_vec4; v < n_vec; ++v) {
+        HVX_Vector xv = vsrc[v];
+        xv = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(xv, v_exp_mask), v_exp_mask), v_zero, Q6_V_vand_VV(xv, v_abs_mask));
+        sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(xv, xv));
+        mx0 = Q6_Vsf_vmax_VsfVsf(mx0, xv);
+    }
+
+    HVX_Vector sq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1), Q6_Vqf32_vadd_Vqf32Vqf32(sq2, sq3)));
+    HVX_Vector mx = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmax_VsfVsf(mx0, mx1), Q6_Vsf_vmax_VsfVsf(mx2, mx3));
+    sq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sq, Q6_V_vror_VR(sq, 64)));
+    sq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sq, Q6_V_vror_VR(sq, 32)));
+    sq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sq, Q6_V_vror_VR(sq, 16)));
+    sq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sq, Q6_V_vror_VR(sq, 8)));
+    sq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sq, Q6_V_vror_VR(sq, 4)));
+    mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, 64));
+    mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, 32));
+    mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, 16));
+    mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, 8));
+    mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, 4));
+
+    float sum_sq_f = 0.0f;
+    float max_all  = 0.0f;
+    {
+        const uint32_t s_bits = (uint32_t) Q6_R_vextract_VR(sq, 0);
+        const uint32_t m_bits = (uint32_t) Q6_R_vextract_VR(mx, 0);
+        memcpy(&sum_sq_f, &s_bits, sizeof(sum_sq_f));
+        memcpy(&max_all,  &m_bits, sizeof(max_all));
+    }
+    double sum_sq = hex_isfinite_f32(sum_sq_f) ? (double) sum_sq_f : 0.0;
+    for (uint32_t k = n_vec << 5; k < k_dim; ++k) {
+        const float v = hex_isfinite_f32(x_f32[k]) ? fabsf(x_f32[k]) : 0.0f;
+        sum_sq += (double) v * (double) v;
+        if (v > max_all) max_all = v;
+    }
+    if (rms_out) *rms_out = (float) sqrt(sum_sq / (double) k_dim);
+    if (max_out) *max_out = hex_isfinite_f32(max_all) ? max_all : 0.0f;
+}
+
+static inline float hvx_dq_hsum_vqf32(HVX_Vector v_acc) {
+    HVX_Vector s = Q6_Vsf_equals_Vqf32(v_acc);
+    s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s, Q6_V_vror_VR(s, 64)));
+    s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s, Q6_V_vror_VR(s, 32)));
+    s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s, Q6_V_vror_VR(s, 16)));
+    s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s, Q6_V_vror_VR(s, 8)));
+    s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s, Q6_V_vror_VR(s, 4)));
+    const uint32_t bits = (uint32_t) Q6_R_vextract_VR(s, 0);
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return hex_isfinite_f32(out) ? out : 0.0f;
+}
+
+// Native zero-spill HVX BITCOS-OASIS ternary-activation dot product (1 row).
+// Uses 8-block staged binary-tree vshuff + single-instruction Q6_Vw_vrmpy_VbVb (128 MACs/op)
+// with deferred Vqf32 lane accumulation and a single final horizontal reduction.
+// Requires 128-byte aligned x_bulk_q8 (size >= n_blks * 128).
+static inline float hvx_dq_oasis_bitcos_dot_hvx(
+        const htp_dq_bitcos_blk128_t * __restrict row_blks,
+        uint32_t                                  n_blks,
+        const int8_t * __restrict                 x_bulk_q8,
+        const htp_dq_oasis_split_t *              split) {
+    if (!row_blks || !x_bulk_q8 || !split || n_blks == 0u) {
+        return 0.0f;
+    }
+    static const uint8_t bit_lut_128[128] __attribute__((aligned(128))) = {
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128
+    };
+    const HVX_Vector v_bit_mask = *(const HVX_Vector *) bit_lut_128;
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector v_p1       = Q6_V_vsplat_R(0x01010101);
+    const HVX_Vector v_m1       = Q6_V_vsplat_R((int32_t) 0xFFFFFFFFu);
+    const HVX_Vector * __restrict vx = (const HVX_Vector *) x_bulk_q8;
+
+    HVX_Vector v_acc = v_zero;
+    uint8_t nz4[128] __attribute__((aligned(128)));
+    uint8_t sg4[128] __attribute__((aligned(128)));
+    memset(nz4 + 64, 0, 64u);
+    memset(sg4 + 64, 0, 64u);
+
+#define HTP_DQ_OASIS_ACC_BLK(VNZ, VSG, BIDX) do {                                                        \
+        const HVX_VectorPred _qn  = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV((VNZ), v_bit_mask), v_bit_mask);      \
+        const HVX_VectorPred _qs  = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV((VSG), v_bit_mask), v_bit_mask);      \
+        const HVX_Vector     _vw  = Q6_V_vmux_QVV(_qn, Q6_V_vmux_QVV(_qs, v_m1, v_p1), v_zero);          \
+        const HVX_Vector     _vd  = Q6_Vw_vrmpy_VbVb(_vw, vx[(BIDX)]);                                   \
+        const float          _sc  = hex_isfinite_f32(row_blks[(BIDX)].scale) ? row_blks[(BIDX)].scale : 0.0f; \
+        v_acc = Q6_Vqf32_vadd_Vqf32Vqf32(v_acc, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(_vd), hvx_dq_splat_f32(_sc))); \
+    } while (0)
+
+    const uint32_t n_full4 = n_blks & ~3u;
+    #pragma clang loop unroll(disable)
+    for (uint32_t b = 0u; b < n_full4; b += 4u) {
+        memcpy(nz4 +  0u, row_blks[b + 0u].nz_mask,   16u);
+        memcpy(nz4 + 16u, row_blks[b + 1u].nz_mask,   16u);
+        memcpy(nz4 + 32u, row_blks[b + 2u].nz_mask,   16u);
+        memcpy(nz4 + 48u, row_blks[b + 3u].nz_mask,   16u);
+        memcpy(sg4 +  0u, row_blks[b + 0u].sign_mask, 16u);
+        memcpy(sg4 + 16u, row_blks[b + 1u].sign_mask, 16u);
+        memcpy(sg4 + 32u, row_blks[b + 2u].sign_mask, 16u);
+        memcpy(sg4 + 48u, row_blks[b + 3u].sign_mask, 16u);
+
+        const HVX_Vector vn1 = Q6_V_lo_W(Q6_W_vshuff_VVR(*(const HVX_Vector *) nz4, *(const HVX_Vector *) nz4, -1));
+        const HVX_Vector vs1 = Q6_V_lo_W(Q6_W_vshuff_VVR(*(const HVX_Vector *) sg4, *(const HVX_Vector *) sg4, -1));
+        const HVX_VectorPair wn2 = Q6_W_vshuff_VVR(vn1, vn1, -2);
+        const HVX_VectorPair ws2 = Q6_W_vshuff_VVR(vs1, vs1, -2);
+        {
+            const HVX_VectorPair wn3 = Q6_W_vshuff_VVR(Q6_V_lo_W(wn2), Q6_V_lo_W(wn2), -4);
+            const HVX_VectorPair ws3 = Q6_W_vshuff_VVR(Q6_V_lo_W(ws2), Q6_V_lo_W(ws2), -4);
+            HTP_DQ_OASIS_ACC_BLK(Q6_V_lo_W(wn3), Q6_V_lo_W(ws3), b + 0u);
+            HTP_DQ_OASIS_ACC_BLK(Q6_V_hi_W(wn3), Q6_V_hi_W(ws3), b + 1u);
+        }
+        {
+            const HVX_VectorPair wn3 = Q6_W_vshuff_VVR(Q6_V_hi_W(wn2), Q6_V_hi_W(wn2), -4);
+            const HVX_VectorPair ws3 = Q6_W_vshuff_VVR(Q6_V_hi_W(ws2), Q6_V_hi_W(ws2), -4);
+            HTP_DQ_OASIS_ACC_BLK(Q6_V_lo_W(wn3), Q6_V_lo_W(ws3), b + 2u);
+            HTP_DQ_OASIS_ACC_BLK(Q6_V_hi_W(wn3), Q6_V_hi_W(ws3), b + 3u);
+        }
+    }
+
+    if (n_full4 < n_blks) {
+        memset(nz4, 0, 64u);
+        memset(sg4, 0, 64u);
+        const uint32_t rem = n_blks - n_full4;
+        for (uint32_t k = 0u; k < rem; ++k) {
+            memcpy(nz4 + k * 16u, row_blks[n_full4 + k].nz_mask,   16u);
+            memcpy(sg4 + k * 16u, row_blks[n_full4 + k].sign_mask, 16u);
+        }
+        const HVX_Vector vn1 = Q6_V_lo_W(Q6_W_vshuff_VVR(*(const HVX_Vector *) nz4, *(const HVX_Vector *) nz4, -1));
+        const HVX_Vector vs1 = Q6_V_lo_W(Q6_W_vshuff_VVR(*(const HVX_Vector *) sg4, *(const HVX_Vector *) sg4, -1));
+        const HVX_VectorPair wn2 = Q6_W_vshuff_VVR(vn1, vn1, -2);
+        const HVX_VectorPair ws2 = Q6_W_vshuff_VVR(vs1, vs1, -2);
+        const HVX_VectorPair wn3_0 = Q6_W_vshuff_VVR(Q6_V_lo_W(wn2), Q6_V_lo_W(wn2), -4);
+        const HVX_VectorPair ws3_0 = Q6_W_vshuff_VVR(Q6_V_lo_W(ws2), Q6_V_lo_W(ws2), -4);
+        HTP_DQ_OASIS_ACC_BLK(Q6_V_lo_W(wn3_0), Q6_V_lo_W(ws3_0), n_full4 + 0u);
+        if (rem >= 2u) {
+            HTP_DQ_OASIS_ACC_BLK(Q6_V_hi_W(wn3_0), Q6_V_hi_W(ws3_0), n_full4 + 1u);
+        }
+        if (rem >= 3u) {
+            const HVX_VectorPair wn3_1 = Q6_W_vshuff_VVR(Q6_V_hi_W(wn2), Q6_V_hi_W(wn2), -4);
+            const HVX_VectorPair ws3_1 = Q6_W_vshuff_VVR(Q6_V_hi_W(ws2), Q6_V_hi_W(ws2), -4);
+            HTP_DQ_OASIS_ACC_BLK(Q6_V_lo_W(wn3_1), Q6_V_lo_W(ws3_1), n_full4 + 2u);
+        }
+    }
+#undef HTP_DQ_OASIS_ACC_BLK
+
+    const float bulk_sc = hex_isfinite_f32(split->bulk_scale) ? split->bulk_scale : 0.0f;
+    float acc = hvx_dq_hsum_vqf32(v_acc) * bulk_sc;
+
+    for (uint32_t o = 0u; o < split->count; ++o) {
+        const uint32_t k = (uint32_t) split->idx[o];
+        const uint32_t b = k / HTP_DQ_BLOCK_ELEMS;
+        if (b >= n_blks) continue;
+        const uint32_t i      = k % HTP_DQ_BLOCK_ELEMS;
+        const uint32_t is_nz  = (row_blks[b].nz_mask[i >> 3] >> (i & 7u)) & 1u;
+        const uint32_t is_neg = (row_blks[b].sign_mask[i >> 3] >> (i & 7u)) & 1u;
+        if (is_nz && hex_isfinite_f32(row_blks[b].scale) && hex_isfinite_f32(split->val[o])) {
+            const float w = is_neg ? -row_blks[b].scale : row_blks[b].scale;
+            acc += w * split->val[o];
+        }
+    }
+    return acc;
+}
+
+// Native zero-spill HVX 4-row batched BITCOS-OASIS dot product (x_bulk_q8 stays L1D-resident across rows).
+static inline void hvx_dq_oasis_bitcos_dot4_hvx(
+        const htp_dq_bitcos_blk128_t * const row_blks[4],
+        uint32_t                             n_blks,
+        const int8_t * __restrict            x_bulk_q8,
+        const htp_dq_oasis_split_t *         split,
+        float                                out[4]) {
+    if (!out) return;
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    if (!row_blks || !x_bulk_q8 || !split || n_blks == 0u) return;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        out[r] = row_blks[r] ? hvx_dq_oasis_bitcos_dot_hvx(row_blks[r], n_blks, x_bulk_q8, split) : 0.0f;
+    }
+}
 #endif // __hexagon__ && __HVX__
 
 // OASIS Dual-Side Activation Outlier Splitter:
@@ -543,8 +767,13 @@ static inline float htp_dq_oasis_bitcos_dot(
         uint32_t                       n_blks,
         const int8_t *                 x_bulk_q8,
         const htp_dq_oasis_split_t *   split) {
+    if (!row_blks || !x_bulk_q8 || !split || n_blks == 0u) {
+        return 0.0f;
+    }
+    const float bulk_sc = hex_isfinite_f32(split->bulk_scale) ? split->bulk_scale : 0.0f;
     float acc = 0.0f;
     for (uint32_t b = 0u; b < n_blks; ++b) {
+        const float row_sc = hex_isfinite_f32(row_blks[b].scale) ? row_blks[b].scale : 0.0f;
         int32_t bsum = 0;
         const uint32_t base = b * HTP_DQ_BLOCK_ELEMS;
         for (uint32_t i = 0u; i < HTP_DQ_BLOCK_ELEMS; ++i) {
@@ -554,9 +783,9 @@ static inline float htp_dq_oasis_bitcos_dot(
                 bsum += is_neg ? -(int32_t) x_bulk_q8[base + i] : (int32_t) x_bulk_q8[base + i];
             }
         }
-        acc += (float) bsum * split->bulk_scale * row_blks[b].scale;
+        acc += (float) bsum * bulk_sc * row_sc;
     }
-    // Add exact FP32 sparse outlier residual (bounds-checked against n_blks)
+    // Add exact FP32 sparse outlier residual (bounds-checked and finite-guarded)
     for (uint32_t o = 0u; o < split->count; ++o) {
         const uint32_t k      = (uint32_t) split->idx[o];
         const uint32_t b      = k / HTP_DQ_BLOCK_ELEMS;
@@ -564,12 +793,33 @@ static inline float htp_dq_oasis_bitcos_dot(
         const uint32_t i      = k % HTP_DQ_BLOCK_ELEMS;
         const uint32_t is_nz  = (row_blks[b].nz_mask[i >> 3] >> (i & 7u)) & 1u;
         const uint32_t is_neg = (row_blks[b].sign_mask[i >> 3] >> (i & 7u)) & 1u;
-        if (is_nz) {
+        if (is_nz && hex_isfinite_f32(row_blks[b].scale) && hex_isfinite_f32(split->val[o])) {
             const float w = is_neg ? -row_blks[b].scale : row_blks[b].scale;
             acc += w * split->val[o];
         }
     }
     return acc;
+}
+
+// 4-row batched OASIS+BITCOS ternary-activation dot product (dispatches to HVX on Hexagon).
+static inline void htp_dq_oasis_bitcos_dot4(
+        const htp_dq_bitcos_blk128_t * const row_blks[4],
+        uint32_t                             n_blks,
+        const int8_t *                       x_bulk_q8,
+        const htp_dq_oasis_split_t *         split,
+        float                                out[4]) {
+    if (!out) return;
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    if (!row_blks || !x_bulk_q8 || !split || n_blks == 0u) return;
+#if defined(__hexagon__) && defined(__HVX__)
+    if (((uintptr_t) x_bulk_q8 & 127u) == 0u && row_blks[0] && row_blks[1] && row_blks[2] && row_blks[3]) {
+        hvx_dq_oasis_bitcos_dot4_hvx(row_blks, n_blks, x_bulk_q8, split, out);
+        return;
+    }
+#endif
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        out[r] = row_blks[r] ? htp_dq_oasis_bitcos_dot(row_blks[r], n_blks, x_bulk_q8, split) : 0.0f;
+    }
 }
 
 // Disaggregated Quantization (DQ) storage vs compute layout planner for SoC + eNPU.

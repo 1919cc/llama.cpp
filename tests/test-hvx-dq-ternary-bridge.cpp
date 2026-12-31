@@ -299,6 +299,75 @@ static int test_suite5_signed_scales_nan_and_bounds(void) {
     return 0;
 }
 
+static int test_suite6_oasis_bitcos_dot4_and_safety(void) {
+    const uint32_t blk_counts[] = { 1u, 7u, 8u, 13u, 32u };
+    for (size_t ci = 0; ci < sizeof(blk_counts) / sizeof(blk_counts[0]); ++ci) {
+        const uint32_t nb = blk_counts[ci];
+        const uint32_t K  = nb * HTP_DQ_BLOCK_ELEMS;
+        std::vector<float> x(K);
+        for (uint32_t k = 0u; k < K; ++k) x[k] = next_uniform() * 2.0f - 1.0f;
+        x[3] = 28.0f;
+        if (K > 200u) x[197] = -31.5f;
+
+        std::vector<int8_t> q8(K);
+        htp_dq_oasis_split_t split;
+        htp_dq_oasis_split_quantize(x.data(), K, 5.0f, 8u, q8.data(), &split);
+
+        std::vector<htp_dq_bitcos_blk128_t> rows[4];
+        const htp_dq_bitcos_blk128_t * ptrs[4];
+        for (int r = 0; r < 4; ++r) {
+            rows[r].resize(nb);
+            for (uint32_t b = 0u; b < nb; ++b) {
+                int8_t trits[HTP_DQ_BLOCK_ELEMS];
+                for (uint32_t i = 0u; i < HTP_DQ_BLOCK_ELEMS; ++i) {
+                    const float u = next_uniform();
+                    trits[i] = (u < 0.25f) ? -1 : ((u < 0.50f) ? 1 : 0);
+                }
+                const float sc = 0.05f + 0.1f * (float) (r + 1);
+                htp_dq_encode_bitcos_blk128(trits, sc, &rows[r][b], nullptr, nullptr);
+            }
+            ptrs[r] = rows[r].data();
+        }
+
+        float out4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        htp_dq_oasis_bitcos_dot4(ptrs, nb, q8.data(), &split, out4);
+        for (int r = 0; r < 4; ++r) {
+            const float ref = htp_dq_oasis_bitcos_dot(ptrs[r], nb, q8.data(), &split);
+            if (fabsf(out4[r] - ref) > 1e-5f * (1.0f + fabsf(ref))) {
+                printf("FAIL S6: nb=%u r=%d out4=%g ref=%g\n", nb, r, out4[r], ref);
+                return 1;
+            }
+        }
+    }
+
+    // Null, n_blks=0, and non-finite scale/outlier fail-closed checks
+    float z4[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    htp_dq_oasis_bitcos_dot4(nullptr, 0u, nullptr, nullptr, z4);
+    if (z4[0] != 0.0f || z4[1] != 0.0f || z4[2] != 0.0f || z4[3] != 0.0f) {
+        printf("FAIL S6: null dot4 did not zero outputs\n");
+        return 1;
+    }
+    htp_dq_bitcos_blk128_t bad_blk;
+    memset(&bad_blk, 0, sizeof(bad_blk));
+    bad_blk.nz_mask[0] = 0xFF;
+    bad_blk.scale = std::numeric_limits<float>::quiet_NaN();
+    int8_t q8_one[128];
+    memset(q8_one, 7, sizeof(q8_one));
+    htp_dq_oasis_split_t bad_sp;
+    memset(&bad_sp, 0, sizeof(bad_sp));
+    bad_sp.bulk_scale = std::numeric_limits<float>::infinity();
+    bad_sp.count = 1u;
+    bad_sp.idx[0] = 0u;
+    bad_sp.val[0] = std::numeric_limits<float>::quiet_NaN();
+    const float bad_d = htp_dq_oasis_bitcos_dot(&bad_blk, 1u, q8_one, &bad_sp);
+    if (!std::isfinite(bad_d) || bad_d != 0.0f) {
+        printf("FAIL S6: non-finite scale/outlier not sanitized (got %g)\n", bad_d);
+        return 1;
+    }
+    printf("  [S6] OASIS+BITCOS 4-row batched dot parity (nb=1..32) and null/NaN/Inf guards OK\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_suite1_lossless_transcode();
@@ -306,8 +375,9 @@ int main(void) {
     fails += test_suite3_oasis_outlier_split();
     fails += test_suite4_dq_planner();
     fails += test_suite5_signed_scales_nan_and_bounds();
+    fails += test_suite6_oasis_bitcos_dot4_and_safety();
     if (fails == 0) {
-        printf("ALL 5 DQ TERNARY BRIDGE SUITES PASSED\n");
+        printf("ALL 6 DQ TERNARY BRIDGE SUITES PASSED\n");
     }
     return fails;
 }
