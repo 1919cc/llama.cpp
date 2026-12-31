@@ -1442,3 +1442,213 @@ htp_ext_spec_disagg_step_res htp_ext_spec_disagg_controller::execute_round(
     res.step_mj_per_tok    = r_mj / (double) accepted;
     return res;
 }
+
+// --- Dynamic PCIe link speed/width & ASPM L1.2 mJ/token governor ---
+
+htp_ext_pcie_link_mj_governor::htp_ext_pcie_link_mj_governor(const htp_ext_pcie_link_config & cfg)
+    : cfg_(cfg) {
+    reset();
+}
+
+void htp_ext_pcie_link_mj_governor::reset() {
+    state_             = HTP_EXT_PCIE_GEN5_X4;
+    max_healthy_state_ = HTP_EXT_PCIE_GEN5_X4;
+    dwell_ms_          = cfg_.min_dwell_ms;
+    aer_corr_accum_    = 0;
+    aer_fatal_accum_   = 0;
+    stats_             = htp_ext_pcie_link_stats{};
+}
+
+void htp_ext_pcie_link_mj_governor::recover_link() {
+    max_healthy_state_ = HTP_EXT_PCIE_GEN5_X4;
+    state_             = HTP_EXT_PCIE_GEN4_X4;
+    dwell_ms_          = cfg_.min_dwell_ms;
+    aer_corr_accum_    = 0;
+    aer_fatal_accum_   = 0;
+}
+
+htp_ext_pcie_link_mode htp_ext_pcie_link_mj_governor::pick_target_state(
+        const htp_ext_pcie_link_step_req & req) const {
+    if (max_healthy_state_ == HTP_EXT_PCIE_OFFLINE_SOC) {
+        return HTP_EXT_PCIE_OFFLINE_SOC;
+    }
+    if (req.phase == HTP_EXT_PHASE_VOICE_ONLY_IDLE && req.payload_bytes == 0) {
+        return HTP_EXT_PCIE_ASPM_L1_2;
+    }
+
+    // Power cap from Orion skin temp and SoC rail headroom: link PHY gets at most ~45% of rail budget
+    // under busy/thermal regimes, or full link when quiet/cool.
+    double link_cap_w = cfg_.phy_power_w[HTP_EXT_PCIE_GEN5_X4];
+    if (req.phase == HTP_EXT_PHASE_THERMAL_THROTTLE || req.skin_temp_c >= cfg_.skin_hard_limit_c ||
+        req.soc_power_budget_w <= 0.90) {
+        link_cap_w = 0.40;
+    } else if (req.skin_temp_c >= cfg_.skin_soft_limit_c || req.soc_power_budget_w <= 1.50) {
+        link_cap_w = 0.90;
+    }
+
+    // Choose lowest-power active state (highest enum index 3..0) that meets both transfer-time SLO and power cap
+    const double max_xfer_ms = std::max(0.05, req.step_duration_ms * cfg_.max_transfer_frac);
+    const int min_idx = (int) max_healthy_state_; // smaller index = faster/higher power
+
+    // For prefill burst with large payload, scan from lowest power upward to find minimum-energy state meeting SLO
+    htp_ext_pcie_link_mode best = HTP_EXT_PCIE_GEN3_X1;
+    bool found = false;
+    for (int idx = (int) HTP_EXT_PCIE_GEN3_X1; idx >= min_idx; --idx) {
+        const double bw = cfg_.bw_gbps[idx];
+        const double pw = cfg_.phy_power_w[idx];
+        if (bw <= 0.0 || pw > link_cap_w + 1e-9) {
+            continue;
+        }
+        // bytes / (GB/s * 1e6 bytes/ms)
+        const double xfer_ms = (double) req.payload_bytes / (bw * 1e6);
+        if (xfer_ms <= max_xfer_ms) {
+            best  = (htp_ext_pcie_link_mode) idx;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        // Pick fastest state permitted by power cap & healthy ceiling
+        for (int idx = min_idx; idx <= (int) HTP_EXT_PCIE_GEN3_X1; ++idx) {
+            if (cfg_.phy_power_w[idx] <= link_cap_w + 1e-9) {
+                best  = (htp_ext_pcie_link_mode) idx;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            best = HTP_EXT_PCIE_GEN3_X1;
+        }
+    }
+    // Enforce healthy ceiling (never exceed max_healthy_state_)
+    if ((int) best < (int) max_healthy_state_) {
+        best = max_healthy_state_;
+    }
+    return best;
+}
+
+htp_ext_pcie_link_step_res htp_ext_pcie_link_mj_governor::step(const htp_ext_pcie_link_step_req & req) {
+    htp_ext_pcie_link_step_res res;
+
+    // Fail-closed telemetry validation
+    if (!std::isfinite(req.step_duration_ms) || req.step_duration_ms <= 0.0 ||
+        !std::isfinite(req.skin_temp_c) || req.skin_temp_c < -40.0 || req.skin_temp_c > 150.0 ||
+        !std::isfinite(req.soc_power_budget_w) || req.soc_power_budget_w <= 0.0) {
+        stats_.n_invalid_rejects++;
+        res.ok                = false;
+        res.invalid_telemetry = true;
+        res.state             = state_;
+        return res;
+    }
+
+    stats_.n_steps++;
+
+    // Process PCIe AER fault deltas (progressive lane-width degrade -> standalone SoC failover)
+    bool aer_triggered = false;
+    aer_fatal_accum_ += req.aer_fatal_delta;
+    aer_corr_accum_  += req.aer_correctable_delta;
+
+    if (aer_fatal_accum_ >= cfg_.aer_fatal_offline_thresh) {
+        if (max_healthy_state_ != HTP_EXT_PCIE_OFFLINE_SOC) {
+            stats_.n_soc_failovers++;
+            aer_triggered = true;
+        }
+        max_healthy_state_ = HTP_EXT_PCIE_OFFLINE_SOC;
+        state_             = HTP_EXT_PCIE_OFFLINE_SOC;
+        dwell_ms_          = 0.0;
+    } else if (req.aer_correctable_delta > 0 && aer_corr_accum_ >= cfg_.aer_corr_degrade_thresh) {
+        aer_corr_accum_ = 0;
+        if (max_healthy_state_ == HTP_EXT_PCIE_GEN5_X4) {
+            max_healthy_state_ = HTP_EXT_PCIE_GEN4_X2;
+            stats_.n_aer_degrades++;
+            aer_triggered = true;
+        } else if (max_healthy_state_ == HTP_EXT_PCIE_GEN4_X4 || max_healthy_state_ == HTP_EXT_PCIE_GEN4_X2) {
+            max_healthy_state_ = HTP_EXT_PCIE_GEN3_X1;
+            stats_.n_aer_degrades++;
+            aer_triggered = true;
+        } else if (max_healthy_state_ == HTP_EXT_PCIE_GEN3_X1) {
+            max_healthy_state_ = HTP_EXT_PCIE_OFFLINE_SOC;
+            state_             = HTP_EXT_PCIE_OFFLINE_SOC;
+            stats_.n_soc_failovers++;
+            aer_triggered = true;
+        }
+    }
+
+    const double base_pw = cfg_.phy_power_w[HTP_EXT_PCIE_GEN5_X4];
+    const double base_mj = base_pw * req.step_duration_ms;
+
+    if (max_healthy_state_ == HTP_EXT_PCIE_OFFLINE_SOC) {
+        res.ok                      = true;
+        res.degraded_by_aer         = aer_triggered;
+        res.soc_standalone          = true;
+        res.state                   = HTP_EXT_PCIE_OFFLINE_SOC;
+        res.eff_bw_gbps             = 0.0;
+        res.transfer_ms             = 0.0;
+        res.retrain_ms              = 0.0;
+        res.link_power_w            = 0.0;
+        res.link_energy_mj          = 0.0;
+        res.baseline_link_energy_mj = base_mj;
+        res.link_mj_per_tok         = 0.0;
+        res.baseline_link_mj_per_tok = (req.tokens_produced > 0) ? (base_mj / (double) req.tokens_produced) : base_mj;
+        res.energy_saved_pct        = (base_mj > 0.0) ? 100.0 : 0.0;
+        stats_.total_tokens           += req.tokens_produced;
+        stats_.baseline_link_energy_mj += base_mj;
+        return res;
+    }
+
+    const htp_ext_pcie_link_mode target = pick_target_state(req);
+
+    // Thermal hard-limit, AER degrade, or waking from L1.2 bypasses dwell hysteresis;
+    // normal phase transitions respect min_dwell_ms to avoid retrain-storm flapping.
+    const bool urgent_down = ((int) state_ < (int) max_healthy_state_) ||
+                             (req.skin_temp_c >= cfg_.skin_hard_limit_c && (int) target > (int) state_);
+    const bool urgent_wake = (state_ == HTP_EXT_PCIE_ASPM_L1_2 && target != HTP_EXT_PCIE_ASPM_L1_2);
+
+    bool retrained = false;
+    double retrain_ms = 0.0;
+    double retrain_mj = 0.0;
+
+    if (target != state_) {
+        if (urgent_down || urgent_wake || dwell_ms_ >= cfg_.min_dwell_ms) {
+            state_      = target;
+            dwell_ms_   = req.step_duration_ms;
+            retrained   = true;
+            retrain_ms  = cfg_.retrain_latency_ms;
+            retrain_mj  = cfg_.retrain_energy_mj;
+            stats_.n_retrains++;
+            stats_.total_retrain_ms += retrain_ms;
+        } else {
+            dwell_ms_ += req.step_duration_ms;
+            stats_.n_hysteresis_holds++;
+        }
+    } else {
+        dwell_ms_ += req.step_duration_ms;
+    }
+
+    const int sidx         = (int) state_;
+    const double eff_bw    = cfg_.bw_gbps[sidx];
+    const double link_pw   = cfg_.phy_power_w[sidx];
+    const double xfer_ms   = (eff_bw > 0.0) ? ((double) req.payload_bytes / (eff_bw * 1e6)) : 0.0;
+    const double link_mj   = link_pw * req.step_duration_ms + retrain_mj;
+    const double denom_tok = (req.tokens_produced > 0) ? (double) req.tokens_produced : 1.0;
+
+    stats_.total_tokens            += req.tokens_produced;
+    stats_.total_link_energy_mj    += link_mj;
+    stats_.baseline_link_energy_mj += base_mj;
+
+    res.ok                       = true;
+    res.retrained                = retrained;
+    res.degraded_by_aer          = aer_triggered;
+    res.soc_standalone           = false;
+    res.state                    = state_;
+    res.eff_bw_gbps              = eff_bw;
+    res.transfer_ms              = xfer_ms;
+    res.retrain_ms               = retrain_ms;
+    res.link_power_w             = link_pw;
+    res.link_energy_mj           = link_mj;
+    res.baseline_link_energy_mj  = base_mj;
+    res.link_mj_per_tok          = link_mj / denom_tok;
+    res.baseline_link_mj_per_tok = base_mj / denom_tok;
+    res.energy_saved_pct         = (base_mj > 0.0) ? (100.0 * (base_mj - link_mj) / base_mj) : 0.0;
+    return res;
+}

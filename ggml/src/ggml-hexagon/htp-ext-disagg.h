@@ -540,3 +540,103 @@ private:
     uint64_t                   enpu_kv_pos_ = 0;
     htp_ext_spec_disagg_stats  stats_;
 };
+
+// Dynamic PCIe link speed/width & ASPM L1.2 mJ/token governor for discrete external Hexagon NPU:
+// scales link operating point per inference phase (prefill burst vs low-BW decode vs voice idle)
+// with dwell-time retrain hysteresis, Orion skin/rail power ceiling enforcement, NaN/Inf fail-closed
+// telemetry checks, and progressive PCIe AER lane-degrade -> standalone SoC failover.
+enum htp_ext_pcie_link_mode {
+    HTP_EXT_PCIE_GEN5_X4     = 0, // ~26.0 GB/s eff, ~2.10 W active PHY+RC
+    HTP_EXT_PCIE_GEN4_X4     = 1, // ~13.5 GB/s eff, ~1.35 W
+    HTP_EXT_PCIE_GEN4_X2     = 2, // ~6.8  GB/s eff, ~0.82 W
+    HTP_EXT_PCIE_GEN3_X1     = 3, // ~1.7  GB/s eff, ~0.34 W
+    HTP_EXT_PCIE_ASPM_L1_2   = 4, // wake-on-demand, ~0.05 W L1.2 substate
+    HTP_EXT_PCIE_OFFLINE_SOC = 5, // AER fatal failover: link down, SoC HTP0 standalone
+};
+
+enum htp_ext_pcie_phase {
+    HTP_EXT_PHASE_PREFILL_BURST    = 0,
+    HTP_EXT_PHASE_DECODE_LOW_BW    = 1,
+    HTP_EXT_PHASE_SPEC_HANDOFF     = 2,
+    HTP_EXT_PHASE_VOICE_ONLY_IDLE  = 3,
+    HTP_EXT_PHASE_THERMAL_THROTTLE = 4,
+};
+
+struct htp_ext_pcie_link_config {
+    double   bw_gbps[5]              = { 26.0, 13.5, 6.8, 1.7, 0.0 };
+    double   phy_power_w[5]          = { 2.10, 1.35, 0.82, 0.34, 0.05 };
+    double   retrain_latency_ms      = 0.85;
+    double   retrain_energy_mj       = 1.40;
+    double   min_dwell_ms            = 40.0;
+    double   max_transfer_frac       = 0.15; // keep PCIe transfer <= 15% of step duration
+    double   skin_soft_limit_c       = 39.5;
+    double   skin_hard_limit_c       = 42.0; // Orion skin ceiling
+    uint32_t aer_corr_degrade_thresh = 3;
+    uint32_t aer_fatal_offline_thresh = 1;
+};
+
+struct htp_ext_pcie_link_step_req {
+    htp_ext_pcie_phase phase                 = HTP_EXT_PHASE_DECODE_LOW_BW;
+    uint64_t           payload_bytes         = 0;
+    double             step_duration_ms      = 25.0;
+    uint32_t           tokens_produced       = 1;
+    double             skin_temp_c           = 34.0;
+    double             soc_power_budget_w    = 2.2;
+    uint32_t           aer_correctable_delta = 0;
+    uint32_t           aer_fatal_delta       = 0;
+};
+
+struct htp_ext_pcie_link_step_res {
+    bool                    ok                     = false;
+    bool                    invalid_telemetry      = false;
+    bool                    retrained              = false;
+    bool                    degraded_by_aer        = false;
+    bool                    soc_standalone         = false;
+    htp_ext_pcie_link_mode  state                  = HTP_EXT_PCIE_GEN5_X4;
+    double                  eff_bw_gbps            = 0.0;
+    double                  transfer_ms            = 0.0;
+    double                  retrain_ms             = 0.0;
+    double                  link_power_w           = 0.0;
+    double                  link_energy_mj         = 0.0;
+    double                  baseline_link_energy_mj = 0.0;
+    double                  link_mj_per_tok        = 0.0;
+    double                  baseline_link_mj_per_tok = 0.0;
+    double                  energy_saved_pct       = 0.0;
+};
+
+struct htp_ext_pcie_link_stats {
+    uint64_t n_steps                = 0;
+    uint64_t n_retrains             = 0;
+    uint64_t n_hysteresis_holds     = 0;
+    uint64_t n_aer_degrades         = 0;
+    uint64_t n_soc_failovers        = 0;
+    uint64_t n_invalid_rejects      = 0;
+    uint64_t total_tokens           = 0;
+    double   total_link_energy_mj   = 0.0;
+    double   baseline_link_energy_mj = 0.0;
+    double   total_retrain_ms       = 0.0;
+};
+
+class htp_ext_pcie_link_mj_governor {
+public:
+    explicit htp_ext_pcie_link_mj_governor(const htp_ext_pcie_link_config & cfg = htp_ext_pcie_link_config{});
+
+    htp_ext_pcie_link_step_res step(const htp_ext_pcie_link_step_req & req);
+    void recover_link();
+
+    htp_ext_pcie_link_mode current_state()     const { return state_; }
+    htp_ext_pcie_link_mode max_healthy_state() const { return max_healthy_state_; }
+    const htp_ext_pcie_link_stats & stats()    const { return stats_; }
+    void reset();
+
+private:
+    htp_ext_pcie_link_mode pick_target_state(const htp_ext_pcie_link_step_req & req) const;
+
+    htp_ext_pcie_link_config cfg_;
+    htp_ext_pcie_link_mode   state_             = HTP_EXT_PCIE_GEN5_X4;
+    htp_ext_pcie_link_mode   max_healthy_state_ = HTP_EXT_PCIE_GEN5_X4;
+    double                   dwell_ms_          = 1000.0;
+    uint32_t                 aer_corr_accum_    = 0;
+    uint32_t                 aer_fatal_accum_   = 0;
+    htp_ext_pcie_link_stats  stats_;
+};

@@ -2560,6 +2560,97 @@ static int test_spec_disagg_soc_draft_enpu_verify_controller() {
     return 0;
 }
 
+// Suite 40: Dynamic PCIe link speed/width & ASPM L1.2 mJ/token governor + AER lane-degrade failover
+static int test_pcie_link_speed_width_mj_governor_and_aer_degrade() {
+    htp_ext_pcie_link_config cfg;
+    htp_ext_pcie_link_mj_governor gov(cfg);
+
+    // 1. Prefill burst (64 MB KV/activation handoff in 20 ms) selects GEN5_X4
+    htp_ext_pcie_link_step_req prefill;
+    prefill.phase              = HTP_EXT_PHASE_PREFILL_BURST;
+    prefill.payload_bytes      = 64ULL * 1024 * 1024;
+    prefill.step_duration_ms   = 20.0;
+    prefill.tokens_produced    = 128;
+    prefill.skin_temp_c        = 34.0;
+    prefill.soc_power_budget_w = 2.2;
+    const auto r_pre = gov.step(prefill);
+    CHECK(r_pre.ok && r_pre.state == HTP_EXT_PCIE_GEN5_X4 && r_pre.eff_bw_gbps >= 24.0);
+
+    // 2. Sustained low-BW decode (8 KB/tok, 25 ms/tok) transitions to GEN3_X1 and cuts link mJ/tok > 75%
+    htp_ext_pcie_link_step_req dec;
+    dec.phase              = HTP_EXT_PHASE_DECODE_LOW_BW;
+    dec.payload_bytes      = 8192;
+    dec.step_duration_ms   = 25.0;
+    dec.tokens_produced    = 1;
+    dec.skin_temp_c        = 35.0;
+    dec.soc_power_budget_w = 2.2;
+    const auto r_dec0 = gov.step(dec);
+    CHECK(r_dec0.ok && r_dec0.retrained && r_dec0.state == HTP_EXT_PCIE_GEN3_X1);
+    const auto r_dec1 = gov.step(dec);
+    CHECK(r_dec1.ok && !r_dec1.retrained && r_dec1.state == HTP_EXT_PCIE_GEN3_X1 &&
+          r_dec1.link_mj_per_tok < r_dec1.baseline_link_mj_per_tok * 0.20 && r_dec1.energy_saved_pct > 80.0);
+
+    // 3. Dwell-time hysteresis prevents retrain storm on brief 1-step jitter right after a transition
+    htp_ext_pcie_link_step_req idle_req = dec;
+    idle_req.phase         = HTP_EXT_PHASE_VOICE_ONLY_IDLE;
+    idle_req.payload_bytes = 0;
+    idle_req.tokens_produced = 0;
+    idle_req.step_duration_ms = 10.0;
+    const auto r_idle = gov.step(idle_req); // dwell was 50 ms >= 40 ms -> enters ASPM L1.2
+    CHECK(r_idle.ok && r_idle.retrained && r_idle.state == HTP_EXT_PCIE_ASPM_L1_2 && r_idle.link_power_w <= 0.10);
+
+    // Wake from L1.2 into decode immediately (urgent wake), then verify 10 ms prefill jitter is held by hysteresis
+    const auto r_wake = gov.step(dec);
+    CHECK(r_wake.ok && r_wake.retrained && r_wake.state == HTP_EXT_PCIE_GEN3_X1);
+    htp_ext_pcie_link_step_req brief_burst = prefill;
+    brief_burst.step_duration_ms = 10.0;
+    const auto r_hold = gov.step(brief_burst);
+    CHECK(r_hold.ok && !r_hold.retrained && r_hold.state == HTP_EXT_PCIE_GEN3_X1 && gov.stats().n_hysteresis_holds >= 1u);
+
+    // 4. Orion 42 C hard skin ceiling forces immediate power-capped state <= 0.40 W even on prefill burst
+    gov.reset();
+    htp_ext_pcie_link_step_req hot = prefill;
+    hot.skin_temp_c        = 42.5;
+    hot.soc_power_budget_w = 0.8;
+    const auto r_hot = gov.step(hot);
+    CHECK(r_hot.ok && r_hot.state == HTP_EXT_PCIE_GEN3_X1 && r_hot.link_power_w <= 0.40);
+
+    // 5. Invalid NaN/Inf/negative telemetry rejected fail-closed without mutating state
+    const auto state_before = gov.current_state();
+    htp_ext_pcie_link_step_req bad_nan = dec;
+    bad_nan.skin_temp_c = std::nan("");
+    const auto r_bad1 = gov.step(bad_nan);
+    CHECK(!r_bad1.ok && r_bad1.invalid_telemetry && gov.current_state() == state_before);
+    htp_ext_pcie_link_step_req bad_dur = dec;
+    bad_dur.step_duration_ms = -5.0;
+    const auto r_bad2 = gov.step(bad_dur);
+    CHECK(!r_bad2.ok && r_bad2.invalid_telemetry && gov.stats().n_invalid_rejects == 2u);
+
+    // 6. Progressive AER correctable lane-degrade (GEN5_X4 -> GEN4_X2 -> GEN3_X1) + fatal AER -> OFFLINE_SOC
+    gov.reset();
+    htp_ext_pcie_link_step_req aer_corr = prefill;
+    aer_corr.aer_correctable_delta = 3;
+    const auto r_deg1 = gov.step(aer_corr);
+    CHECK(r_deg1.ok && r_deg1.degraded_by_aer && gov.max_healthy_state() == HTP_EXT_PCIE_GEN4_X2 &&
+          r_deg1.state == HTP_EXT_PCIE_GEN4_X2);
+    const auto r_deg2 = gov.step(aer_corr);
+    CHECK(r_deg2.ok && r_deg2.degraded_by_aer && gov.max_healthy_state() == HTP_EXT_PCIE_GEN3_X1 &&
+          r_deg2.state == HTP_EXT_PCIE_GEN3_X1);
+
+    htp_ext_pcie_link_step_req aer_fatal = dec;
+    aer_fatal.aer_fatal_delta = 1;
+    const auto r_off = gov.step(aer_fatal);
+    CHECK(r_off.ok && r_off.soc_standalone && r_off.state == HTP_EXT_PCIE_OFFLINE_SOC && r_off.link_power_w == 0.0);
+
+    // 7. Recovery restores GEN5_X4 ceiling cleanly
+    gov.recover_link();
+    CHECK(gov.max_healthy_state() == HTP_EXT_PCIE_GEN5_X4);
+    const auto r_rec = gov.step(prefill);
+    CHECK(r_rec.ok && !r_rec.soc_standalone && r_rec.state == HTP_EXT_PCIE_GEN5_X4);
+
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2600,6 +2691,7 @@ int main() {
     if (test_orion_2node_rc_thermal_trajectory_and_pacing() != 0) return 1;
     if (test_multimodel_voice_llm_resident_mgr_and_failover() != 0) return 1;
     if (test_spec_disagg_soc_draft_enpu_verify_controller() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 39 SUITES PASSED\n");
+    if (test_pcie_link_speed_width_mj_governor_and_aer_degrade() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 40 SUITES PASSED\n");
     return 0;
 }
