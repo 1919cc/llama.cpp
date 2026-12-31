@@ -48,6 +48,11 @@ struct htp_handle {
 };
 
 static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
+    if (size == 0) {
+        FARF(ERROR, "mmap failed : zero size for fd %u", fd);
+        return 0;
+    }
+
 #if __HVX_ARCH__ > 79
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
@@ -84,7 +89,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
             FARF(ERROR, "mmap failed : size %llu exceeds 2GB limit for HAP_mmap", (unsigned long long) size);
-            abort();
+            return 0;
         }
         va = HAP_mmap(NULL, (int) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #endif
@@ -142,6 +147,8 @@ AEEResult htp_iface_etm(remote_handle64 handle, uint32_t enable) {
         } else {
             FARF(ERROR, "Error executing HAP_user_etm_enable/disable with error code : 0x%x\n", err);
         }
+    } else if (h->ctx) {
+        h->ctx->etm = (enable != 0);
     }
     return err;
 }
@@ -151,9 +158,15 @@ AEEResult htp_iface_profiler(remote_handle64 handle, uint32_t mode, const htp_if
     if (!h || !h->ctx) {
         return AEE_EBADPARM;
     }
+    if (mode > HTP_PROF_TRACE) {
+        return AEE_EBADPARM;
+    }
     struct htp_context * ctx = h->ctx;
 
     if (mode == HTP_PROF_PMU) {
+        if (!pmu_conf) {
+            return AEE_EBADPARM;
+        }
         const uint32_t* events = pmu_conf->events;
 
         // Pack 4 event IDs (low 8 bits) into each 32-bit config register
@@ -176,6 +189,8 @@ AEEResult htp_iface_profiler(remote_handle64 handle, uint32_t mode, const htp_if
         qurt_pmu_set(QURT_PMUEVTCFG,  evtcfg);
         qurt_pmu_set(QURT_PMUEVTCFG1, evtcfg1);
         qurt_pmu_enable(1);
+    } else if (ctx->profiler == HTP_PROF_PMU) {
+        qurt_pmu_enable(0);
     }
 
     ctx->profiler = mode;
@@ -228,16 +243,23 @@ AEEResult htp_iface_close(remote_handle64 handle) {
 
 AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
     struct htp_handle * h = (struct htp_handle *) handle;
-    if (!h || !h->ctx) {
+    if (!h || !h->ctx || size == 0) {
         return AEE_EBADPARM;
     }
     struct htp_context * ctx = h->ctx;
 
-    // See if we already have this mapping
+    // Reuse existing mapping only if its mapped length covers the requested size
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
-        if (m->size && m->fd == fd) {
-            return AEE_SUCCESS;
+        if (m->size && m->fd == fd && m->flags == 0) {
+            if (m->size >= size) {
+                return AEE_SUCCESS;
+            }
+            htp_munmap(m->base, m->size, m->flags);
+            m->size  = 0;
+            m->base  = 0;
+            m->fd    = (uint32_t) -1;
+            m->flags = 0;
         }
     }
 
@@ -287,6 +309,9 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
 }
 
 static int vtcm_acquire(struct htp_context * ctx) {
+    if (!ctx->vtcm_rctx) {
+        return AEE_EBADSTATE;
+    }
     if (!atomic_load(&ctx->vtcm_valid)) {
         int err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
         if (err != 0) {
@@ -329,7 +354,15 @@ static unsigned int vtcm_query_size(void) {
 static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
     unsigned int vtcm_size = vtcm_query_size();
     if (size_override) {
+        if (size_override > UINT32_MAX) {
+            FARF(ERROR, "vtcm override %llu exceeds 32-bit limit\n", (unsigned long long) size_override);
+            return AEE_EBADPARM;
+        }
         vtcm_size = (unsigned int) size_override;
+    }
+    if (vtcm_size < 2 * HTP_VTCM_GUARD_SIZE) {
+        FARF(ERROR, "vtcm size %u below guard minimum\n", vtcm_size);
+        return AEE_ENOMEMORY;
     }
 
     compute_res_attr_t attr;
@@ -517,7 +550,8 @@ static inline uint8_t htp_mode_lpm_level(uint32_t power_mode, bool use_mb) {
     if (power_mode == HTP_POWER_MODE_POWER_SAVER || power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
         power_mode == HTP_POWER_MODE_CAPPED ||
         (use_mb && (power_mode == HTP_POWER_MODE_ADAPTIVE || power_mode == HTP_POWER_MODE_BALANCED ||
-                    power_mode == HTP_POWER_MODE_LOW_BALANCED))) {
+                    power_mode == HTP_POWER_MODE_LOW_BALANCED ||
+                    power_mode == HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE))) {
         return HAP_DCVS_LPM_LEVEL2;
     }
     return htp_power_profiles[power_mode].sleep_disable;
@@ -535,7 +569,8 @@ static inline uint32_t htp_mode_bus_perf(uint32_t power_mode, bool use_mb) {
     const bool low_bus =
         power_mode == HTP_POWER_MODE_LOW_POWER_SAVER ||
         power_mode == HTP_POWER_MODE_CAPPED_LOW ||
-        (use_mb && power_mode == HTP_POWER_MODE_POWER_SAVER);
+        (use_mb && (power_mode == HTP_POWER_MODE_POWER_SAVER ||
+                    power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER));
     return low_bus ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
 }
 
@@ -692,6 +727,12 @@ static void power_down(struct htp_context * ctx) {
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to drop the clock votes : 0x%08x", (unsigned) err);
     }
+    ctx->clk_core_min  = 0;
+    ctx->clk_core_max  = 0;
+    ctx->clk_core_tgt  = 0;
+    ctx->clk_bus_min   = 0;
+    ctx->clk_bus_max   = 0;
+    ctx->clk_bus_tgt   = 0;
     ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_HIGH;
     ctx->clk_core_perf = HAP_DCVS_CLK_PERF_HIGH;
     ctx->clk_prot_bus  = 0;
@@ -751,7 +792,10 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     uint32_t hmx_perf = (hmx_tgt == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
     uint8_t  prot_bus = use_cap ? htp_prefill_cap_clocks.protected_bus : (use_mb ? mbc->protected_bus : pwr->protected_bus);
     uint8_t  ddr_perf = use_cap ? htp_prefill_cap_clocks.ddr_perf      : (use_mb ? mbc->ddr_perf      : pwr->ddr_perf);
-    uint8_t  hmx_gate = (use_mb || (no_hmx && low_power_mode)) ? mbc->hmx_gate : 0;
+    const bool balanced_mode =
+        ctx->power_mode == HTP_POWER_MODE_LOW_BALANCED ||
+        ctx->power_mode == HTP_POWER_MODE_BALANCED;
+    uint8_t  hmx_gate = (use_mb || (no_hmx && (low_power_mode || balanced_mode))) ? mbc->hmx_gate : 0;
     uint32_t bus_perf  = htp_mode_bus_perf(ctx->power_mode, use_mb);
     uint32_t core_perf = htp_mode_core_perf(ctx->power_mode, use_mb);
     uint8_t  sleep_dis = htp_mode_lpm_level(ctx->power_mode, use_mb);
@@ -796,7 +840,8 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     }
 
     const bool want_hmx_power = !(no_hmx && hmx_gate != 0);
-    if (!want_hmx_power || (no_hmx && (use_mb || low_power_mode))) {
+    // Drop HMX clock to MIN_SVS on pure-HVX batches (except BURST_PINNED) to avoid pinning the shared NSP rail
+    if (!want_hmx_power || (no_hmx && ctx->power_mode != HTP_POWER_MODE_BURST_PINNED)) {
         hmx_min = hmx_max = hmx_tgt = HAP_DCVS_EXP_VCORNER_MIN_SVS;
         hmx_perf = HAP_CLK_PERF_LOW;
     }
@@ -954,8 +999,10 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         return err;
     }
 
-    qurt_sysenv_max_hthreads_t hw_threads;
-    qurt_sysenv_get_max_hw_threads(&hw_threads);
+    qurt_sysenv_max_hthreads_t hw_threads = { 0 };
+    if (qurt_sysenv_get_max_hw_threads(&hw_threads) != QURT_EOK) {
+        hw_threads.max_hthreads = 1;
+    }
     uint32_t hw_nhvx = (qurt_hvx_get_units() >> 8) & 0xFF;
     uint32_t hw_nth  = hw_threads.max_hthreads;
     if (hw_nth == 0) {
@@ -1248,12 +1295,16 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
         return AEE_EBADPARM;
     }
 
-    qurt_sysenv_max_hthreads_t hw_threads;
-    qurt_sysenv_get_max_hw_threads(&hw_threads);
+    qurt_sysenv_max_hthreads_t hw_threads = { 0 };
+    if (qurt_sysenv_get_max_hw_threads(&hw_threads) != QURT_EOK) {
+        hw_threads.max_hthreads = 1;
+    }
     uint32_t hw_nhvx = (qurt_hvx_get_units() >> 8) & 0xFF;
 
     uint32_t n_threads_val = hw_threads.max_hthreads;
-    if (n_threads_val > HTP_MAX_NTHREADS) {
+    if (n_threads_val == 0) {
+        n_threads_val = 1;
+    } else if (n_threads_val > HTP_MAX_NTHREADS) {
         n_threads_val = HTP_MAX_NTHREADS;
     }
 
@@ -1589,6 +1640,17 @@ static int execute_op(struct htp_ops_context * octx) {
 
 _Static_assert(HTP_MAX_MMAPS <= 64, "HTP_MAX_MMAPS exceeds uint64_t reuse mask");
 
+static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
+    if (m->size) {
+        FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu", m->fd, (unsigned long long) m->base, (unsigned long long) m->size);
+        htp_munmap(m->base, m->size, m->flags);
+        m->size = 0;
+        m->base = 0;
+        m->fd   = -1;
+        m->flags = 0;
+    }
+}
+
 static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct htp_buf_desc *b) {
     if (b->fd == ctx->shm.fd) {
         b->base = ctx->shm.base;
@@ -1600,24 +1662,16 @@ static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct 
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = ctx->mmap + i;
         if (m->size && m->fd == b->fd && m->flags == b->flags) {
-            b->base   = m->base;
-            *m_reuse |= (UINT64_C(1) << i);
-            return true;
+            if (m->size >= b->size) {
+                b->base   = m->base;
+                *m_reuse |= (UINT64_C(1) << i);
+                return true;
+            }
+            drop_mmap(ctx, m);
         }
     }
 
     return false;
-}
-
-static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
-    if (m->size) {
-        FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu", m->fd, (unsigned long long) m->base, (unsigned long long) m->size);
-        htp_munmap(m->base, m->size, m->flags);
-        m->size = 0;
-        m->base = 0;
-        m->fd   = -1;
-        m->flags = 0;
-    }
 }
 
 static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
@@ -1858,8 +1912,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     const uint64_t tr_size = (uint64_t) ctx->n_threads * req->n_traces * sizeof(struct htp_trace_desc);
     const uint64_t total_size = b_size + t_size + o_size + p_size + tr_size;
 
-    if ((uint64_t) dbuf->size < total_size) {
-        FARF(ERROR, "invalid opbatch memory block size %u (req %llu)", dbuf->size, (unsigned long long) total_size);
+    if (!dbuf->ptr || n_bufs > HTP_OP_MAX_BUFS || n_tens > HTP_OP_MAX_TENSORS || (uint64_t) dbuf->size < total_size) {
+        FARF(ERROR, "invalid opbatch request ptr %p size %u (req %llu) bufs %u tens %u",
+             dbuf->ptr, dbuf->size, (unsigned long long) total_size, n_bufs, n_tens);
         send_opbatch_rsp(ctx, req, dbuf, HTP_STATUS_INVAL_PARAMS, NULL);
         return;
     }
