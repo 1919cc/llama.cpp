@@ -423,7 +423,11 @@ struct ggml_hexagon_session {
     uint64_t                                   ema_prefill_us = 0;
     uint32_t                                   ema_decode_n_ops = 0;
     uint32_t                                   ema_prefill_n_ops = 0;
-    std::deque<uint32_t>                       pending_batch_n_ops;
+    struct pending_batch_info {
+        uint32_t n_ops     = 0;
+        bool     mem_bound = false;
+    };
+    std::deque<pending_batch_info>             pending_batches;
     int32_t                                    host_uclamp_val = -1;
 
     ggml_hexagon_mdev_group                mdev;
@@ -2222,8 +2226,9 @@ static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess, bool waiting_
 }
 
 void ggml_hexagon_session::flush_pending(bool all) {
-    // Release host uclamp boost during prefill DSP waits >= 2 ms to save CPU rail power
-    const bool release_uclamp_on_wait = (!this->mem_bound && (this->ema_prefill_us == 0 || this->ema_prefill_us >= 2000));
+    // Release host uclamp boost during decode waits or prefill DSP waits >= 2 ms to save CPU rail power
+    const bool first_mem_bound = !this->pending_batches.empty() ? this->pending_batches.front().mem_bound : this->mem_bound;
+    const bool release_uclamp_on_wait = first_mem_bound || (this->ema_prefill_us == 0 || this->ema_prefill_us >= 2000);
     ggml_hex_sync_host_uclamp(this, release_uclamp_on_wait);
     for (auto & sub : this->mdev.sessions) {
         sub->flush_pending(all);
@@ -2241,7 +2246,10 @@ void ggml_hexagon_session::flush_pending(bool all) {
         uint32_t               n_dbufs;
 
         const int64_t t_wait_start = ggml_time_us();
-        const uint32_t pend_ops = this->pending_batch_n_ops.empty() ? 0 : this->pending_batch_n_ops.front();
+        const pending_batch_info pend = this->pending_batches.empty()
+            ? pending_batch_info{ 0u, this->mem_bound }
+            : this->pending_batches.front();
+        const uint32_t pend_ops = pend.n_ops;
         int err = 0;
 
         if (opt_oppoll < 0) {
@@ -2249,8 +2257,8 @@ void ggml_hexagon_session::flush_pending(bool all) {
             // long decode tokens and prefill block directly to avoid CPU spin power.
             err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, 0);
             if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
-                const uint64_t pred_us  = this->mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
-                const uint32_t ema_nops = this->mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
+                const uint64_t pred_us  = pend.mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
+                const uint32_t ema_nops = pend.mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
                 const bool size_match = (pend_ops >= 32 && ema_nops > 0 &&
                                          pend_ops * 2 >= ema_nops && pend_ops <= ema_nops * 2);
                 const bool do_pred_poll = (size_match && pred_us > 1500 && pred_us < 15000);
@@ -2321,13 +2329,13 @@ void ggml_hexagon_session::flush_pending(bool all) {
             GGML_ABORT("ggml-hex: %s dspcall : bad response : size %u dspbufs %u\n", this->c_name(), rsp_size, n_dbufs);
         }
 
-        if (!this->pending_batch_n_ops.empty()) {
-            this->pending_batch_n_ops.pop_front();
+        if (!this->pending_batches.empty()) {
+            this->pending_batches.pop_front();
         }
 
         if (rsp.usecs > 0 && rsp.n_ops >= 32) {
-            uint64_t & ema      = this->mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
-            uint32_t & ema_nops = this->mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
+            uint64_t & ema      = pend.mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
+            uint32_t & ema_nops = pend.mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
             if (ema_nops == 0 || rsp.n_ops * 2 < ema_nops || rsp.n_ops > ema_nops * 2) {
                 ema      = (uint64_t) rsp.usecs;
                 ema_nops = rsp.n_ops;
@@ -2366,7 +2374,7 @@ void ggml_hexagon_session::start_batch() {
 }
 
 void ggml_hexagon_session::flush_batch(size_t min_ops) {
-    if (op_batch->n_ops < min_ops) { return; }
+    if (op_batch->n_ops == 0 || op_batch->n_ops < min_ops) { return; }
 
     op_batch->sort_buffers();
     this->mmap_buffers();
@@ -2403,7 +2411,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
             GGML_ABORT("ggml-hex: %s op_queue push failed after flush (n_ops=%u)\n", this->c_name(), batch_n_ops);
         }
     }
-    this->pending_batch_n_ops.push_back(batch_n_ops);
+    this->pending_batches.push_back({ batch_n_ops, this->mem_bound });
 
     for (auto & sub : this->mdev.sessions) {
         htp_opbatch_req sub_req {};
@@ -2421,7 +2429,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
                 GGML_ABORT("ggml-hex: %s sub op_queue push failed after flush (n_ops=%u)\n", sub->c_name(), batch_n_ops);
             }
         }
-        sub->pending_batch_n_ops.push_back(batch_n_ops);
+        sub->pending_batches.push_back({ batch_n_ops, this->mem_bound });
 
         HEX_VERBOSE("ggml-hex: %s queue-opbatch: %p size %u\n", sub->c_name(), sub_dbuf.ptr, sub_dbuf.size);
 
@@ -2711,9 +2719,21 @@ static size_t ggml_hexagon_measure_max_vmem(ggml_hexagon_session *sess) {
         }
     } catch (...) { }
 
+    if (vmem == 0) {
+        try {
+            while (vmem < GiB) {
+                sbufs.push_back(new ggml_hexagon_shared_buffer(sess, step, true));
+                vmem += step;
+            }
+        } catch (...) { }
+    }
+
     for (auto b : sbufs) { delete b; }
 
-    return vmem - step; // backoff to account for overhead from internal mappings
+    if (vmem > step) {
+        return vmem - step; // backoff to account for overhead from internal mappings
+    }
+    return vmem > 0 ? vmem : HTP_OP_MAX_VMEM_DEFAULT;
 }
 
 void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) noexcept(false) {
@@ -2877,8 +2897,11 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         unsigned long long hw_vtcm_size = 0;
         int hw_err = htp_iface_hwinfo(this->handle, &hw_n_threads, &hw_n_hvx, &hw_n_hmx, &hw_vtcm_size);
         if (hw_err == 0) {
-            this->n_threads          = (std::min)((uint32_t) HTP_OP_MAX_NTHREADS, (uint32_t) hw_n_threads);
-            const uint32_t max_n_hvx = (std::min)({this->n_threads - 1, (uint32_t) hw_n_hvx, (uint32_t) HTP_OP_MAX_NHVX});
+            const uint32_t clamped_threads = hw_n_threads > 0 ? (uint32_t) hw_n_threads : 1u;
+            this->n_threads          = (std::min)((uint32_t) HTP_OP_MAX_NTHREADS, clamped_threads);
+            const uint32_t max_worker_hvx = this->n_threads > 1 ? (this->n_threads - 1u) : 1u;
+            const uint32_t clamped_hw_hvx = hw_n_hvx > 0 ? (uint32_t) hw_n_hvx : 1u;
+            const uint32_t max_n_hvx = (std::min)({max_worker_hvx, clamped_hw_hvx, (uint32_t) HTP_OP_MAX_NHVX});
             this->n_hvx              = opt_nhvx > 0 ? (uint32_t) (std::min)(opt_nhvx, (size_t) max_n_hvx) : max_n_hvx;
             this->n_hmx              = (opt_nhmx != 0) ? (uint32_t)hw_n_hmx : 0;
             this->vtcm_size          = (uint64_t)hw_vtcm_size;
@@ -3253,6 +3276,10 @@ static int64_t ggml_hexagon_weight_mm_batch(const ggml_tensor * t) {
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
+    if (!graph || graph->n_nodes < 0) {
+        return GGML_STATUS_FAILED;
+    }
+
     if (sess->last_error > HTP_STATUS_OK) {
         return GGML_STATUS_FAILED;
     }
@@ -3265,10 +3292,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     if (it == graphs.end()) {
         // uids are never reused: graphs that were rebuilt or freed age out
         const size_t n_max = (size_t) std::max(0, opt_graph_cache);
-        while (!graphs.empty() && (n_max == 0 || sess->cached_n_nodes + graph->n_nodes > n_max)) {
+        while (!graphs.empty() && (n_max == 0 || sess->cached_n_nodes + (size_t) graph->n_nodes > n_max)) {
             auto lru = std::min_element(graphs.begin(), graphs.end(),
                 [](const auto & a, const auto & b) { return a.second.last_use < b.second.last_use; });
-            sess->cached_n_nodes -= lru->second.nodes.size();
+            sess->cached_n_nodes -= (std::min)(sess->cached_n_nodes, lru->second.nodes.size());
             graphs.erase(lru);
         }
 
@@ -3280,7 +3307,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         if (graph->uid == 0) {
             auto old = graphs.find(0);
             if (old != graphs.end()) {
-                sess->cached_n_nodes -= old->second.nodes.size();
+                sess->cached_n_nodes -= (std::min)(sess->cached_n_nodes, old->second.nodes.size());
                 graphs.erase(old);
             }
         }
@@ -3323,19 +3350,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         sess->cached_n_nodes += nodes.size();
     }
     it->second.last_use = ++sess->cached_use_count;
-    if (!it->second.nodes.empty()) {
-        sess->graph_has_hmx = it->second.has_hmx;
-    }
+    const bool new_graph_has_hmx = !it->second.nodes.empty() ? it->second.has_hmx : sess->graph_has_hmx;
 
     // Single-token (or tiny-batch) graphs are DDR-bandwidth bound; larger batches are compute bound.
     // Graphs without weight matmuls (scheduler splits) keep the previous hint.
+    bool new_mem_bound   = sess->mem_bound;
+    bool new_cap_compute = sess->cap_compute;
     if (it->second.n_tokens > 0) {
-        sess->mem_bound = it->second.n_tokens <= opt_mem_bound_max_tokens;
-        if (sess->mem_bound) {
+        new_mem_bound = it->second.n_tokens <= opt_mem_bound_max_tokens;
+        if (new_mem_bound) {
             sess->prefill_tokens_acc = 0;
             sess->last_prefill_us    = 0;
             sess->last_prefill_ntok  = 0;
-            sess->cap_compute        = false;
+            new_cap_compute          = false;
         } else {
             const int64_t now_us = ggml_time_us();
             // Reset accumulated prefill count across separate prompts separated by an idle gap
@@ -3352,9 +3379,21 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             }
             sess->last_prefill_us   = now_us;
             sess->last_prefill_ntok = it->second.n_tokens;
-            sess->cap_compute       = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
+            new_cap_compute         = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
         }
     }
+
+    // Flush any queued ops from the previous phase before switching DCVS/HMX clock hints
+    if (!sess->op_batch->empty() &&
+        (new_mem_bound != sess->mem_bound ||
+         new_cap_compute != sess->cap_compute ||
+         new_graph_has_hmx != sess->graph_has_hmx)) {
+        sess->flush_async();
+    }
+
+    sess->graph_has_hmx = new_graph_has_hmx;
+    sess->mem_bound     = new_mem_bound;
+    sess->cap_compute   = new_cap_compute;
     ggml_hex_sync_host_uclamp(sess);
 
     // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
@@ -3680,7 +3719,7 @@ static ggml_backend_event_t ggml_backend_hexagon_device_event_new(ggml_backend_d
 }
 
 static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_event * hex_event) {
-    if (hex_event->seq == 0) {
+    if (!hex_event || hex_event->seq == 0 || !hex_event->sess || !hex_event->fence_slot) {
         return;
     }
 
@@ -3693,6 +3732,9 @@ static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
         hex_event->sess->flush_async();
     }
 
+    const int64_t t_wait_start = ggml_time_us();
+    const bool    low_power_wait = htp_power_mode_uses_block_wait(opt_power_mode);
+
     while (true) {
         if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0) {
             uint32_t status = fence[1].load(std::memory_order_acquire);
@@ -3702,7 +3744,26 @@ static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
             }
             break;
         }
-        std::this_thread::yield();
+        const uint32_t sess_err = hex_event->sess->last_error.load(std::memory_order_acquire);
+        if (sess_err > HTP_STATUS_OK) {
+            GGML_ABORT("ggml-hex: %s event-synchronize aborted : dsp-error %s\n",
+                       hex_event->sess->c_name(), status_to_str(sess_err));
+        }
+        const int64_t elapsed_us = ggml_time_us() - t_wait_start;
+        if (elapsed_us > 120 * 1000000LL) {
+            GGML_ABORT("ggml-hex: %s event-synchronize timed out after 120 s (seq 0x%x)\n",
+                       hex_event->sess->c_name(), hex_event->seq);
+        }
+        if (low_power_wait || elapsed_us >= 100) {
+#ifndef _WIN32
+            struct timespec req_ts { 0, 100000L }; // 100 us backoff avoids 100% CPU core spin power
+            nanosleep(&req_ts, nullptr);
+#else
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+#endif
+        } else {
+            std::this_thread::yield();
+        }
     }
 }
 
