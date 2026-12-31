@@ -697,13 +697,22 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     uint32_t hmx_min  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_min_corner);
     uint32_t hmx_max  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_max_corner);
     uint32_t hmx_tgt  = use_cap ? htp_prefill_cap_clocks.hmx  : (use_mb ? mbc->hmx  : pwr->hmx_target_corner);
-    uint32_t hmx_perf = pwr->hmx_perf_mode;
+    uint32_t hmx_perf = (use_mb && hmx_tgt == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
     uint8_t  prot_bus = use_cap ? htp_prefill_cap_clocks.protected_bus : (use_mb ? mbc->protected_bus : pwr->protected_bus);
     uint8_t  ddr_perf = use_cap ? htp_prefill_cap_clocks.ddr_perf      : (use_mb ? mbc->ddr_perf      : pwr->ddr_perf);
     uint8_t  hmx_gate = use_mb ? mbc->hmx_gate : 0;
     uint32_t bus_perf = HAP_DCVS_CLK_PERF_HIGH;
-    uint32_t core_perf = HAP_DCVS_CLK_PERF_HIGH;
+    const bool low_core_decode = use_mb &&
+                                 ctx->power_mode != HTP_POWER_MODE_BURST &&
+                                 ctx->power_mode != HTP_POWER_MODE_HIGH_PERFORMANCE;
+    uint32_t core_perf = low_core_decode ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
     uint8_t  sleep_dis = pwr->sleep_disable;
+    if (ctx->power_mode == HTP_POWER_MODE_LOW_POWER_SAVER || ctx->power_mode == HTP_POWER_MODE_CAPPED_LOW) {
+        sleep_dis = HAP_DCVS_LPM_ENABLE_ALL;
+    } else if (ctx->power_mode == HTP_POWER_MODE_POWER_SAVER || ctx->power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
+               ctx->power_mode == HTP_POWER_MODE_CAPPED || (ctx->power_mode == HTP_POWER_MODE_ADAPTIVE && use_mb)) {
+        sleep_dis = HAP_DCVS_LPM_LEVEL2;
+    }
 
     if (has_ovr) {
         const uint32_t ov_core  = HTP_CLK_OVR_CORE(clk_ovr);
@@ -1902,13 +1911,49 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
 #define DSPQUEUE_SPIN_COUNT        2000
+#define DSPQUEUE_IDLE_PEEK_USEC    50000
+
+// Scale inter-batch busy-spin, poll window, and idle power-down timeout by power mode
+// to eliminate active-clock polling burn in adaptive/capped/power-saver modes without hurting burst latency.
+static inline void htp_get_idle_tuning(uint32_t power_mode,
+                                       uint32_t * spin_max, uint32_t * poll_max,
+                                       uint32_t * poll_us,  uint32_t * peek_us) {
+    uint32_t spin = 64, poll = 10, pus = 200, pkus = 15000;
+    switch (power_mode) {
+        case HTP_POWER_MODE_BURST:
+        case HTP_POWER_MODE_BURST_PINNED:
+        case HTP_POWER_MODE_HIGH_PERFORMANCE:
+            spin = DSPQUEUE_SPIN_COUNT;
+            poll = DSPQUEUE_POLL_COUNT;
+            pus  = DSPQUEUE_POLL_TIMEOUT_USEC;
+            pkus = DSPQUEUE_IDLE_PEEK_USEC;
+            break;
+        case HTP_POWER_MODE_ADAPTIVE:
+        case HTP_POWER_MODE_BALANCED:
+        case HTP_POWER_MODE_LOW_BALANCED:
+        case HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE:
+            spin = 256;
+            poll = 20;
+            pus  = 150;
+            pkus = 25000;
+            break;
+        default:
+            break;
+    }
+    if (spin_max) *spin_max = spin;
+    if (poll_max) *poll_max = poll;
+    if (poll_us)  *poll_us  = pus;
+    if (peek_us)  *peek_us  = pkus;
+}
 
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
-    uint32_t poll_count = DSPQUEUE_POLL_COUNT;
-    uint32_t spin_count = DSPQUEUE_SPIN_COUNT;
+    uint32_t spin_max, poll_max, poll_us;
+    htp_get_idle_tuning(ctx->power_mode, &spin_max, &poll_max, &poll_us, NULL);
+    uint32_t poll_count = poll_max;
+    uint32_t spin_count = spin_max;
 
     vtcm_acquire(ctx);
 
@@ -1928,7 +1973,7 @@ static void process_ops(struct htp_context * ctx) {
                 continue;
             }
             if (--poll_count) {
-                qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
+                qurt_sleep(poll_us);
                 continue;
             }
             break;
@@ -1945,8 +1990,8 @@ static void process_ops(struct htp_context * ctx) {
         }
 
         // Reset spin and poll counts for valid requests
-        spin_count = DSPQUEUE_SPIN_COUNT;
-        poll_count = DSPQUEUE_POLL_COUNT;
+        spin_count = spin_max;
+        poll_count = poll_max;
 
         process_opbatch(ctx, &req, &dbuf);
     }
@@ -1975,8 +2020,10 @@ static void htp_main_thread(void * context) {
         uint32_t flags = 0;
         uint32_t num_buffers = 0;
         uint32_t message_length = 0;
+        uint32_t peek_us;
+        htp_get_idle_tuning(ctx->power_mode, NULL, NULL, NULL, &peek_us);
 
-        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
+        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, idle ? DSPQUEUE_IDLE_PEEK_USEC : peek_us);
         if (err == 0) {
             n_err = 0;
             if (idle) {

@@ -418,6 +418,7 @@ struct ggml_hexagon_session {
     bool                                       graph_has_hmx = true;
     int64_t                                    prefill_tokens_acc = 0;
     int64_t                                    last_prefill_us = 0;
+    int64_t                                    last_prefill_ntok = 0;
     uint64_t                                   ema_decode_us = 0;
     uint64_t                                   ema_prefill_us = 0;
     uint32_t                                   ema_decode_n_ops = 0;
@@ -2195,12 +2196,12 @@ static void ggml_hex_apply_host_uclamp(uint32_t util_min) {
 }
 #endif
 
-static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess) {
+static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess, bool waiting_dsp = false) {
 #if defined(__linux__) && defined(SYS_sched_setattr)
     int32_t target = 0;
     if (opt_host_uclamp < 0) {
-        // Phase-aware: boost host thread only on compute-bound prefill; release on decode to save CPU power
-        target = sess->mem_bound ? 0 : 512;
+        // Phase-aware: boost host thread only on active prefill submission; release during decode and long DSP waits
+        target = (sess->mem_bound || waiting_dsp) ? 0 : 512;
     } else if (opt_host_uclamp == 1) {
         target = 320;
     } else if (opt_host_uclamp > 1) {
@@ -2216,11 +2217,13 @@ static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess) {
     }
 #else
     GGML_UNUSED(sess);
+    GGML_UNUSED(waiting_dsp);
 #endif
 }
 
 void ggml_hexagon_session::flush_pending(bool all) {
-    ggml_hex_sync_host_uclamp(this);
+    const bool release_uclamp_on_wait = (!this->mem_bound && (this->ema_prefill_us == 0 || this->ema_prefill_us >= 10000));
+    ggml_hex_sync_host_uclamp(this, release_uclamp_on_wait);
     for (auto & sub : this->mdev.sessions) {
         sub->flush_pending(all);
         if (sub->last_error > HTP_STATUS_OK) {
@@ -3307,16 +3310,25 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         if (sess->mem_bound) {
             sess->prefill_tokens_acc = 0;
             sess->last_prefill_us    = 0;
+            sess->last_prefill_ntok  = 0;
             sess->cap_compute        = false;
         } else {
             const int64_t now_us = ggml_time_us();
             // Reset accumulated prefill count across separate prompts separated by an idle gap
             if (sess->last_prefill_us > 0 && (now_us - sess->last_prefill_us) > 500000LL) {
                 sess->prefill_tokens_acc = 0;
+                sess->last_prefill_ntok  = 0;
             }
-            sess->last_prefill_us     = now_us;
-            sess->prefill_tokens_acc += it->second.n_tokens;
-            sess->cap_compute         = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
+            // Do not double-count scheduler subgraph splits belonging to the same prompt evaluation pass
+            const bool same_split_pass = (sess->last_prefill_us > 0 &&
+                                          (now_us - sess->last_prefill_us) < 2000LL &&
+                                          sess->last_prefill_ntok == it->second.n_tokens);
+            if (!same_split_pass) {
+                sess->prefill_tokens_acc += it->second.n_tokens;
+            }
+            sess->last_prefill_us   = now_us;
+            sess->last_prefill_ntok = it->second.n_tokens;
+            sess->cap_compute       = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
         }
     }
     ggml_hex_sync_host_uclamp(sess);
@@ -4453,8 +4465,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_oppoll      = str_oppoll ? atoi(str_oppoll) : ((block_wait_mode || !htpdrv_has_read_noblock()) ? 0 : -1);
     opt_host_uclamp = str_uclamp ? atoi(str_uclamp) :
         (opt_power_mode == HTP_POWER_MODE_BURST_PINNED ? 1 :
-         (opt_power_mode == HTP_POWER_MODE_BURST || opt_power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE ||
-          opt_power_mode == HTP_POWER_MODE_ADAPTIVE ? -1 : 0));
+         (opt_power_mode == HTP_POWER_MODE_BURST || opt_power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE ? -1 : 0));
     opt_auto_cap_prefill = str_auto_cap ? atoi(str_auto_cap)              : opt_auto_cap_prefill;
     opt_decode_core = htp_vcorner_from_str(str_dec_core);
     opt_decode_bus  = htp_vcorner_from_str(str_dec_bus);
