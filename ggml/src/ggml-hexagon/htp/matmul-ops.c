@@ -370,7 +370,7 @@ static __attribute__((noinline)) void hvx_glu_swiglu_f16_inplace(
     const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
 
 #if __HVX_ARCH__ >= 81
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0u; i < nvec; ++i) {
         const HVX_Vector z   = vz[i];
         const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(z);
@@ -420,7 +420,7 @@ static __attribute__((noinline)) void hvx_glu_sigmoid_f16_inplace(
         HVX_Vector * restrict vg, const HVX_Vector * restrict vz, uint32_t nvec) {
     const HVX_Vector v_max_f16 = Q6_Vh_vsplat_R(0x7bff);
     const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0u; i < nvec; ++i) {
         const HVX_Vector sig = hvx_vec_fast_sigmoid_f16(vz[i]);
         const HVX_Vector raw = Q6_Vhf_vmpy_VhfVhf(sig, vg[i]);

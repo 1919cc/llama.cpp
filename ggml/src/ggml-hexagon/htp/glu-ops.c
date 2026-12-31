@@ -561,8 +561,8 @@ static __attribute__((noinline)) void hvx_geglu_f16_vec(HVX_Vector * restrict vd
     const HVX_Vector v_2c = hvx_vec_splat_f16((_Float16) (2.0f * GELU_COEF_A * SQRT_2_OVER_PI));
     const HVX_Vector v_2s = hvx_vec_splat_f16((_Float16) (2.0f * SQRT_2_OVER_PI));
 
-    // 0.5 * (1 + tanh(u)) = sigmoid(2 * u)
-    _Pragma("unroll(4)")
+    // 0.5 * (1 + tanh(u)) = sigmoid(2 * u); disable unroll so SWP pipelines without HVX spills
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0; i < nvec; i++) {
         HVX_Vector x = vsrc0[i];
         HVX_Vector g = vsrc1[i];
@@ -822,7 +822,7 @@ static __attribute__((noinline)) void hvx_swiglu_f16_vec(HVX_Vector * restrict v
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
 #if __HVX_ARCH__ >= 81
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0; i < nvec; i++) {
         HVX_Vector x   = vsrc0[i];
         HVX_Vector sig = hvx_vec_fast_sigmoid_f16(x);
@@ -926,7 +926,7 @@ static __attribute__((noinline)) void hvx_swiglu_oai_f16_vec(HVX_Vector * restri
     const HVX_Vector v_neg_limit = hvx_vec_splat_f16(-limit);
     const HVX_Vector v_one       = hvx_vec_splat_f16((_Float16) 1.0f);
 
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0; i < nvec; i++) {
         HVX_Vector x = Q6_Vhf_vmin_VhfVhf(v_limit, vsrc0[i]);
 #if __HVX_ARCH__ >= 85
@@ -1027,7 +1027,7 @@ static __attribute__((noinline)) void hvx_swiglu_clamp_f16_vec(HVX_Vector * rest
     const HVX_Vector v_limit     = hvx_vec_splat_f16(limit);
     const HVX_Vector v_neg_limit = hvx_vec_splat_f16(-limit);
 
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0; i < nvec; i++) {
         HVX_Vector x = Q6_Vhf_vmin_VhfVhf(v_limit, vsrc0[i]);
         HVX_Vector s = hvx_vec_fast_sigmoid_f16(x);
@@ -1175,7 +1175,7 @@ static __attribute__((noinline)) void hvx_sigglu_f16_vec(HVX_Vector * restrict v
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
 #if __HVX_ARCH__ >= 81
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0; i < nvec; i++) {
         HVX_Vector sig = hvx_vec_fast_sigmoid_f16(vsrc0[i]);
 #if __HVX_ARCH__ >= 85

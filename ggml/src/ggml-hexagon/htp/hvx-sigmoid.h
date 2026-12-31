@@ -825,7 +825,7 @@ static inline HVX_VectorPair hvx_vec_tanh_f16_pair(HVX_Vector x0, HVX_Vector x1)
                                                                          \
         uint32_t i = 0;                                                  \
                                                                          \
-        _Pragma("unroll(4)")                                             \
+        _Pragma("clang loop unroll(disable)")                            \
         for (; i < nvec; i++) {                                          \
              vdst[i] = hvx_vec_fast_sigmoid_f16(vsrc[i]);                \
         }                                                                \
