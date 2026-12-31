@@ -557,9 +557,14 @@ static inline uint8_t htp_mode_lpm_level(uint32_t power_mode, bool use_mb) {
     return htp_power_profiles[power_mode].sleep_disable;
 }
 
-static inline uint32_t htp_mode_core_perf(uint32_t power_mode, bool use_mb) {
+static inline uint32_t htp_mode_core_perf(uint32_t power_mode, bool use_mb, bool no_hmx) {
+    const bool low_power_no_hmx = no_hmx && (
+        power_mode == HTP_POWER_MODE_POWER_SAVER ||
+        power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
+        power_mode == HTP_POWER_MODE_CAPPED);
     const bool low_core =
         (use_mb && power_mode != HTP_POWER_MODE_BURST && power_mode != HTP_POWER_MODE_HIGH_PERFORMANCE) ||
+        low_power_no_hmx ||
         power_mode == HTP_POWER_MODE_LOW_POWER_SAVER ||
         power_mode == HTP_POWER_MODE_CAPPED_LOW;
     return low_core ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
@@ -574,11 +579,16 @@ static inline uint32_t htp_mode_bus_perf(uint32_t power_mode, bool use_mb) {
     return low_bus ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
 }
 
+static void power_down(struct htp_context * ctx);
+
 // Vote for the clocks of the power mode, and power on HVX and HMX
 static int power_up(struct htp_context * ctx, uint32_t power_mode) {
+    if (!ctx || power_mode >= HTP_POWER_MODE_COUNT) {
+        return AEE_EBADPARM;
+    }
     const struct htp_power_profile * pwr = &htp_power_profiles[power_mode];
     const uint8_t  sleep_dis = htp_mode_lpm_level(power_mode, false);
-    const uint32_t core_perf = htp_mode_core_perf(power_mode, false);
+    const uint32_t core_perf = htp_mode_core_perf(power_mode, false, false);
     const uint32_t bus_perf  = htp_mode_bus_perf(power_mode, false);
     const uint32_t hmx_perf  = (pwr->hmx_target_corner == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
 
@@ -614,13 +624,29 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
         return err;
     }
 
+    ctx->power_mode    = power_mode;
+    ctx->clk_valid     = true;
+    ctx->clk_core_min  = pwr->core_min_corner;
+    ctx->clk_core_max  = pwr->core_max_corner;
+    ctx->clk_core_tgt  = pwr->core_target_corner;
+    ctx->clk_bus_min   = pwr->bus_min_corner;
+    ctx->clk_bus_max   = pwr->bus_max_corner;
+    ctx->clk_bus_tgt   = pwr->bus_target_corner;
+    ctx->clk_bus_perf  = bus_perf;
+    ctx->clk_core_perf = core_perf;
+    ctx->clk_prot_bus  = pwr->protected_bus;
+    ctx->clk_ddr_perf  = pwr->ddr_perf;
+    ctx->clk_sleep_dis = sleep_dis;
+
     memset(&request, 0, sizeof(request));
     request.type         = HAP_power_set_HVX;
     request.hvx.power_up = TRUE;
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to power on HVX : 0x%08x", (unsigned) err);
+        power_down(ctx);
         return err;
     }
+    ctx->hvx_powered = true;
 
     memset(&request, 0, sizeof(request));
 #if __HVX_ARCH__ >= 75
@@ -638,28 +664,15 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
 #endif
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to power on HMX : 0x%08x", (unsigned) err);
+        power_down(ctx);
         return err;
     }
 
-    ctx->power_mode    = power_mode;
-    ctx->hvx_powered   = true;
     ctx->hmx_powered   = true;
-    ctx->clk_valid     = true;
-    ctx->clk_core_min  = pwr->core_min_corner;
-    ctx->clk_core_max  = pwr->core_max_corner;
-    ctx->clk_core_tgt  = pwr->core_target_corner;
-    ctx->clk_bus_min   = pwr->bus_min_corner;
-    ctx->clk_bus_max   = pwr->bus_max_corner;
-    ctx->clk_bus_tgt   = pwr->bus_target_corner;
     ctx->clk_hmx_min   = pwr->hmx_min_corner;
     ctx->clk_hmx_max   = pwr->hmx_max_corner;
     ctx->clk_hmx_tgt   = pwr->hmx_target_corner;
     ctx->clk_hmx_perf  = hmx_perf;
-    ctx->clk_bus_perf  = bus_perf;
-    ctx->clk_core_perf = core_perf;
-    ctx->clk_prot_bus  = pwr->protected_bus;
-    ctx->clk_ddr_perf  = pwr->ddr_perf;
-    ctx->clk_sleep_dis = sleep_dis;
     return AEE_SUCCESS;
 }
 
@@ -759,6 +772,9 @@ static int power_wake_hvx(struct htp_context * ctx) {
 }
 
 static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint32_t clk_ovr) {
+    if (!ctx || ctx->power_mode >= HTP_POWER_MODE_COUNT) {
+        return;
+    }
     const struct htp_power_profile * pwr = &htp_power_profiles[ctx->power_mode];
     const struct htp_clocks        * mbc = &htp_mem_bound_clocks[ctx->power_mode];
 
@@ -795,9 +811,13 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     const bool balanced_mode =
         ctx->power_mode == HTP_POWER_MODE_LOW_BALANCED ||
         ctx->power_mode == HTP_POWER_MODE_BALANCED;
-    uint8_t  hmx_gate = (use_mb || (no_hmx && (low_power_mode || balanced_mode))) ? mbc->hmx_gate : 0;
+    const bool gate_no_hmx = no_hmx &&
+                             (low_power_mode || balanced_mode ||
+                              ctx->power_mode == HTP_POWER_MODE_ADAPTIVE ||
+                              ctx->power_mode == HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE);
+    uint8_t  hmx_gate  = (use_mb || gate_no_hmx) ? mbc->hmx_gate : 0;
     uint32_t bus_perf  = htp_mode_bus_perf(ctx->power_mode, use_mb);
-    uint32_t core_perf = htp_mode_core_perf(ctx->power_mode, use_mb);
+    uint32_t core_perf = htp_mode_core_perf(ctx->power_mode, use_mb, no_hmx);
     uint8_t  sleep_dis = htp_mode_lpm_level(ctx->power_mode, use_mb);
 
     if (has_ovr) {
@@ -1071,6 +1091,12 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     offset                  = offset_dma_proxy + size_dma_proxy;
 
     size_t footprint = hex_align_up(offset, 128);
+    if (size_wq == 0 || size_dma == 0 || size_dma_proxy == 0 || (n_hmx && size_hmx == 0) ||
+        footprint < offset || footprint > (64u * 1024u * 1024u)) {
+        FARF(ERROR, "Invalid unified context layout footprint %zu\n", footprint);
+        dspqueue_close(dsp_queue);
+        return AEE_EBADPARM;
+    }
 
     void * block = memalign(4096, footprint);
     if (!block) {
