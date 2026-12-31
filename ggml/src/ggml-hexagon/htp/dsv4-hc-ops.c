@@ -434,7 +434,8 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
     }                                                                                   \
 }
 
-#define DSV4_HC_PRE_GATED_EVAL_F16(xb, gb, row_stride, scale_qf, acc0, acc1)                            \
+// Keep partial sums in IEEE Vsf across _sg23 and apply scalar scale after so no Vqf32 register can spill across sigmoid
+#define DSV4_HC_PRE_GATED_EVAL_F16(xb, gb, row_stride, scale_f, acc0, acc1)                             \
     do {                                                                                                \
         const uint8_t * _xb = (xb);                                                                     \
         const uint8_t * _gb = (gb);                                                                     \
@@ -443,8 +444,8 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
         const HVX_VectorPair _p0 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) _xb, Q6_V_lo_W(_sg01));  \
         const HVX_VectorPair _p1 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (_xb + (row_stride)),     \
                                                         Q6_V_hi_W(_sg01));                              \
-        HVX_Vector _a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(_p0), Q6_V_lo_W(_p1));                      \
-        HVX_Vector _a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(_p0), Q6_V_hi_W(_p1));                      \
+        const HVX_Vector _a0_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(_p0), Q6_V_lo_W(_p1))); \
+        const HVX_Vector _a1_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(_p0), Q6_V_hi_W(_p1))); \
         const HVX_VectorPair _sg23 = hvx_vec_fast_sigmoid_f16_pair(                                     \
             *(const HVX_Vector *) (_gb + 2 * (row_stride)),                                             \
             *(const HVX_Vector *) (_gb + 3 * (row_stride)));                                            \
@@ -452,10 +453,11 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
                                                         Q6_V_lo_W(_sg23));                              \
         const HVX_VectorPair _p3 = Q6_Wqf32_vmpy_VhfVhf(*(const HVX_Vector *) (_xb + 3 * (row_stride)), \
                                                         Q6_V_hi_W(_sg23));                              \
-        _a0  = Q6_Vqf32_vadd_Vqf32Vqf32(_a0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(_p2), Q6_V_lo_W(_p3))); \
-        _a1  = Q6_Vqf32_vadd_Vqf32Vqf32(_a1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(_p2), Q6_V_hi_W(_p3))); \
-        acc0 = Q6_Vqf32_vmpy_Vqf32Vqf32(_a0, scale_qf);                                                 \
-        acc1 = Q6_Vqf32_vmpy_Vqf32Vqf32(_a1, scale_qf);                                                 \
+        HVX_Vector _a0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(_p2), Q6_V_lo_W(_p3)), _a0_sf); \
+        HVX_Vector _a1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(_p2), Q6_V_hi_W(_p3)), _a1_sf); \
+        const HVX_Vector _sv = hvx_vec_splat_f32(scale_f);                                              \
+        acc0 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(_a0), _sv);                                     \
+        acc1 = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(_a1), _sv);                                     \
     } while (0)
 
 #define DEFINE_DSV4_HC_PRE_GATED_F16_BLOCK(SUFFIX, TDST, D_CB)                                          \
@@ -465,14 +467,14 @@ static __attribute__((noinline)) void dsv4_hc_pre_gated_block_##SUFFIX(         
         const uint8_t * x_spad,                                                                         \
         const uint8_t * g_spad,                                                                         \
         uint8_t * d_spad) {                                                                             \
-    const uint32_t   row_stride = dctx->dma_row_stride;                                                 \
-    const HVX_Vector scale_qf   = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(dctx->scale), Q6_V_vzero());   \
-    const uint32_t   count      = block->count;                                                         \
+    const uint32_t row_stride = dctx->dma_row_stride;                                                   \
+    const float    scale_f    = dctx->scale;                                                            \
+    const uint32_t count      = block->count;                                                           \
     _Pragma("clang loop unroll(disable)")                                                               \
     for (uint32_t c = 0; c < count; c += 2) {                                                           \
         HVX_Vector acc0, acc1;                                                                          \
         DSV4_HC_PRE_GATED_EVAL_F16(x_spad + c * 64, g_spad + c * 64, row_stride,                        \
-                                   scale_qf, acc0, acc1);                                               \
+                                   scale_f, acc0, acc1);                                                \
         DSV4_HC_STORE2_TAIL_QF32_##TDST(d_spad + c * (D_CB), acc0, acc1, c + 1 < count);                \
     }                                                                                                   \
 }
@@ -1231,8 +1233,9 @@ struct dsv4_hc_comb_pipe_state {
 
 // 1/v with v and result in qf32; only the seed needs sf.
 // Newton step r = r*(2 + (-v)*r) uses only qf32 ops present on all arches.
-static inline HVX_Vector dsv4_hc_comb_inverse_qf32(HVX_Vector v, HVX_Vector two) {
+static inline HVX_Vector dsv4_hc_comb_inverse_qf32(HVX_Vector v) {
     const HVX_Vector zero = Q6_V_vzero();
+    const HVX_Vector two  = Q6_V_vsplat_R(0x40000000);
     const HVX_Vector v_sf = Q6_Vsf_equals_Vqf32(v);
     const HVX_Vector nv   = Q6_Vqf32_vsub_VsfVsf(zero, v_sf);
 
@@ -1248,12 +1251,12 @@ static inline HVX_Vector dsv4_hc_comb_inverse_qf32(HVX_Vector v, HVX_Vector two)
 }
 
 // Lane per token. c[idst + 4*isrc] holds one comb entry for 32 tokens, in qf32.
-static inline void dsv4_hc_comb_norm_rows_hvx(HVX_Vector c[16], HVX_Vector eps_v, HVX_Vector two) {
+static inline void dsv4_hc_comb_norm_rows_hvx(HVX_Vector c[16], float eps) {
     #pragma unroll
     for (int isrc = 0; isrc < 4; ++isrc) {
         HVX_Vector * r = c + 4*isrc;
-        const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(r[0], eps_v), Q6_Vqf32_vadd_Vqf32Vqf32(r[1], r[2]));
-        const HVX_Vector inv = dsv4_hc_comb_inverse_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(sum, r[3]), two);
+        const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(r[0], hvx_vec_splat_f32(eps)), Q6_Vqf32_vadd_Vqf32Vqf32(r[1], r[2]));
+        const HVX_Vector inv = dsv4_hc_comb_inverse_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(sum, r[3]));
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             r[j] = Q6_Vqf32_vmpy_Vqf32Vqf32(r[j], inv);
@@ -1261,11 +1264,11 @@ static inline void dsv4_hc_comb_norm_rows_hvx(HVX_Vector c[16], HVX_Vector eps_v
     }
 }
 
-static inline void dsv4_hc_comb_norm_cols_hvx(HVX_Vector c[16], HVX_Vector eps_v, HVX_Vector two) {
+static inline void dsv4_hc_comb_norm_cols_hvx(HVX_Vector c[16], float eps) {
     #pragma unroll
     for (int idst = 0; idst < 4; ++idst) {
-        const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(c[idst], eps_v), Q6_Vqf32_vadd_Vqf32Vqf32(c[idst + 4], c[idst + 8]));
-        const HVX_Vector inv = dsv4_hc_comb_inverse_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(sum, c[idst + 12]), two);
+        const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(c[idst], hvx_vec_splat_f32(eps)), Q6_Vqf32_vadd_Vqf32Vqf32(c[idst + 4], c[idst + 8]));
+        const HVX_Vector inv = dsv4_hc_comb_inverse_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(sum, c[idst + 12]));
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             c[idst + 4*j] = Q6_Vqf32_vmpy_Vqf32Vqf32(c[idst + 4*j], inv);
@@ -1314,19 +1317,16 @@ static __attribute__((noinline)) void dsv4_hc_comb_softmax_hvx(HVX_Vector * w, c
 
 // in place on w[16]: qf32 in, sf out
 static __attribute__((noinline)) void dsv4_hc_comb_sinkhorn_hvx(HVX_Vector * w, float eps, int32_t n_iter) {
-    const HVX_Vector eps_v = hvx_vec_splat_f32(eps);
-    const HVX_Vector two   = hvx_vec_splat_f32(2.0f);
-
     HVX_Vector c[16];
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         c[i] = w[i];
     }
 
-    dsv4_hc_comb_norm_cols_hvx(c, eps_v, two);
+    dsv4_hc_comb_norm_cols_hvx(c, eps);
     for (int32_t it = 1; it < n_iter; ++it) {
-        dsv4_hc_comb_norm_rows_hvx(c, eps_v, two);
-        dsv4_hc_comb_norm_cols_hvx(c, eps_v, two);
+        dsv4_hc_comb_norm_rows_hvx(c, eps);
+        dsv4_hc_comb_norm_cols_hvx(c, eps);
     }
 
     #pragma unroll

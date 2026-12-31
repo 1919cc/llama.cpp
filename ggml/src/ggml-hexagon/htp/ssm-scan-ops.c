@@ -437,6 +437,38 @@ static inline void ssm_scan_decode_push_inputs(
     dma_queue_push(dma_q, dma_make_data(A_spad, A_in), a_bytes, a_bytes, a_bytes, 1);
 }
 
+// Outlined per-unit 4-row decode loop: isolates Vqf32 accumulators from softplus/exp/DMA live ranges
+// with a single call per unit instead of per 4-row step (0 caller-save spills, 0 Vqf32 spills).
+static __attribute__((noinline)) uint32_t ssm_scan_decode_fast4_rows(
+    const float * state_in,
+    float * state_out,
+    size_t state_stride_elems,
+    const float * restrict B_work,
+    const float * restrict C_work,
+    const float * restrict x_work,
+    float dt_softplus,
+    float dA_scalar,
+    uint32_t d_state,
+    uint32_t nrows,
+    float * restrict y_work
+) {
+    const HVX_Vector vdt = hvx_vec_splat_f32(dt_softplus);
+    const HVX_Vector vdA = hvx_vec_splat_f32(dA_scalar);
+    HVX_Vector       vx  = Q6_V_vzero();
+    uint32_t         row = 0;
+    for (; row + 4 <= nrows; row += 4) {
+        if ((row & (VLEN_FP32 - 1)) == 0) {
+            vx = hvx_vec_mul_f32_f32(hvx_vmem(x_work + row), vdt);
+        }
+        ssm_scan_step4(state_in + (size_t) row * state_stride_elems,
+                       state_out + (size_t) row * state_stride_elems, state_stride_elems,
+                       B_work, C_work, vdA,
+                       Q6_V_vror_VR(vx, (row & (VLEN_FP32 - 1)) * sizeof(float)),
+                       d_state, y_work + row);
+    }
+    return row;
+}
+
 static void ssm_scan_thread_f32_decode(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_ssm_scan_context *             scctx      = (struct htp_ssm_scan_context *) data;
     struct htp_ops_context *                  octx       = scctx->octx;
@@ -492,29 +524,22 @@ static void ssm_scan_thread_f32_decode(const htp_thread_t * th, unsigned int nth
             ? hvx_vec_get_f32(hvx_vec_exp_f32(hvx_vec_mul_f32_f32(vdt_sp, hvx_vmem(A_work))))
             : 0.0f;
 
-        uint32_t         row = 0;
-        const HVX_Vector vdt = hvx_vec_splat_f32(dt_softplus);
+        uint32_t row = 0;
         if (kparams->fast_step4) {
-            const HVX_Vector vdA = hvx_vec_splat_f32(dA_scalar);
-            HVX_Vector       vx  = Q6_V_vzero();
-            for (; row + 4 <= unit.nrows; row += 4) {
-                if ((row & (VLEN_FP32 - 1)) == 0) {
-                    vx = hvx_vec_mul_f32_f32(hvx_vmem(x_work + row), vdt);
-                }
-                ssm_scan_step4(state_in + (size_t) row * state_stride_elems,
-                               state_out + (size_t) row * state_stride_elems, state_stride_elems,
-                               B_work, C_work, vdA,
-                               Q6_V_vror_VR(vx, (row & (VLEN_FP32 - 1)) * sizeof(float)),
-                               kparams->d_state, y_work + row);
-            }
+            row = ssm_scan_decode_fast4_rows(state_in, state_out, state_stride_elems,
+                                             B_work, C_work, x_work,
+                                             dt_softplus, dA_scalar, kparams->d_state, unit.nrows, y_work);
         }
-        for (; row < unit.nrows; ++row) {
-            const HVX_Vector vx  = hvx_vec_mul_f32_f32(hvx_vmem(x_work + (row & ~(VLEN_FP32 - 1))), vdt);
-            const HVX_Vector vx0 = hvx_vec_repl_f32(Q6_V_vror_VR(vx, (row & (VLEN_FP32 - 1)) * sizeof(float)));
-            ssm_scan_step1(state_in + (size_t) row * state_stride_elems,
-                           state_out + (size_t) row * state_stride_elems,
-                           B_work, C_work, A_work, kparams->n_a, dt_softplus, dA_scalar,
-                           vx0, kparams->d_state, y_work + row);
+        if (row < unit.nrows) {
+            const HVX_Vector vdt = hvx_vec_splat_f32(dt_softplus);
+            for (; row < unit.nrows; ++row) {
+                const HVX_Vector vx  = hvx_vec_mul_f32_f32(hvx_vmem(x_work + (row & ~(VLEN_FP32 - 1))), vdt);
+                const HVX_Vector vx0 = hvx_vec_repl_f32(Q6_V_vror_VR(vx, (row & (VLEN_FP32 - 1)) * sizeof(float)));
+                ssm_scan_step1(state_in + (size_t) row * state_stride_elems,
+                               state_out + (size_t) row * state_stride_elems,
+                               B_work, C_work, A_work, kparams->n_a, dt_softplus, dA_scalar,
+                               vx0, kparams->d_state, y_work + row);
+            }
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) unit_index);
 
