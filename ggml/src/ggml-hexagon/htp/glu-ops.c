@@ -524,6 +524,28 @@ static __attribute__((noinline)) void hvx_geglu_quick_f32_aa(uint8_t * restrict 
     }
 }
 
+static __attribute__((noinline)) void hvx_geglu_erf_f32_vec(HVX_Vector * restrict vdst,
+                                                            const HVX_Vector * restrict vsrc0,
+                                                            const HVX_Vector * restrict vsrc1,
+                                                            uint32_t nvec) {
+    _Pragma("unroll(4)")
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector x = vsrc0[i];
+        HVX_Vector g = vsrc1[i];
+        vdst[i] = hvx_vec_mul_f32_f32(hvx_vec_gelu_erf_f32(x), g);
+    }
+}
+
+static __attribute__((noinline)) void hvx_geglu_erf_f32_tail(HVX_Vector * restrict vdst,
+                                                             const HVX_Vector * restrict vsrc0,
+                                                             const HVX_Vector * restrict vsrc1,
+                                                             uint32_t nloe) {
+    HVX_Vector x = vsrc0[0];
+    HVX_Vector g = vsrc1[0];
+    HVX_Vector result = hvx_vec_mul_f32_f32(hvx_vec_gelu_erf_f32(x), g);
+    hvx_vec_store_a((void *) vdst, nloe * sizeof(float), result);
+}
+
 static inline void hvx_geglu_erf_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
     assert((unsigned long) dst  % 128 == 0);
     assert((unsigned long) src0 % 128 == 0);
@@ -537,20 +559,12 @@ static inline void hvx_geglu_erf_f32_aa(uint8_t * restrict dst, const uint8_t * 
     const uint32_t nvec = n / epv;
     const uint32_t nloe = n % epv;
 
-    uint32_t i = 0;
-
-    _Pragma("unroll(4)")
-    for (; i < nvec; i++) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-        vdst[i] = hvx_vec_mul_f32_f32(hvx_vec_gelu_erf_f32(x), g);
+    if (nvec) {
+        hvx_geglu_erf_f32_vec(vdst, vsrc0, vsrc1, nvec);
     }
 
     if (nloe) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-        HVX_Vector result = hvx_vec_mul_f32_f32(hvx_vec_gelu_erf_f32(x), g);
-        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), result);
+        hvx_geglu_erf_f32_tail(&vdst[nvec], &vsrc0[nvec], &vsrc1[nvec], nloe);
     }
 }
 
@@ -668,6 +682,11 @@ static void geglu_erf_f32(const float * restrict src0,
                           const uint32_t num_rows,
                           const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
+
+    if ((size_t) nc * sizeof(float) == src0_row_size_aligned) {
+        hvx_geglu_erf_f32_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, num_rows * (uint32_t) nc);
+        return;
+    }
 
     for (uint32_t ib = 0; ib < num_rows; ib++) {
         const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
