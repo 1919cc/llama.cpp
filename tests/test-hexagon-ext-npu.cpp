@@ -2651,6 +2651,100 @@ static int test_pcie_link_speed_width_mj_governor_and_aer_degrade() {
     return 0;
 }
 
+// Suite 41: Orion hardware-up thermal/battery capacity broker & 4-tier priority preemption + eNPU AER failover
+static int test_orion_thermal_capacity_broker_and_priority_preemption() {
+    constexpr uint64_t MiB = 1024ULL * 1024ULL;
+    // Over-requesting SoC cap must clamp strictly to 3.60 GiB
+    htp_ext_thermal_capacity_broker broker(8192ULL * MiB);
+
+    // 1. Quiet screen (3.3 W sustained - 1.1 W rest = 2.2 W headroom, cool 34 C, 85% battery)
+    htp_ext_capacity_telemetry tel;
+    tel.chassis_sustained_w   = 3.3;
+    tel.rest_of_device_w      = 1.1;
+    tel.skin_temp_c           = 34.0;
+    tel.skin_limit_c          = 42.0;
+    tel.battery_soc_pct       = 85.0;
+    tel.is_charging           = false;
+    tel.enpu_online           = true;
+    tel.enpu_power_budget_w   = 6.0;
+    tel.enpu_vram_total_bytes = 8192ULL * MiB;
+    const auto s0 = broker.update_telemetry(tel);
+    CHECK(s0.valid && std::fabs(s0.soc_headroom_w - 2.2) < 1e-6 && s0.allow_tier3_async);
+    CHECK(s0.soc_vmem_free_bytes == htp_ext_thermal_capacity_broker::SOC_VMEM_HARD_CAP_BYTES);
+
+    // 2. Admit TIER0 Voice (0.35 W, 1.35 GiB SoC), TIER2 Local LLM (0.8..1.8 W, 1.10 GiB SoC), TIER3 Async (0.5..1.0 W, 1.0 GiB SoC)
+    htp_ext_workload_req w_voice{ 1, HTP_EXT_TIER0_REALTIME_VOICE,     0.35, 0.35, 1380 * MiB, false, true,  1.0,  12.0 };
+    htp_ext_workload_req w_llm  { 2, HTP_EXT_TIER2_LOCAL_LLM,          0.80, 1.80, 1100 * MiB, false, true, 34.0,  65.0 };
+    htp_ext_workload_req w_async{ 3, HTP_EXT_TIER3_ASYNC_BACKGROUND,   0.45, 0.90,  900 * MiB, false, true, 24.0, 109.0 };
+    htp_ext_workload_req w_enpu { 4, HTP_EXT_TIER2_LOCAL_LLM,          1.20, 3.00, 4800 * MiB, true,  false, 25.0, 110.0 };
+
+    const auto g_v = broker.submit_workload(w_voice);
+    CHECK(g_v.admitted && g_v.device == HTP_EXT_LEASE_SOC && g_v.vmem_cap_ok);
+    const auto g_l = broker.submit_workload(w_llm);
+    CHECK(g_l.admitted && g_l.device == HTP_EXT_LEASE_SOC && g_l.granted_power_w <= 1.85 && g_l.vmem_cap_ok);
+    // Async background requires 0.45 W, while remaining SoC power is only 0.05 W -> rejected cleanly without touching TIER0/TIER2
+    const auto g_a_rej = broker.submit_workload(w_async);
+    CHECK(!g_a_rej.admitted && broker.is_active(1) && broker.is_active(2));
+    // Large 4.8 GiB model routes cleanly to discrete 8 GiB eNPU
+    const auto g_e = broker.submit_workload(w_enpu);
+    CHECK(g_e.admitted && g_e.device == HTP_EXT_LEASE_ENPU && g_e.granted_power_w >= 2.9);
+
+    // 3. Admit TIER1 Interactive Router (0.50 W, 350 MiB SoC) -> paces down TIER2 LLM cleanly without evicting TIER0
+    htp_ext_workload_req w_router{ 5, HTP_EXT_TIER1_INTERACTIVE_ROUTER, 0.45, 0.60, 350 * MiB, false, true, 48.0, 42.0 };
+    const auto g_r = broker.submit_workload(w_router);
+    CHECK(g_r.admitted && g_r.device == HTP_EXT_LEASE_SOC && g_r.vmem_cap_ok);
+    CHECK(broker.is_active(1) && broker.is_active(5) && broker.is_active(2));
+    CHECK(broker.workload_granted_power_w(2) < 1.80); // TIER2 paced down to accommodate TIER1
+
+    // 4. Thermal ramp to Orion 42.2 C hard skin limit + busy device (2.5 W rest) -> preempts TIER2 & TIER1, protects TIER0 Voice 100%!
+    tel.rest_of_device_w = 2.5;
+    tel.skin_temp_c      = 42.2;
+    const auto s_hot = broker.update_telemetry(tel);
+    CHECK(s_hot.valid && !s_hot.allow_tier3_async);
+    CHECK(broker.is_active(1));      // TIER0 Voice preserved!
+    CHECK(!broker.is_active(2));     // TIER2 LLM preempted under 42 C skin ceiling
+    CHECK(broker.stats().tier0_preemptions == 0u);
+    CHECK(broker.stats().n_preemptions >= 1u);
+
+    // 5. PCIe AER eNPU offline: eNPU-only 4.8 GiB workload preempted cleanly, while fallback-eligible eNPU model fails over to SoC
+    tel.rest_of_device_w = 0.0; // screen-off 3.3 W headroom, cool 34 C
+    tel.skin_temp_c      = 34.0;
+    CHECK(broker.update_telemetry(tel).valid);
+    htp_ext_workload_req w_enpu_fb{ 6, HTP_EXT_TIER2_LOCAL_LLM, 0.80, 1.40, 1000 * MiB, true, true, 30.0, 90.0 };
+    const auto g_fb = broker.submit_workload(w_enpu_fb);
+    CHECK(g_fb.admitted && g_fb.device == HTP_EXT_LEASE_ENPU);
+    tel.enpu_online = false;
+    const auto s_aer = broker.update_telemetry(tel);
+    CHECK(s_aer.valid && s_aer.enpu_headroom_w == 0.0);
+    CHECK(!broker.is_active(4)); // 4.8 GiB eNPU-only model preempted
+    CHECK(broker.is_active(6) && broker.workload_device(6) == HTP_EXT_LEASE_SOC); // fallback model migrated to SoC!
+    CHECK(broker.is_active(1) && broker.stats().tier0_preemptions == 0u);
+    CHECK(broker.stats().n_enpu_failovers >= 1u);
+    CHECK(broker.stats().peak_soc_vmem_bytes <= htp_ext_thermal_capacity_broker::SOC_VMEM_HARD_CAP_BYTES);
+
+    // 6. Fail-closed invalid telemetry (NaN skin temp, >100% battery) must not mutate active leases
+    const auto snap_before = broker.snapshot();
+    htp_ext_capacity_telemetry bad_tel = tel;
+    bad_tel.skin_temp_c = std::nan("");
+    CHECK(!broker.update_telemetry(bad_tel).valid);
+    bad_tel = tel;
+    bad_tel.battery_soc_pct = 150.0;
+    CHECK(!broker.update_telemetry(bad_tel).valid);
+    CHECK(broker.stats().n_invalid_telemetry == 2u);
+    CHECK(broker.snapshot().active_workloads == snap_before.active_workloads);
+
+    // 7. Clean release + charging enables TIER3 async background job even at 15% battery
+    CHECK(broker.release_workload(6));
+    tel.battery_soc_pct = 15.0;
+    tel.is_charging     = true;
+    const auto s_chg = broker.update_telemetry(tel);
+    CHECK(s_chg.valid && s_chg.allow_tier3_async);
+    const auto g_a_ok = broker.submit_workload(w_async);
+    CHECK(g_a_ok.admitted && g_a_ok.device == HTP_EXT_LEASE_SOC);
+
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2692,6 +2786,7 @@ int main() {
     if (test_multimodel_voice_llm_resident_mgr_and_failover() != 0) return 1;
     if (test_spec_disagg_soc_draft_enpu_verify_controller() != 0) return 1;
     if (test_pcie_link_speed_width_mj_governor_and_aer_degrade() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 40 SUITES PASSED\n");
+    if (test_orion_thermal_capacity_broker_and_priority_preemption() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 41 SUITES PASSED\n");
     return 0;
 }

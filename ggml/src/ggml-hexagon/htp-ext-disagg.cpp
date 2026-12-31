@@ -1652,3 +1652,331 @@ htp_ext_pcie_link_step_res htp_ext_pcie_link_mj_governor::step(const htp_ext_pci
     res.energy_saved_pct         = (base_mj > 0.0) ? (100.0 * (base_mj - link_mj) / base_mj) : 0.0;
     return res;
 }
+
+// ============================================================================
+// Orion hardware-up thermal/battery capacity broker & 4-tier priority preemption
+// ============================================================================
+
+htp_ext_thermal_capacity_broker::htp_ext_thermal_capacity_broker(uint64_t soc_vmem_cap_bytes)
+    : soc_vmem_cap_bytes_(std::min<uint64_t>(soc_vmem_cap_bytes, SOC_VMEM_HARD_CAP_BYTES)) {
+    if (soc_vmem_cap_bytes_ == 0) {
+        soc_vmem_cap_bytes_ = SOC_VMEM_HARD_CAP_BYTES;
+    }
+}
+
+void htp_ext_thermal_capacity_broker::reset() {
+    tel_            = htp_ext_capacity_telemetry{};
+    leases_.clear();
+    next_seq_       = 1;
+    last_preempted_ = 0;
+    stats_          = htp_ext_capacity_broker_stats{};
+}
+
+double htp_ext_thermal_capacity_broker::compute_soc_budget_w(const htp_ext_capacity_telemetry & tel, double & pacing_scale) const {
+    const double raw_headroom = std::max(0.35, tel.chassis_sustained_w - tel.rest_of_device_w);
+    const double soft_start   = tel.skin_limit_c - 3.0;
+    double thermal_scale = 1.0;
+    if (tel.skin_temp_c >= tel.skin_limit_c) {
+        thermal_scale = 0.25;
+    } else if (tel.skin_temp_c > soft_start) {
+        const double frac = (tel.skin_temp_c - soft_start) / 3.0;
+        thermal_scale = 1.0 - 0.75 * frac;
+    }
+    double batt_scale = 1.0;
+    if (!tel.is_charging && tel.battery_soc_pct < 20.0) {
+        batt_scale = (tel.battery_soc_pct < 10.0) ? 0.50 : 0.75;
+    }
+    pacing_scale = std::min(thermal_scale, batt_scale);
+    return std::max(0.35, raw_headroom * pacing_scale);
+}
+
+bool htp_ext_thermal_capacity_broker::tier3_allowed(const htp_ext_capacity_telemetry & tel, double soc_budget_w) const {
+    if (tel.skin_temp_c >= tel.skin_limit_c - 2.0) {
+        return false;
+    }
+    if (tel.is_charging) {
+        return soc_budget_w >= 0.5;
+    }
+    return tel.battery_soc_pct >= 30.0 && tel.skin_temp_c <= tel.skin_limit_c - 4.0 && soc_budget_w >= 0.8;
+}
+
+uint64_t htp_ext_thermal_capacity_broker::used_soc_vmem() const {
+    uint64_t sum = 0;
+    for (const auto & l : leases_) {
+        if (l.device == HTP_EXT_LEASE_SOC) sum += l.req.vmem_bytes;
+    }
+    return sum;
+}
+
+uint64_t htp_ext_thermal_capacity_broker::used_enpu_vram() const {
+    uint64_t sum = 0;
+    for (const auto & l : leases_) {
+        if (l.device == HTP_EXT_LEASE_ENPU) sum += l.req.vmem_bytes;
+    }
+    return sum;
+}
+
+double htp_ext_thermal_capacity_broker::used_soc_power() const {
+    double sum = 0.0;
+    for (const auto & l : leases_) {
+        if (l.device == HTP_EXT_LEASE_SOC) sum += l.granted_power_w;
+    }
+    return sum;
+}
+
+double htp_ext_thermal_capacity_broker::used_enpu_power() const {
+    double sum = 0.0;
+    for (const auto & l : leases_) {
+        if (l.device == HTP_EXT_LEASE_ENPU) sum += l.granted_power_w;
+    }
+    return sum;
+}
+
+htp_ext_capacity_snapshot htp_ext_thermal_capacity_broker::snapshot() const {
+    htp_ext_capacity_snapshot snap{};
+    double pacing = 1.0;
+    const double soc_budget  = compute_soc_budget_w(tel_, pacing);
+    const double soc_used_w  = used_soc_power();
+    const double enpu_budget = tel_.enpu_online ? tel_.enpu_power_budget_w : 0.0;
+    const double enpu_used_w = used_enpu_power();
+    const uint64_t soc_used_m  = used_soc_vmem();
+    const uint64_t enpu_used_m = used_enpu_vram();
+
+    snap.valid                = true;
+    snap.soc_headroom_w       = std::max(0.0, soc_budget - soc_used_w);
+    snap.soc_allocated_w      = soc_used_w;
+    snap.enpu_headroom_w      = std::max(0.0, enpu_budget - enpu_used_w);
+    snap.enpu_allocated_w     = enpu_used_w;
+    snap.soc_vmem_free_bytes  = (soc_used_m <= soc_vmem_cap_bytes_) ? (soc_vmem_cap_bytes_ - soc_used_m) : 0u;
+    snap.enpu_vram_free_bytes = (tel_.enpu_online && enpu_used_m <= tel_.enpu_vram_total_bytes)
+                              ? (tel_.enpu_vram_total_bytes - enpu_used_m) : 0u;
+    snap.pacing_scale         = pacing;
+    snap.allow_tier3_async    = tier3_allowed(tel_, soc_budget);
+    snap.active_workloads     = (uint32_t) leases_.size();
+    snap.preempted_workloads  = last_preempted_;
+    return snap;
+}
+
+void htp_ext_thermal_capacity_broker::rebalance_leases() {
+    double pacing = 1.0;
+    const double soc_budget  = compute_soc_budget_w(tel_, pacing);
+    const double enpu_budget = tel_.enpu_online ? tel_.enpu_power_budget_w : 0.0;
+    const bool allow_t3      = tier3_allowed(tel_, soc_budget);
+
+    // Sort strictly by priority tier (TIER0 first), then oldest sequence first
+    std::sort(leases_.begin(), leases_.end(), [](const active_lease & a, const active_lease & b) {
+        if ((int) a.req.tier != (int) b.req.tier) return (int) a.req.tier < (int) b.req.tier;
+        return a.seq < b.seq;
+    });
+
+    std::vector<active_lease> kept;
+    kept.reserve(leases_.size());
+    double   soc_w    = 0.0;
+    double   enpu_w   = 0.0;
+    uint64_t soc_mem  = 0;
+    uint64_t enpu_mem = 0;
+    uint32_t preempted = 0;
+
+    for (auto l : leases_) {
+        if (l.req.tier == HTP_EXT_TIER3_ASYNC_BACKGROUND && !allow_t3) {
+            preempted++;
+            stats_.n_preemptions++;
+            continue;
+        }
+
+        // If eNPU went offline, attempt failover to SoC only if allowed and within 3.60 GiB + power budget
+        if (l.device == HTP_EXT_LEASE_ENPU && !tel_.enpu_online) {
+            if (l.req.allow_soc_fallback) {
+                l.device = HTP_EXT_LEASE_SOC;
+                stats_.n_enpu_failovers++;
+            } else {
+                preempted++;
+                stats_.n_preemptions++;
+                continue;
+            }
+        }
+
+        if (l.device == HTP_EXT_LEASE_ENPU) {
+            const double rem_w = enpu_budget - enpu_w;
+            if (l.req.vmem_bytes > tel_.enpu_vram_total_bytes - enpu_mem || rem_w + 1e-9 < l.req.min_power_w) {
+                preempted++;
+                stats_.n_preemptions++;
+                continue;
+            }
+            const double desired = (l.req.tier == HTP_EXT_TIER0_REALTIME_VOICE)
+                                 ? l.req.peak_power_w
+                                 : std::max(l.req.min_power_w, l.req.peak_power_w * pacing);
+            l.granted_power_w = std::min(desired, rem_w);
+            l.granted_tok_s   = l.req.base_tok_s * (l.granted_power_w / std::max(1e-6, l.req.peak_power_w));
+            enpu_w   += l.granted_power_w;
+            enpu_mem += l.req.vmem_bytes;
+            kept.push_back(l);
+        } else {
+            // SoC HTP0 lease: enforce 3.60 GiB hard vmem cap and thermal power budget; TIER0 voice is always kept
+            if (l.req.vmem_bytes > soc_vmem_cap_bytes_ - soc_mem) {
+                if (l.req.tier == HTP_EXT_TIER0_REALTIME_VOICE) {
+                    stats_.tier0_preemptions++;
+                }
+                preempted++;
+                stats_.n_preemptions++;
+                continue;
+            }
+            const double rem_w = soc_budget - soc_w;
+            if (l.req.tier == HTP_EXT_TIER0_REALTIME_VOICE) {
+                l.granted_power_w = std::min(l.req.peak_power_w, std::max(l.req.min_power_w, rem_w));
+                l.granted_tok_s   = l.req.base_tok_s;
+                soc_w   += l.granted_power_w;
+                soc_mem += l.req.vmem_bytes;
+                kept.push_back(l);
+            } else if (rem_w + 1e-9 >= l.req.min_power_w) {
+                const double desired = std::max(l.req.min_power_w, l.req.peak_power_w * pacing);
+                l.granted_power_w = std::min(desired, rem_w);
+                l.granted_tok_s   = l.req.base_tok_s * (l.granted_power_w / std::max(1e-6, l.req.peak_power_w));
+                soc_w   += l.granted_power_w;
+                soc_mem += l.req.vmem_bytes;
+                kept.push_back(l);
+            } else {
+                preempted++;
+                stats_.n_preemptions++;
+            }
+        }
+    }
+
+    leases_.swap(kept);
+    last_preempted_ = preempted;
+    if (soc_mem > stats_.peak_soc_vmem_bytes) {
+        stats_.peak_soc_vmem_bytes = soc_mem;
+    }
+}
+
+htp_ext_capacity_snapshot htp_ext_thermal_capacity_broker::update_telemetry(const htp_ext_capacity_telemetry & tel) {
+    htp_ext_capacity_snapshot bad{};
+    if (!std::isfinite(tel.chassis_sustained_w) || tel.chassis_sustained_w <= 0.0 ||
+        !std::isfinite(tel.rest_of_device_w)    || tel.rest_of_device_w < 0.0 ||
+        !std::isfinite(tel.skin_temp_c)         || tel.skin_temp_c < -20.0 || tel.skin_temp_c > 125.0 ||
+        !std::isfinite(tel.skin_limit_c)        || tel.skin_limit_c <= 20.0 ||
+        !std::isfinite(tel.battery_soc_pct)     || tel.battery_soc_pct < 0.0 || tel.battery_soc_pct > 100.0 ||
+        !std::isfinite(tel.enpu_power_budget_w) || tel.enpu_power_budget_w < 0.0 ||
+        !std::isfinite(tel.pcie_bw_gbps)        || tel.pcie_bw_gbps < 0.0) {
+        stats_.n_invalid_telemetry++;
+        bad.valid = false;
+        return bad;
+    }
+
+    tel_ = tel;
+    stats_.n_telemetry_updates++;
+    rebalance_leases();
+    return snapshot();
+}
+
+htp_ext_workload_grant htp_ext_thermal_capacity_broker::submit_workload(const htp_ext_workload_req & req) {
+    htp_ext_workload_grant g{};
+    if (req.workload_id == 0 ||
+        !std::isfinite(req.min_power_w) || req.min_power_w <= 0.0 ||
+        !std::isfinite(req.peak_power_w) || req.peak_power_w < req.min_power_w ||
+        !std::isfinite(req.base_tok_s) || req.base_tok_s < 0.0 ||
+        !std::isfinite(req.mj_per_tok) || req.mj_per_tok < 0.0 ||
+        is_active(req.workload_id)) {
+        stats_.n_rejects++;
+        return g;
+    }
+
+    double pacing = 1.0;
+    const double soc_budget = compute_soc_budget_w(tel_, pacing);
+    if (req.tier == HTP_EXT_TIER3_ASYNC_BACKGROUND && !tier3_allowed(tel_, soc_budget)) {
+        stats_.n_rejects++;
+        return g;
+    }
+
+    // Decide target device: prefer_enpu if online & VRAM can hold it, else SoC if fallback allowed
+    htp_ext_lease_device dev = HTP_EXT_LEASE_SOC;
+    if (req.prefer_enpu && tel_.enpu_online && req.vmem_bytes <= tel_.enpu_vram_total_bytes) {
+        dev = HTP_EXT_LEASE_ENPU;
+    } else if (!req.allow_soc_fallback) {
+        stats_.n_rejects++;
+        return g;
+    } else if (req.vmem_bytes > soc_vmem_cap_bytes_) {
+        g.vmem_cap_ok = false;
+        stats_.n_rejects++;
+        return g;
+    }
+
+    // Verify whether higher-or-equal priority leases on the same device leave enough vmem and power
+    uint64_t hi_vmem  = 0;
+    double   hi_power = 0.0;
+    for (const auto & l : leases_) {
+        if (l.device == dev && (int) l.req.tier <= (int) req.tier) {
+            hi_vmem  += l.req.vmem_bytes;
+            hi_power += l.granted_power_w;
+        }
+    }
+    const uint64_t dev_vmem_cap = (dev == HTP_EXT_LEASE_ENPU) ? tel_.enpu_vram_total_bytes : soc_vmem_cap_bytes_;
+    const double   dev_pwr_cap  = (dev == HTP_EXT_LEASE_ENPU) ? tel_.enpu_power_budget_w   : soc_budget;
+    if (req.vmem_bytes > dev_vmem_cap - hi_vmem) {
+        g.vmem_cap_ok = (dev == HTP_EXT_LEASE_ENPU);
+        stats_.n_rejects++;
+        return g;
+    }
+    if (req.tier != HTP_EXT_TIER0_REALTIME_VOICE && hi_power + req.min_power_w > dev_pwr_cap + 1e-9) {
+        stats_.n_rejects++;
+        return g;
+    }
+
+    active_lease nl{};
+    nl.req    = req;
+    nl.device = dev;
+    nl.seq    = next_seq_++;
+    leases_.push_back(nl);
+
+    const uint64_t pre_before = stats_.n_preemptions;
+    rebalance_leases();
+
+    for (const auto & l : leases_) {
+        if (l.req.workload_id == req.workload_id) {
+            g.admitted        = true;
+            g.device          = l.device;
+            g.granted_power_w = l.granted_power_w;
+            g.granted_tok_s   = l.granted_tok_s;
+            g.paced           = (l.granted_power_w + 1e-6 < l.req.peak_power_w);
+            g.preempted_count = (uint32_t) (stats_.n_preemptions - pre_before);
+            g.vmem_cap_ok     = (used_soc_vmem() <= soc_vmem_cap_bytes_);
+            stats_.n_admissions++;
+            return g;
+        }
+    }
+
+    stats_.n_rejects++;
+    return g;
+}
+
+bool htp_ext_thermal_capacity_broker::release_workload(uint32_t workload_id) {
+    for (auto it = leases_.begin(); it != leases_.end(); ++it) {
+        if (it->req.workload_id == workload_id) {
+            leases_.erase(it);
+            rebalance_leases();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool htp_ext_thermal_capacity_broker::is_active(uint32_t workload_id) const {
+    for (const auto & l : leases_) {
+        if (l.req.workload_id == workload_id) return true;
+    }
+    return false;
+}
+
+htp_ext_lease_device htp_ext_thermal_capacity_broker::workload_device(uint32_t workload_id) const {
+    for (const auto & l : leases_) {
+        if (l.req.workload_id == workload_id) return l.device;
+    }
+    return HTP_EXT_LEASE_NONE;
+}
+
+double htp_ext_thermal_capacity_broker::workload_granted_power_w(uint32_t workload_id) const {
+    for (const auto & l : leases_) {
+        if (l.req.workload_id == workload_id) return l.granted_power_w;
+    }
+    return 0.0;
+}

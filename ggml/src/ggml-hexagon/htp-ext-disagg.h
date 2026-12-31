@@ -640,3 +640,122 @@ private:
     uint32_t                 aer_fatal_accum_   = 0;
     htp_ext_pcie_link_stats  stats_;
 };
+
+// Hardware-up Orion thermal/battery capacity broker & 4-tier priority admission/preemption controller:
+// publishes remaining SoC + discrete eNPU thermal/power/vmem capacity, allocates paced power leases,
+// preempts lower tiers under 42 C skin or low-battery pressure, and handles eNPU AER failover while
+// strictly protecting TIER0_REALTIME_VOICE and the 3.60 GiB CDSP vmem ceiling.
+enum htp_ext_workload_tier {
+    HTP_EXT_TIER0_REALTIME_VOICE     = 0,
+    HTP_EXT_TIER1_INTERACTIVE_ROUTER = 1,
+    HTP_EXT_TIER2_LOCAL_LLM          = 2,
+    HTP_EXT_TIER3_ASYNC_BACKGROUND   = 3,
+};
+
+enum htp_ext_lease_device {
+    HTP_EXT_LEASE_NONE = 0,
+    HTP_EXT_LEASE_SOC  = 1,
+    HTP_EXT_LEASE_ENPU = 2,
+};
+
+struct htp_ext_capacity_telemetry {
+    double   chassis_sustained_w   = 3.3;
+    double   rest_of_device_w      = 1.1;  // 0.0 screen-off, 1.1 quiet screen, 2.5 busy device
+    double   skin_temp_c           = 34.0;
+    double   skin_limit_c          = 42.0;
+    double   battery_soc_pct       = 80.0;
+    bool     is_charging           = false;
+    bool     enpu_online           = true;
+    double   enpu_power_budget_w   = 6.0;
+    uint64_t enpu_vram_total_bytes = 8ULL * 1024 * 1024 * 1024;
+    double   pcie_bw_gbps          = 13.5;
+};
+
+struct htp_ext_capacity_snapshot {
+    bool     valid                = false;
+    double   soc_headroom_w       = 0.0;
+    double   soc_allocated_w      = 0.0;
+    double   enpu_headroom_w      = 0.0;
+    double   enpu_allocated_w     = 0.0;
+    uint64_t soc_vmem_free_bytes  = 0;
+    uint64_t enpu_vram_free_bytes = 0;
+    double   pacing_scale         = 1.0;
+    bool     allow_tier3_async    = false;
+    uint32_t active_workloads     = 0;
+    uint32_t preempted_workloads  = 0;
+};
+
+struct htp_ext_workload_req {
+    uint32_t              workload_id        = 0;
+    htp_ext_workload_tier tier               = HTP_EXT_TIER2_LOCAL_LLM;
+    double                min_power_w        = 0.5;
+    double                peak_power_w       = 2.2;
+    uint64_t              vmem_bytes         = 0;
+    bool                  prefer_enpu        = false;
+    bool                  allow_soc_fallback = true;
+    double                base_tok_s         = 20.0;
+    double                mj_per_tok         = 110.0;
+};
+
+struct htp_ext_workload_grant {
+    bool                 admitted        = false;
+    bool                 paced           = false;
+    htp_ext_lease_device device          = HTP_EXT_LEASE_NONE;
+    double               granted_power_w = 0.0;
+    double               granted_tok_s   = 0.0;
+    uint32_t             preempted_count = 0;
+    bool                 vmem_cap_ok     = true;
+};
+
+struct htp_ext_capacity_broker_stats {
+    uint64_t n_telemetry_updates = 0;
+    uint64_t n_invalid_telemetry = 0;
+    uint64_t n_admissions        = 0;
+    uint64_t n_rejects           = 0;
+    uint64_t n_preemptions       = 0;
+    uint64_t n_enpu_failovers    = 0;
+    uint64_t tier0_preemptions   = 0;
+    uint64_t peak_soc_vmem_bytes = 0;
+};
+
+class htp_ext_thermal_capacity_broker {
+public:
+    static constexpr uint64_t SOC_VMEM_HARD_CAP_BYTES = 3865470566ULL; // 3.60 GiB safe CDSP limit
+
+    explicit htp_ext_thermal_capacity_broker(uint64_t soc_vmem_cap_bytes = SOC_VMEM_HARD_CAP_BYTES);
+
+    htp_ext_capacity_snapshot update_telemetry(const htp_ext_capacity_telemetry & tel);
+    htp_ext_workload_grant    submit_workload(const htp_ext_workload_req & req);
+    bool                      release_workload(uint32_t workload_id);
+
+    htp_ext_capacity_snapshot snapshot() const;
+    bool                      is_active(uint32_t workload_id) const;
+    htp_ext_lease_device      workload_device(uint32_t workload_id) const;
+    double                    workload_granted_power_w(uint32_t workload_id) const;
+    const htp_ext_capacity_broker_stats & stats() const { return stats_; }
+    void                      reset();
+
+private:
+    struct active_lease {
+        htp_ext_workload_req req;
+        htp_ext_lease_device device          = HTP_EXT_LEASE_NONE;
+        double               granted_power_w = 0.0;
+        double               granted_tok_s   = 0.0;
+        uint64_t             seq             = 0;
+    };
+
+    double   compute_soc_budget_w(const htp_ext_capacity_telemetry & tel, double & pacing_scale) const;
+    bool     tier3_allowed(const htp_ext_capacity_telemetry & tel, double soc_budget_w) const;
+    uint64_t used_soc_vmem() const;
+    uint64_t used_enpu_vram() const;
+    double   used_soc_power() const;
+    double   used_enpu_power() const;
+    void     rebalance_leases();
+
+    uint64_t                      soc_vmem_cap_bytes_ = SOC_VMEM_HARD_CAP_BYTES;
+    htp_ext_capacity_telemetry    tel_;
+    std::vector<active_lease>     leases_;
+    uint64_t                      next_seq_           = 1;
+    uint32_t                      last_preempted_     = 0;
+    htp_ext_capacity_broker_stats stats_;
+};
