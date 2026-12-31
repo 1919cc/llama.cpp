@@ -309,6 +309,105 @@ int main() {
                (int) ok, max_diff, (int) edge_ok);
     }
 
-    printf("HVX_KV_2BIT_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
+    // Suite 7: Unbiased 1-bit Fast-QJL residual 2-bit KV (4.0 bpw, 16 B/blk) accuracy, FA decode & NaN/edge guards
+    {
+        static_assert(sizeof(kv2_qjl32_block) == 16u, "kv2_qjl32_block must be 16 bytes");
+        constexpr uint32_t D  = 128;
+        constexpr uint32_t NB = D / 32;
+        constexpr uint32_t T  = 128;
+
+        // 1. Measure inner-product RMSE and bias vs pure 2-bit KV across 128 heavy-tailed keys
+        std::vector<float> Q(D), K(T * D), V(T * D), mask(T, 0.0f);
+        std::vector<kv2_fwht32_block> K2(T * NB), V2(T * NB);
+        std::vector<kv2_qjl32_block>  KQ(T * NB);
+
+        for (uint32_t i = 0; i < D; ++i) Q[i] = rand_normal(rng) * 0.5f;
+        Q[5] = 4.5f; Q[71] = -3.8f; // heavy outlier query channels
+
+        double mse_2b = 0.0, mse_qjl = 0.0;
+        double sum_err_2b = 0.0, sum_err_qjl = 0.0;
+        std::vector<float> Q_rot(D), Q_qjl(D);
+        for (uint32_t nb = 0; nb < NB; ++nb) {
+            kv2_fwht32_f32_scalar(&Q[nb * 32], &Q_rot[nb * 32]);
+            kv2_qjl_project_rot_f32_scalar(&Q_rot[nb * 32], &Q_qjl[nb * 32]);
+        }
+
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t i = 0; i < D; ++i) {
+                K[t * D + i] = rand_normal(rng) * 0.5f + ((i == 5 || i == 71) ? Q[i] * 0.6f : 0.0f);
+                V[t * D + i] = rand_normal(rng) * 0.5f;
+            }
+            if (t >= 110) mask[t] = -std::numeric_limits<float>::infinity();
+            for (uint32_t nb = 0; nb < NB; ++nb) {
+                kv2_quantize_block_f32_scalar(&K[t * D + nb * 32], &K2[t * NB + nb]);
+                kv2_qjl_quantize_block_f32_scalar(&K[t * D + nb * 32], &KQ[t * NB + nb]);
+                kv2_quantize_block_f32_scalar(&V[t * D + nb * 32], &V2[t * NB + nb]);
+            }
+            double exact_dot = 0.0;
+            for (uint32_t i = 0; i < D; ++i) exact_dot += (double) Q[i] * (double) K[t * D + i];
+            const double d2b  = (double) kv2_dot_qrot_k2_scalar(Q_rot.data(), &K2[t * NB], NB);
+            const double dqjl = (double) kv2_qjl_dot_qrot_k_scalar(Q_rot.data(), Q_qjl.data(), &KQ[t * NB], NB);
+            const double e2b  = d2b - exact_dot;
+            const double eqjl = dqjl - exact_dot;
+            mse_2b      += e2b * e2b;
+            mse_qjl     += eqjl * eqjl;
+            sum_err_2b  += e2b;
+            sum_err_qjl += eqjl;
+        }
+        const double rmse_2b  = std::sqrt(mse_2b / T);
+        const double rmse_qjl = std::sqrt(mse_qjl / T);
+        const double bias_2b  = std::fabs(sum_err_2b / T);
+        const double bias_qjl = std::fabs(sum_err_qjl / T);
+
+        // 2. Online-softmax FA decode with QJL keys + softcap + mask + NaN/zero/all-masked safety
+        const float scale = 1.0f / std::sqrt((float) D);
+        std::vector<float> out_qjl(D, 0.0f), out_ref(D, 0.0f);
+        const int rc = kv2_qjl_fa_decode_seq_f32_scalar(
+                Q.data(), KQ.data(), V2.data(), NB, T, scale, 50.0f, mask.data(), out_qjl.data());
+
+        std::vector<float> scores(T, -1e30f);
+        float smax = -1e30f;
+        for (uint32_t t = 0; t < T; ++t) {
+            if (!std::isfinite(mask[t]) || mask[t] <= -1e9f) continue;
+            float s = kv2_qjl_dot_qrot_k_scalar(Q_rot.data(), Q_qjl.data(), &KQ[t * NB], NB) * scale;
+            s = 50.0f * std::tanh(s / 50.0f) + mask[t];
+            scores[t] = s;
+            if (s > smax) smax = s;
+        }
+        std::vector<float> acc_rot(D, 0.0f);
+        float z = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            if (!std::isfinite(mask[t]) || mask[t] <= -1e9f) continue;
+            const float p = std::exp(scores[t] - smax);
+            z += p;
+            kv2_accum_pv_rot_scalar(p, &V2[t * NB], NB, acc_rot.data());
+        }
+        for (uint32_t i = 0; i < D; ++i) acc_rot[i] /= z;
+        for (uint32_t nb = 0; nb < NB; ++nb) kv2_fwht32_f32_scalar(&acc_rot[nb * 32], &out_ref[nb * 32]);
+
+        double max_diff = 0.0;
+        for (uint32_t i = 0; i < D; ++i) {
+            max_diff = std::fmax(max_diff, std::fabs((double) out_qjl[i] - (double) out_ref[i]));
+        }
+
+        // Zero / NaN / all-masked / invalid guards
+        float bad_k[32];
+        for (uint32_t i = 0; i < 32u; ++i) bad_k[i] = (i & 1) ? std::numeric_limits<float>::quiet_NaN() : 0.0f;
+        kv2_qjl32_block b_zero{};
+        kv2_qjl_quantize_block_f32_scalar(bad_k, &b_zero);
+        std::vector<float> all_mask(T, -std::numeric_limits<float>::infinity());
+        std::vector<float> out_z(D, 1.0f);
+        const int rc_z   = kv2_qjl_fa_decode_seq_f32_scalar(Q.data(), KQ.data(), V2.data(), NB, T, scale, 0.0f, all_mask.data(), out_z.data());
+        const int rc_bad = kv2_qjl_fa_decode_seq_f32_scalar(Q.data(), KQ.data(), V2.data(), NB, T, scale, -1.0f, nullptr, out_z.data());
+        bool edge_ok = (rc == 1 && rc_z == 1 && rc_bad == 0 && b_zero.base.d_f16 == 0u && b_zero.r_norm_f16 == 0u);
+        for (uint32_t i = 0; i < D; ++i) if (out_z[i] != 0.0f) edge_ok = false;
+
+        const bool ok = edge_ok && (rmse_qjl < rmse_2b) && (max_diff < 1e-5);
+        if (!ok) ++fails;
+        printf("Suite 7 (Fast-QJL 1-bit residual KV2 FA): ok=%d rmse_2b=%.3f rmse_qjl=%.3f bias_2b=%.3f bias_qjl=%.3f fa_diff=%.2e edge=%d\n",
+               (int) ok, rmse_2b, rmse_qjl, bias_2b, bias_qjl, max_diff, (int) edge_ok);
+    }
+
+    printf("HVX_KV_2BIT_SUITES_PASSED=%d/7 FAILS=%d\n", 7 - fails, fails);
     return fails ? 1 : 0;
 }
