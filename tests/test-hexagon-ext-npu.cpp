@@ -1,4 +1,5 @@
 #include "htp-ext-npu.h"
+#include "htp-ext-disagg.h"
 #include "htp-transport.h"
 
 #include <cmath>
@@ -1873,6 +1874,101 @@ static int test_fastrpc_mhi_fault_circuit_breaker() {
     return 0;
 }
 
+static int test_orion_closed_loop_disagg_thermal_fault_controller() {
+    htp_ext_npu_caps local_caps{};
+    local_caps.link_type    = HTP_EXT_LINK_LOCAL_CDSP;
+    local_caps.vram_bytes   = 3865470566ULL; // 3.60 GiB safe cap
+    local_caps.vram_bw_gbps = 76.8;
+    local_caps.link_bw_gbps = 76.8;
+    auto ext_caps           = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 0, true);
+    ext_caps.vram_bytes     = 16ULL * 1024 * 1024 * 1024;
+
+    htp_ext_depth_pivot_model model;
+    model.n_layers                   = 32;
+    model.hidden_dim                 = 256;
+    model.layer_weight_bytes         = 128ULL * 1024 * 1024;
+    model.kv_bytes_per_layer_per_tok = 16ULL * 1024;
+    model.local_tflops               = 24.0;
+    model.ext_tflops                 = 110.0;
+
+    htp_ext_breaker_config brk_cfg;
+    brk_cfg.base_cooldown_steps    = 2;
+    brk_cfg.recovery_probes_needed = 2;
+
+    htp_ext_orion_controller ctrl(local_caps, ext_caps, model, htp_ext_pdscope_config{}, htp_ext_enerinfer_config{}, brk_cfg);
+
+    std::vector<float> ref(256), act(256);
+    for (size_t i = 0; i < 256; ++i) {
+        ref[i] = std::sin((float) i * 0.13f) * 2.0f;
+        act[i] = 1.05f * ref[i] + 0.08f * std::cos((float) i * 0.31f);
+    }
+
+    // 1. Prefill burst across SoC+eNPU: RAC boundary compression + <= 3.60 GiB SoC cap
+    htp_ext_orion_step_req r_pre{};
+    r_pre.phase               = HTP_EXT_ENERINFER_PREFILL;
+    r_pre.load.n_prompt_tokens = 32;
+    r_pre.load.n_gen_tokens    = 64;
+    r_pre.load.kv_seq_len      = 512;
+    r_pre.load.ttft_weight     = 0.7;
+    r_pre.slo_ms               = 1200.0;
+    r_pre.chip_budget_w        = 9.0;
+    r_pre.skin_temp_c          = 33.0;
+    r_pre.demand_kv_bytes      = 1536ULL * 1024 * 1024;
+    r_pre.demand_moe_bytes     = 3000ULL * 1024 * 1024;
+    auto o_pre = ctrl.step(r_pre, act.data(), ref.data(), act.size());
+    CHECK(o_pre.vmem_cap_respected);
+    CHECK(o_pre.used_enpu);
+    CHECK(o_pre.dvfs.slo_met);
+    if (o_pre.pivot_layer > 0) {
+        CHECK(o_pre.rac_wire_ratio > 3.0);
+        CHECK(o_pre.rac_cosine > 0.995);
+    }
+
+    // 2. Inject NaN poison + PCIe link timeout -> scrubbed & breaker opens into SoC-only fallback (PCIe L1)
+    act[11] = std::numeric_limits<float>::quiet_NaN();
+    act[47] = std::numeric_limits<float>::infinity();
+    htp_ext_orion_step_req r_fault = r_pre;
+    r_fault.phase               = HTP_EXT_ENERINFER_DECODE;
+    r_fault.slo_ms              = 60.0;
+    r_fault.chip_budget_w       = 2.2;
+    r_fault.injected_link_fault = HTP_EXT_FAULT_LINK_TIMEOUT;
+    auto o_flt = ctrl.step(r_fault, act.data(), ref.data(), act.size());
+    CHECK(o_flt.nan_quarantined == 2u);
+    CHECK(o_flt.breaker_state == HTP_EXT_BREAKER_OPEN);
+    for (float v : act) CHECK(std::isfinite(v));
+
+    // 3. During 2 cooldown steps, controller automatically runs SoC-only fallback with PCIe L1 + >60% mJ/tok cut
+    htp_ext_orion_step_req r_dec = r_fault;
+    r_dec.injected_link_fault = HTP_EXT_FAULT_NONE;
+    for (int i = 0; i < 2; ++i) {
+        auto o_fb = ctrl.step(r_dec, act.data(), ref.data(), act.size());
+        CHECK(o_fb.soc_fallback);
+        CHECK(!o_fb.used_enpu);
+        CHECK(o_fb.dvfs.pcie_state == HTP_EXT_PCIE_L1);
+        CHECK(o_fb.dvfs.mj_per_token < o_fb.dvfs.baseline_mj_per_tok * 0.40);
+        CHECK(o_fb.vmem_cap_respected);
+    }
+
+    // 4. Two clean HALF_OPEN probes recover breaker to CLOSED
+    for (int i = 0; i < 2; ++i) {
+        auto o_rec = ctrl.step(r_dec, act.data(), ref.data(), act.size());
+        CHECK(o_rec.vmem_cap_respected);
+    }
+    CHECK(ctrl.breaker().state() == HTP_EXT_BREAKER_CLOSED);
+
+    // 5. Hot busy-device 0.8 W decode (skin=42.5 C): clamps cleanly to SVS2 within power budget
+    r_dec.chip_budget_w = 0.9;
+    r_dec.skin_temp_c   = 42.5;
+    r_dec.slo_ms        = 120.0;
+    auto o_hot = ctrl.step(r_dec, act.data(), ref.data(), act.size());
+    CHECK(o_hot.dvfs.soc_corner == HTP_EXT_CORNER_SVS2);
+    CHECK(o_hot.vmem_cap_respected);
+    CHECK(ctrl.stats().peak_soc_bytes <= 3865470566ULL);
+    CHECK(ctrl.stats().n_soc_fallback_steps == 2u);
+    CHECK(ctrl.stats().total_nan_scrubbed == 2u);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -1906,6 +2002,7 @@ int main() {
     if (test_pdscope_tideway_unified_pool_and_seesaw_arbiter() != 0) return 1;
     if (test_enerinfer_phase_slack_thermal_mj_governor() != 0) return 1;
     if (test_fastrpc_mhi_fault_circuit_breaker() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 32 SUITES PASSED\n");
+    if (test_orion_closed_loop_disagg_thermal_fault_controller() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 33 SUITES PASSED\n");
     return 0;
 }

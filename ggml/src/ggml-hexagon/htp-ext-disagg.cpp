@@ -504,3 +504,117 @@ double htp_ext_rac_codec::cosine_similarity(const float * a, const float * b, si
     const double denom = std::sqrt(na) * std::sqrt(nb);
     return denom > 0.0 ? (dot / denom) : 0.0;
 }
+
+// ---------------------------------------------------------------------------
+// Unified Closed-Loop Orion SoC+eNPU Controller
+// ---------------------------------------------------------------------------
+
+htp_ext_orion_controller::htp_ext_orion_controller(
+        const htp_ext_npu_caps &          local_caps,
+        const htp_ext_npu_caps &          ext_caps,
+        const htp_ext_depth_pivot_model & model,
+        const htp_ext_pdscope_config &    pd_cfg,
+        const htp_ext_enerinfer_config &  ei_cfg,
+        const htp_ext_breaker_config &    brk_cfg)
+    : model_(model),
+      pivot_(local_caps, ext_caps, model),
+      rac_(),
+      pdscope_(pd_cfg),
+      enerinfer_(ei_cfg),
+      breaker_(brk_cfg) {}
+
+void htp_ext_orion_controller::reset() {
+    rac_.reset_stats();
+    pdscope_.reset();
+    enerinfer_.reset();
+    breaker_.reset();
+    stats_ = htp_ext_orion_stats{};
+}
+
+htp_ext_orion_step_out htp_ext_orion_controller::step(
+        const htp_ext_orion_step_req & req,
+        float *                        boundary_act,
+        const float *                  boundary_ref,
+        size_t                         n_act) {
+    htp_ext_orion_step_out out;
+
+    // 1. Scrub any non-finite boundary activations before compression or KV handoff
+    if (boundary_act && n_act > 0) {
+        out.nan_quarantined = breaker_.sanitize_activations_f32(boundary_act, n_act);
+        stats_.total_nan_scrubbed += out.nan_quarantined;
+    }
+
+    // 2. Consult circuit breaker before routing to eNPU
+    const bool allow_enpu = (req.phase != HTP_EXT_ENERINFER_PACED_IDLE) && breaker_.allow_enpu_dispatch();
+    htp_ext_pdscope_phase pd_phase = HTP_EXT_PDSCOPE_DECODE;
+    if (req.phase == HTP_EXT_ENERINFER_PREFILL) {
+        pd_phase = req.decode_miss_bytes > 0 ? HTP_EXT_PDSCOPE_MIXED : HTP_EXT_PDSCOPE_PREFILL;
+    }
+
+    out.pool = pdscope_.schedule_step(
+        pd_phase,
+        req.demand_kv_bytes,
+        req.demand_moe_bytes,
+        req.decode_miss_bytes,
+        req.prefill_xfer_bytes,
+        req.predicted_prefetch);
+    out.vmem_cap_respected = out.pool.vmem_cap_respected &&
+                             breaker_.check_soc_vmem_admit(out.pool.kv_admitted_bytes, out.pool.moe_resident_bytes);
+
+    const uint64_t soc_used = out.pool.kv_admitted_bytes + out.pool.moe_resident_bytes;
+    if (soc_used > stats_.peak_soc_bytes) {
+        stats_.peak_soc_bytes = soc_used;
+    }
+
+    if (allow_enpu) {
+        const auto plan = pivot_.plan(req.load);
+        out.pivot_layer = plan.pivot_layer;
+        out.used_enpu   = (plan.pivot_layer < model_.n_layers);
+
+        // Execute RAC boundary activation roundtrip whenever split across SoC and eNPU
+        if (out.used_enpu && plan.pivot_layer > 0 && boundary_act && n_act > 0) {
+            const auto enc = rac_.encode(boundary_act, boundary_ref, n_act, req.rac_mode, wire_scratch_);
+            if (enc.ok) {
+                decode_scratch_.assign(n_act, 0.0f);
+                if (rac_.decode(wire_scratch_, boundary_ref, n_act, decode_scratch_.data())) {
+                    out.rac_wire_bytes = enc.wire_bytes;
+                    out.rac_wire_ratio = enc.wire_ratio;
+                    out.rac_cosine     = htp_ext_rac_codec::cosine_similarity(boundary_act, decode_scratch_.data(), n_act);
+                    std::memcpy(boundary_act, decode_scratch_.data(), n_act * sizeof(float));
+                    stats_.n_rac_transfers++;
+                }
+            }
+        }
+
+        // Feed transport or numerical fault outcome back into breaker
+        if (req.injected_link_fault != HTP_EXT_FAULT_NONE) {
+            breaker_.record_step_result(req.injected_link_fault);
+        } else if (out.nan_quarantined > 0) {
+            breaker_.record_step_result(HTP_EXT_FAULT_NUMERICAL_NAN);
+        } else {
+            breaker_.record_step_result(HTP_EXT_FAULT_NONE);
+        }
+    } else {
+        out.pivot_layer  = model_.n_layers; // SoC-only degraded mode
+        out.used_enpu    = false;
+        out.soc_fallback = (req.phase != HTP_EXT_ENERINFER_PACED_IDLE);
+    }
+
+    // 3. EnerInfer phase-slack thermal/DVFS mJ/token decision
+    htp_ext_enerinfer_step_input ei_in{};
+    ei_in.phase         = req.phase;
+    ei_in.n_tokens      = (req.phase == HTP_EXT_ENERINFER_PREFILL) ? (std::max)(1u, req.load.n_prompt_tokens) : 1u;
+    ei_in.slo_ms        = req.slo_ms;
+    ei_in.chip_budget_w = req.chip_budget_w;
+    ei_in.skin_temp_c   = req.skin_temp_c;
+    ei_in.enpu_active   = out.used_enpu;
+    out.dvfs            = enerinfer_.decide(ei_in);
+    out.breaker_state   = breaker_.state();
+
+    stats_.n_steps++;
+    if (out.used_enpu)    stats_.n_enpu_steps++;
+    if (out.soc_fallback) stats_.n_soc_fallback_steps++;
+    stats_.total_energy_mj    = enerinfer_.stats().total_energy_mj;
+    stats_.baseline_energy_mj = enerinfer_.stats().baseline_energy_mj;
+    return out;
+}

@@ -137,3 +137,78 @@ private:
     double            q8_energy_thresh_ = 0.85;
     htp_ext_rac_stats stats_;
 };
+
+// Unified closed-loop Orion SoC+eNPU runtime controller coordinating DepthPivot layer split,
+// RAC boundary compression, PDScope <= 3.60 GiB unified KV/MoE pool, EnerInfer thermal/mJ
+// DVFS governor, and FastRPC/MHI/NaN/OOM fault circuit breaker.
+struct htp_ext_orion_step_req {
+    htp_ext_enerinfer_phase  phase                 = HTP_EXT_ENERINFER_DECODE;
+    htp_ext_depth_pivot_load load                  = {};
+    htp_ext_rac_mode         rac_mode              = HTP_EXT_RAC_AUTO;
+    double                   slo_ms                = 50.0;
+    double                   chip_budget_w         = 2.2;
+    double                   skin_temp_c           = 34.0;
+    uint64_t                 demand_kv_bytes       = 512ULL * 1024 * 1024;
+    uint64_t                 demand_moe_bytes      = 2048ULL * 1024 * 1024;
+    uint64_t                 decode_miss_bytes     = 0;
+    uint64_t                 prefill_xfer_bytes    = 0;
+    uint64_t                 predicted_prefetch    = 0;
+    htp_ext_fault_kind       injected_link_fault   = HTP_EXT_FAULT_NONE;
+};
+
+struct htp_ext_orion_step_out {
+    bool                        used_enpu          = false;
+    bool                        soc_fallback       = false;
+    bool                        vmem_cap_respected = true;
+    uint32_t                    pivot_layer        = 0;
+    uint64_t                    nan_quarantined    = 0;
+    size_t                      rac_wire_bytes     = 0;
+    double                      rac_wire_ratio     = 1.0;
+    double                      rac_cosine         = 1.0;
+    htp_ext_enerinfer_decision  dvfs               = {};
+    htp_ext_pdscope_step_result pool               = {};
+    htp_ext_breaker_state       breaker_state      = HTP_EXT_BREAKER_CLOSED;
+};
+
+struct htp_ext_orion_stats {
+    uint64_t n_steps              = 0;
+    uint64_t n_enpu_steps         = 0;
+    uint64_t n_soc_fallback_steps = 0;
+    uint64_t n_rac_transfers      = 0;
+    uint64_t total_nan_scrubbed   = 0;
+    uint64_t peak_soc_bytes       = 0;
+    double   total_energy_mj      = 0.0;
+    double   baseline_energy_mj   = 0.0;
+};
+
+class htp_ext_orion_controller {
+public:
+    htp_ext_orion_controller(
+        const htp_ext_npu_caps &          local_caps,
+        const htp_ext_npu_caps &          ext_caps,
+        const htp_ext_depth_pivot_model & model,
+        const htp_ext_pdscope_config &    pd_cfg    = htp_ext_pdscope_config{},
+        const htp_ext_enerinfer_config &  ei_cfg    = htp_ext_enerinfer_config{},
+        const htp_ext_breaker_config &    brk_cfg   = htp_ext_breaker_config{});
+
+    htp_ext_orion_step_out step(
+        const htp_ext_orion_step_req & req,
+        float *                        boundary_act,
+        const float *                  boundary_ref,
+        size_t                         n_act);
+
+    const htp_ext_orion_stats &   stats()   const { return stats_; }
+    const htp_ext_fault_breaker & breaker() const { return breaker_; }
+    void reset();
+
+private:
+    htp_ext_depth_pivot_model   model_;
+    htp_ext_depth_pivot_planner pivot_;
+    htp_ext_rac_codec           rac_;
+    htp_ext_pdscope_arbiter     pdscope_;
+    htp_ext_enerinfer_governor  enerinfer_;
+    htp_ext_fault_breaker       breaker_;
+    htp_ext_orion_stats         stats_;
+    std::vector<uint8_t>        wire_scratch_;
+    std::vector<float>          decode_scratch_;
+};
