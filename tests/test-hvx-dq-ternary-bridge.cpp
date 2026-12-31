@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 static uint32_t g_rng = 0xC115D901u;
@@ -238,14 +239,75 @@ static int test_suite4_dq_planner(void) {
     return 0;
 }
 
+static int test_suite5_signed_scales_nan_and_bounds(void) {
+    // 1. Signed q_scales in [-127, 127] across 135 blocks (> 128 chunk boundary) + n_blocks=0
+    const uint32_t n_blocks = 135u;
+    std::vector<uint8_t> nz(n_blocks * 16u), sg(n_blocks * 16u);
+    std::vector<int8_t>  dst(n_blocks * 128u);
+    int8_t  signed_qs[32];
+    int32_t sum_w[32], l1_w[32];
+    for (uint32_t c = 0u; c < 32u; ++c) {
+        signed_qs[c] = (int8_t) ((c & 1u) ? -(int) (20u + c * 3u) : (int) (20u + c * 3u));
+    }
+    for (size_t i = 0; i < nz.size(); ++i) {
+        nz[i] = (uint8_t) (next_u32() & 0xFFu);
+        sg[i] = (uint8_t) (next_u32() & 0xFFu) & nz[i];
+    }
+    htp_dq_bitcos_to_hmx_w8a8_scalar(nz.data(), sg.data(), signed_qs, dst.data(), sum_w, l1_w, n_blocks);
+    for (uint32_t c = 0u; c < 32u; ++c) {
+        if (l1_w[c] < 0) {
+            printf("FAIL S5: negative l1_w[%u]=%d for signed q_scale=%d\n", c, l1_w[c], (int) signed_qs[c]);
+            return 1;
+        }
+    }
+    int32_t z_sum[32], z_l1[32];
+    htp_dq_bitcos_to_hmx_w8a8_scalar(nz.data(), sg.data(), signed_qs, dst.data(), z_sum, z_l1, 0u);
+    for (uint32_t c = 0u; c < 32u; ++c) {
+        if (z_sum[c] != 0 || z_l1[c] != 0) {
+            printf("FAIL S5: n_blocks=0 non-zero stats\n");
+            return 1;
+        }
+    }
+
+    // 2. OASIS NaN/Inf sanitization + out-of-range outlier index bounds check
+    std::vector<float> x(256u, 0.0f);
+    for (uint32_t k = 0u; k < 256u; ++k) x[k] = next_uniform() * 2.0f - 1.0f;
+    x[5]   = std::numeric_limits<float>::quiet_NaN();
+    x[42]  = std::numeric_limits<float>::infinity();
+    x[99]  = -std::numeric_limits<float>::infinity();
+    x[150] = 35.0f;
+    std::vector<int8_t> q8(256u);
+    htp_dq_oasis_split_t split;
+    htp_dq_oasis_split_quantize(x.data(), 256u, 5.0f, 4u, q8.data(), &split);
+    if (!std::isfinite(split.bulk_scale) || !std::isfinite(split.naive_scale) ||
+        q8[5] != 0 || q8[42] != 0 || q8[99] != 0 || split.count != 1u || split.idx[0] != 150u) {
+        printf("FAIL S5: OASIS NaN/Inf guard failed (cnt=%u idx0=%u)\n", split.count, (unsigned) split.idx[0]);
+        return 1;
+    }
+    // Out-of-bounds outlier index must be safely ignored by htp_dq_oasis_bitcos_dot
+    split.idx[1] = 9999u;
+    split.val[1] = 100.0f;
+    split.count  = 2u;
+    htp_dq_bitcos_blk128_t blks[2];
+    memset(blks, 0, sizeof(blks));
+    const float d = htp_dq_oasis_bitcos_dot(blks, 2u, q8.data(), &split);
+    if (!std::isfinite(d)) {
+        printf("FAIL S5: OOB outlier dot returned non-finite\n");
+        return 1;
+    }
+    printf("  [S5] Signed q_scales, n_blocks=0, OASIS NaN/Inf sanitization, and OOB outlier guard OK\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_suite1_lossless_transcode();
     fails += test_suite2_hmx_w8a8_bridge();
     fails += test_suite3_oasis_outlier_split();
     fails += test_suite4_dq_planner();
+    fails += test_suite5_signed_scales_nan_and_bounds();
     if (fails == 0) {
-        printf("ALL 4 DQ TERNARY BRIDGE SUITES PASSED\n");
+        printf("ALL 5 DQ TERNARY BRIDGE SUITES PASSED\n");
     }
     return fails;
 }

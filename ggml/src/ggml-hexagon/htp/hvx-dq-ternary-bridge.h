@@ -213,9 +213,10 @@ static inline void htp_dq_bitcos_to_hmx_w8a8_scalar(
             const uint32_t is_neg = (sg[i >> 3] >> (i & 7u)) & 1u;
             const int8_t   qs     = q_scales_32[i & 31u];
             const int8_t   w      = is_nz ? (is_neg ? (int8_t) (-qs) : qs) : (int8_t) 0;
+            const int32_t  abs_qs = (qs < 0) ? -(int32_t) qs : (int32_t) qs;
             out[i] = w;
             sum_w_32[i & 31u] += (int32_t) w;
-            l1_w_32[i & 31u]  += (int32_t) (is_nz ? qs : 0);
+            l1_w_32[i & 31u]  += is_nz ? abs_qs : 0;
         }
     }
 }
@@ -247,96 +248,183 @@ static inline void hvx_dq_bitcos_to_hmx_w8a8(
         1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128,
         1, 2, 4, 8, 16, 32, 64, 128,  1, 2, 4, 8, 16, 32, 64, 128
     };
-    // vdelta control to replicate bytes 0..15 each 8 times into bytes 0..127.
-    // Wait: we use 3-stage vshuff_Vb (0..15 -> 2x -> 4x -> 8x) which takes zero table loads!
+    // Binary-tree 8-block vshuff expansion (7 vshuff + 0 vror per 8 blocks vs 24 vshuff + 8 vror)
+    // paired with uint8 per-lane nz/neg counters flushed every 240 blocks (zero vunpack in loop).
     const HVX_Vector v_bit_mask = *(const HVX_Vector *) bit_lut_128;
     const HVX_Vector v_zero     = Q6_V_vzero();
     const HVX_Vector v_pos_s8   = *(const HVX_Vector *) q_scales_128;
     const HVX_Vector v_neg_s8   = Q6_Vb_vsub_VbVb(v_zero, v_pos_s8);
 
-    // Per-column int32 accumulators split across 4 32-byte slices of the 128B vector
-    // (lanes 0..31, 32..63, 64..95, 96..127 all fold into columns 0..31 at epilogue).
-    HVX_Vector v_sum_h0 = v_zero;  // 64 int16: cols 0..31 (lo) & 32..63 (hi) -> cols 0..31
-    HVX_Vector v_sum_h1 = v_zero;  // 64 int16: cols 64..95 & 96..127 -> cols 0..31
-    HVX_Vector v_l1_h0  = v_zero;
-    HVX_Vector v_l1_h1  = v_zero;
-
     HVX_Vector * __restrict vdst = (HVX_Vector *) dst_i8;
-    const HVX_Vector v_one_s8  = Q6_Vb_vsplat_R(1);
+    HVX_Vector v_net_total_w = v_zero;
+    HVX_Vector v_tot_total_w = v_zero;
 
-    // Accumulate in int16 chunks of <= 128 blocks (128 * 127 = 16256 <= 32767) into int32.
-    HVX_Vector v_sum_w = v_zero;
-    HVX_Vector v_l1_w  = v_zero;
-    uint32_t   chunk_cnt = 0u;
-    HVX_Vector v_nz_pack = v_zero;
-    HVX_Vector v_sg_pack = v_zero;
+#define HTP_DQ_BITCOS_EMIT_BLK(VNZ, VSG, OUT_SLOT) do {                                                \
+        const HVX_VectorPred _q_nz  = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV((VNZ), v_bit_mask), v_bit_mask); \
+        const HVX_VectorPred _q_neg = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV((VSG), v_bit_mask), v_bit_mask); \
+        const HVX_VectorPred _q_n   = Q6_Q_and_QQ(_q_nz, _q_neg);                                      \
+        vdst[(OUT_SLOT)] = Q6_V_vmux_QVV(_q_nz, Q6_V_vmux_QVV(_q_neg, v_neg_s8, v_pos_s8), v_zero);    \
+        v_nz_cnt  = Q6_Vb_vadd_VbVb(v_nz_cnt,  Q6_V_vand_QR(_q_nz, 0x01010101));                       \
+        v_neg_cnt = Q6_Vb_vadd_VbVb(v_neg_cnt, Q6_V_vand_QR(_q_n,  0x01010101));                       \
+    } while (0)
+
+#define HTP_DQ_BITCOS_FLUSH_CHUNK() do {                                                               \
+        const HVX_VectorPair _wp_z = Q6_Wuh_vunpack_Vub(v_nz_cnt);                                     \
+        const HVX_VectorPair _wp_n = Q6_Wuh_vunpack_Vub(v_neg_cnt);                                    \
+        const HVX_Vector _z_r01 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(_wp_z), Q6_V_hi_W(_wp_z));                 \
+        const HVX_Vector _n_r01 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(_wp_n), Q6_V_hi_W(_wp_n));                 \
+        const HVX_Vector _z_c32 = Q6_Vh_vadd_VhVh(_z_r01, Q6_V_vror_VR(_z_r01, 64));                   \
+        const HVX_Vector _n_c32 = Q6_Vh_vadd_VhVh(_n_r01, Q6_V_vror_VR(_n_r01, 64));                   \
+        const HVX_Vector _net_h = Q6_Vh_vsub_VhVh(_z_c32, Q6_Vh_vadd_VhVh(_n_c32, _n_c32));            \
+        v_tot_total_w = Q6_Vw_vadd_VwVw(v_tot_total_w, Q6_V_lo_W(Q6_Ww_vunpack_Vh(_z_c32)));           \
+        v_net_total_w = Q6_Vw_vadd_VwVw(v_net_total_w, Q6_V_lo_W(Q6_Ww_vunpack_Vh(_net_h)));           \
+    } while (0)
 
     const uint32_t n_full8 = n_blocks & ~7u;
-    uint8_t tail_nz[128] __attribute__((aligned(128)));
-    uint8_t tail_sg[128] __attribute__((aligned(128)));
-    if (n_full8 < n_blocks) {
-        const size_t rem_b = (size_t) (n_blocks - n_full8) * 16u;
-        memcpy(tail_nz, nz_masks   + (size_t) n_full8 * 16u, rem_b);
-        memcpy(tail_sg, sign_masks + (size_t) n_full8 * 16u, rem_b);
-    }
+    // Process full 8-block groups in <= 240-block chunks (max per-lane uint8 count = 240 <= 255)
+    for (uint32_t c0 = 0u; c0 < n_full8; c0 += 240u) {
+        const uint32_t c_end = (c0 + 240u < n_full8) ? (c0 + 240u) : n_full8;
+        HVX_Vector v_nz_cnt  = v_zero;
+        HVX_Vector v_neg_cnt = v_zero;
 
-    for (uint32_t b = 0u; b < n_blocks; ++b) {
-        if ((b & 7u) == 0u) {
-            if (b < n_full8) {
-                v_nz_pack = *(const HVX_UVector *) (nz_masks   + (size_t) b * 16u);
-                v_sg_pack = *(const HVX_UVector *) (sign_masks + (size_t) b * 16u);
-            } else {
-                v_nz_pack = *(const HVX_Vector *) tail_nz;
-                v_sg_pack = *(const HVX_Vector *) tail_sg;
+        #pragma clang loop unroll(disable)
+        for (uint32_t b = c0; b < c_end; b += 8u) {
+            const HVX_Vector v_nz_p = *(const HVX_UVector *) (nz_masks   + (size_t) b * 16u);
+            const HVX_Vector v_sg_p = *(const HVX_UVector *) (sign_masks + (size_t) b * 16u);
+            const HVX_VectorPair wn1 = Q6_W_vshuff_VVR(v_nz_p, v_nz_p, -1);
+            const HVX_VectorPair ws1 = Q6_W_vshuff_VVR(v_sg_p, v_sg_p, -1);
+
+            const HVX_VectorPair wn2_0 = Q6_W_vshuff_VVR(Q6_V_lo_W(wn1), Q6_V_lo_W(wn1), -2);
+            const HVX_VectorPair ws2_0 = Q6_W_vshuff_VVR(Q6_V_lo_W(ws1), Q6_V_lo_W(ws1), -2);
+            {
+                const HVX_VectorPair wn3 = Q6_W_vshuff_VVR(Q6_V_lo_W(wn2_0), Q6_V_lo_W(wn2_0), -4);
+                const HVX_VectorPair ws3 = Q6_W_vshuff_VVR(Q6_V_lo_W(ws2_0), Q6_V_lo_W(ws2_0), -4);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_lo_W(wn3), Q6_V_lo_W(ws3), b + 0u);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_hi_W(wn3), Q6_V_hi_W(ws3), b + 1u);
+            }
+            {
+                const HVX_VectorPair wn3 = Q6_W_vshuff_VVR(Q6_V_hi_W(wn2_0), Q6_V_hi_W(wn2_0), -4);
+                const HVX_VectorPair ws3 = Q6_W_vshuff_VVR(Q6_V_hi_W(ws2_0), Q6_V_hi_W(ws2_0), -4);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_lo_W(wn3), Q6_V_lo_W(ws3), b + 2u);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_hi_W(wn3), Q6_V_hi_W(ws3), b + 3u);
+            }
+
+            const HVX_VectorPair wn2_1 = Q6_W_vshuff_VVR(Q6_V_hi_W(wn1), Q6_V_hi_W(wn1), -2);
+            const HVX_VectorPair ws2_1 = Q6_W_vshuff_VVR(Q6_V_hi_W(ws1), Q6_V_hi_W(ws1), -2);
+            {
+                const HVX_VectorPair wn3 = Q6_W_vshuff_VVR(Q6_V_lo_W(wn2_1), Q6_V_lo_W(wn2_1), -4);
+                const HVX_VectorPair ws3 = Q6_W_vshuff_VVR(Q6_V_lo_W(ws2_1), Q6_V_lo_W(ws2_1), -4);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_lo_W(wn3), Q6_V_lo_W(ws3), b + 4u);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_hi_W(wn3), Q6_V_hi_W(ws3), b + 5u);
+            }
+            {
+                const HVX_VectorPair wn3 = Q6_W_vshuff_VVR(Q6_V_hi_W(wn2_1), Q6_V_hi_W(wn2_1), -4);
+                const HVX_VectorPair ws3 = Q6_W_vshuff_VVR(Q6_V_hi_W(ws2_1), Q6_V_hi_W(ws2_1), -4);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_lo_W(wn3), Q6_V_lo_W(ws3), b + 6u);
+                HTP_DQ_BITCOS_EMIT_BLK(Q6_V_hi_W(wn3), Q6_V_hi_W(ws3), b + 7u);
             }
         }
-        HVX_Vector vnz = v_nz_pack;
-        HVX_Vector vsg = v_sg_pack;
-        v_nz_pack = Q6_V_vror_VR(v_nz_pack, 16);
-        v_sg_pack = Q6_V_vror_VR(v_sg_pack, 16);
+        HTP_DQ_BITCOS_FLUSH_CHUNK();
+    }
 
-        // Replicate low 16 bytes 8x each: 1B -> 2B -> 4B -> 8B (3 shuffles, 0 LUTs)
-        vnz = Q6_V_lo_W(Q6_W_vshuff_VVR(vnz, vnz, -1));
-        vnz = Q6_V_lo_W(Q6_W_vshuff_VVR(vnz, vnz, -2));
-        vnz = Q6_V_lo_W(Q6_W_vshuff_VVR(vnz, vnz, -4));
-        vsg = Q6_V_lo_W(Q6_W_vshuff_VVR(vsg, vsg, -1));
-        vsg = Q6_V_lo_W(Q6_W_vshuff_VVR(vsg, vsg, -2));
-        vsg = Q6_V_lo_W(Q6_W_vshuff_VVR(vsg, vsg, -4));
+    if (n_full8 < n_blocks) {
+        uint8_t tail_nz[128] __attribute__((aligned(128)));
+        uint8_t tail_sg[128] __attribute__((aligned(128)));
+        const size_t rem_b = (size_t) (n_blocks - n_full8) * 16u;
+        memset(tail_nz, 0, sizeof(tail_nz));
+        memset(tail_sg, 0, sizeof(tail_sg));
+        memcpy(tail_nz, nz_masks   + (size_t) n_full8 * 16u, rem_b);
+        memcpy(tail_sg, sign_masks + (size_t) n_full8 * 16u, rem_b);
 
-        const HVX_VectorPred q_nz  = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV(vnz, v_bit_mask), v_bit_mask);
-        const HVX_VectorPred q_neg = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV(vsg, v_bit_mask), v_bit_mask);
+        HVX_Vector v_nz_pack = *(const HVX_Vector *) tail_nz;
+        HVX_Vector v_sg_pack = *(const HVX_Vector *) tail_sg;
+        HVX_Vector v_nz_cnt  = v_zero;
+        HVX_Vector v_neg_cnt = v_zero;
 
-        const HVX_Vector v_signed = Q6_V_vmux_QVV(q_neg, v_neg_s8, v_pos_s8);
-        const HVX_Vector v_w      = Q6_V_vmux_QVV(q_nz, v_signed, v_zero);
-        const HVX_Vector v_abs    = Q6_V_vmux_QVV(q_nz, v_pos_s8, v_zero);
-        vdst[b] = v_w;
+        for (uint32_t b = n_full8; b < n_blocks; ++b) {
+            HVX_Vector vnz = v_nz_pack;
+            HVX_Vector vsg = v_sg_pack;
+            v_nz_pack = Q6_V_vror_VR(v_nz_pack, 16);
+            v_sg_pack = Q6_V_vror_VR(v_sg_pack, 16);
+            vnz = Q6_V_lo_W(Q6_W_vshuff_VVR(vnz, vnz, -1));
+            vnz = Q6_V_lo_W(Q6_W_vshuff_VVR(vnz, vnz, -2));
+            vnz = Q6_V_lo_W(Q6_W_vshuff_VVR(vnz, vnz, -4));
+            vsg = Q6_V_lo_W(Q6_W_vshuff_VVR(vsg, vsg, -1));
+            vsg = Q6_V_lo_W(Q6_W_vshuff_VVR(vsg, vsg, -2));
+            vsg = Q6_V_lo_W(Q6_W_vshuff_VVR(vsg, vsg, -4));
+            HTP_DQ_BITCOS_EMIT_BLK(vnz, vsg, b);
+        }
+        HTP_DQ_BITCOS_FLUSH_CHUNK();
+    }
 
-        // v_abs is in [0, 127], so signed Q6_Wh_vunpack_Vb is exact.
-        // Q6_Wh_vunpack_Vb places bytes 0..63 in lo and bytes 64..127 in hi (linear order).
-        const HVX_VectorPair wp_w = Q6_Wh_vunpack_Vb(v_w);
-        const HVX_VectorPair wp_a = Q6_Wh_vunpack_Vb(v_abs);
-        v_sum_h0 = Q6_Vh_vadd_VhVh(v_sum_h0, Q6_V_lo_W(wp_w));
-        v_sum_h1 = Q6_Vh_vadd_VhVh(v_sum_h1, Q6_V_hi_W(wp_w));
-        v_l1_h0  = Q6_Vh_vadd_VhVh(v_l1_h0,  Q6_V_lo_W(wp_a));
-        v_l1_h1  = Q6_Vh_vadd_VhVh(v_l1_h1,  Q6_V_hi_W(wp_a));
+#undef HTP_DQ_BITCOS_EMIT_BLK
+#undef HTP_DQ_BITCOS_FLUSH_CHUNK
 
-        if (++chunk_cnt == 128u || b + 1u == n_blocks) {
-            // Fold rows 0+2 (lo 32) and rows 1+3 (hi 32), then fold halves into cols 0..31.
-            const HVX_Vector s_r01  = Q6_Vh_vadd_VhVh(v_sum_h0, v_sum_h1);
-            const HVX_Vector l_r01  = Q6_Vh_vadd_VhVh(v_l1_h0,  v_l1_h1);
-            const HVX_Vector s_c32h = Q6_Vh_vadd_VhVh(s_r01, Q6_V_vror_VR(s_r01, 64));
-            const HVX_Vector l_c32h = Q6_Vh_vadd_VhVh(l_r01, Q6_V_vror_VR(l_r01, 64));
-            // Q6_Ww_vunpack_Vh places halfwords 0..31 linearly into lo as 32 int32 lanes.
-            v_sum_w = Q6_Vw_vadd_VwVw(v_sum_w, Q6_V_lo_W(Q6_Ww_vunpack_Vh(s_c32h)));
-            v_l1_w  = Q6_Vw_vadd_VwVw(v_l1_w,  Q6_V_lo_W(Q6_Ww_vunpack_Vh(l_c32h)));
-            v_sum_h0 = v_zero; v_sum_h1 = v_zero;
-            v_l1_h0  = v_zero; v_l1_h1  = v_zero;
-            chunk_cnt = 0u;
+    *(HVX_Vector *) sum_w_32 = v_net_total_w;
+    *(HVX_Vector *) l1_w_32  = v_tot_total_w;
+    for (uint32_t c = 0u; c < 32u; ++c) {
+        const int32_t qs     = (int32_t) q_scales_128[c];
+        const int32_t abs_qs = (qs < 0) ? -qs : qs;
+        sum_w_32[c] *= qs;
+        l1_w_32[c]  *= abs_qs;
+    }
+}
+
+static inline HVX_Vector hvx_dq_splat_f32(float f) {
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return Q6_V_vsplat_R((int32_t) bits);
+}
+
+// Native HVX OASIS bulk activation quantizer: quantizes 128 FP32 inputs per iteration to
+// symmetric INT8 [-127, 127] with NaN/Inf sanitization, then masks sparse outlier channels to 0.
+// Requires k_dim % 128 == 0 and 128-byte aligned x_f32 and x_bulk_q8_out.
+static inline void hvx_dq_oasis_quantize_bulk_f32(
+        const float * __restrict          x_f32,
+        uint32_t                          k_dim,
+        const htp_dq_oasis_split_t *      split,
+        int8_t * __restrict               x_bulk_q8_out) {
+    const float inv_scale = (split && split->bulk_scale > 0.0f && isfinite(split->bulk_scale))
+                          ? (1.0f / split->bulk_scale) : 0.0f;
+    const HVX_Vector v_inv      = hvx_dq_splat_f32(inv_scale);
+    const HVX_Vector v_p127     = hvx_dq_splat_f32(127.0f);
+    const HVX_Vector v_n127     = hvx_dq_splat_f32(-127.0f);
+    const HVX_Vector v_p05      = hvx_dq_splat_f32(0.5f);
+    const HVX_Vector v_exp_mask = Q6_V_vsplat_R(0x7F800000);
+    const HVX_Vector v_sgn_mask = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector v_zero     = Q6_V_vzero();
+
+    const HVX_Vector * __restrict vsrc = (const HVX_Vector *) x_f32;
+    HVX_Vector * __restrict       vdst = (HVX_Vector *) x_bulk_q8_out;
+    const uint32_t n_blk128 = k_dim >> 7;
+
+    #pragma clang loop unroll(disable)
+    for (uint32_t b = 0u; b < n_blk128; ++b) {
+        HVX_Vector q32[4];
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            HVX_Vector vx = vsrc[b * 4u + (uint32_t) j];
+            const HVX_VectorPred q_nf = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(vx, v_exp_mask), v_exp_mask);
+            vx = Q6_V_vmux_QVV(q_nf, v_zero, vx);
+            HVX_Vector vq = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vx, v_inv));
+            vq = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(vq, v_n127), v_p127);
+            const HVX_Vector v_half = Q6_V_vor_VV(v_p05, Q6_V_vand_VV(vq, v_sgn_mask));
+            const HVX_Vector v_rnd  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(vq, v_half));
+            q32[j] = Q6_Vw_equals_Vsf(v_rnd);
+        }
+        const HVX_Vector h01 = Q6_Vh_vpack_VwVw_sat(q32[1], q32[0]);
+        const HVX_Vector h23 = Q6_Vh_vpack_VwVw_sat(q32[3], q32[2]);
+        vdst[b] = Q6_Vb_vpack_VhVh_sat(h23, h01);
+    }
+
+    if (split) {
+        for (uint32_t o = 0u; o < split->count; ++o) {
+            const uint32_t idx = (uint32_t) split->idx[o];
+            if (idx < k_dim) {
+                x_bulk_q8_out[idx] = 0;
+            }
         }
     }
-    (void) v_one_s8;
-    *(HVX_Vector *) sum_w_32 = v_sum_w;
-    *(HVX_Vector *) l1_w_32  = v_l1_w;
 }
 #endif // __hexagon__ && __HVX__
 
@@ -359,7 +447,8 @@ static inline void htp_dq_oasis_split_quantize(
     double sum_sq = 0.0;
     float  max_all = 0.0f;
     for (uint32_t k = 0u; k < k_dim; ++k) {
-        const float a = fabsf(x_f32[k]);
+        const float v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+        const float a = fabsf(v);
         sum_sq += (double) a * (double) a;
         if (a > max_all) {
             max_all = a;
@@ -369,11 +458,13 @@ static inline void htp_dq_oasis_split_quantize(
     const float thr = rms * outlier_ratio;
     split_out->naive_scale = (max_all > 0.0f) ? (max_all / 127.0f) : 0.0f;
 
-    // Select top max_outliers channels exceeding thr (insertion sort in O(K * max_outliers))
+    // Select top max_outliers channels exceeding thr (O(K * max_outliers), guard uint16 idx)
     float    top_abs[HTP_DQ_MAX_OUTLIERS];
     uint32_t cnt = 0u;
-    for (uint32_t k = 0u; k < k_dim; ++k) {
-        const float a = fabsf(x_f32[k]);
+    const uint32_t k_lim = (k_dim < 65536u) ? k_dim : 65536u;
+    for (uint32_t k = 0u; k < k_lim; ++k) {
+        const float v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+        const float a = fabsf(v);
         if (a <= thr || max_outliers == 0u) {
             continue;
         }
@@ -387,7 +478,7 @@ static inline void htp_dq_oasis_split_quantize(
             }
             top_abs[pos]        = a;
             split_out->idx[pos] = (uint16_t) k;
-            split_out->val[pos] = x_f32[k];
+            split_out->val[pos] = v;
         } else if (a > top_abs[max_outliers - 1u]) {
             uint32_t pos = max_outliers - 1u;
             while (pos > 0u && a > top_abs[pos - 1u]) {
@@ -398,7 +489,7 @@ static inline void htp_dq_oasis_split_quantize(
             }
             top_abs[pos]        = a;
             split_out->idx[pos] = (uint16_t) k;
-            split_out->val[pos] = x_f32[k];
+            split_out->val[pos] = v;
         }
     }
     split_out->count = cnt;
@@ -408,13 +499,14 @@ static inline void htp_dq_oasis_split_quantize(
     for (uint32_t k = 0u; k < k_dim; ++k) {
         bool is_out = false;
         for (uint32_t o = 0u; o < cnt; ++o) {
-            if (split_out->idx[o] == (uint16_t) k) {
+            if ((uint32_t) split_out->idx[o] == k) {
                 is_out = true;
                 break;
             }
         }
         if (!is_out) {
-            const float a = fabsf(x_f32[k]);
+            const float v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+            const float a = fabsf(v);
             if (a > max_bulk) {
                 max_bulk = a;
             }
@@ -426,7 +518,7 @@ static inline void htp_dq_oasis_split_quantize(
     for (uint32_t k = 0u; k < k_dim; ++k) {
         bool is_out = false;
         for (uint32_t o = 0u; o < cnt; ++o) {
-            if (split_out->idx[o] == (uint16_t) k) {
+            if ((uint32_t) split_out->idx[o] == k) {
                 is_out = true;
                 break;
             }
@@ -434,7 +526,8 @@ static inline void htp_dq_oasis_split_quantize(
         if (is_out) {
             x_bulk_q8_out[k] = 0;
         } else {
-            const float   q = x_f32[k] * inv_scale;
+            const float   v = isfinite(x_f32[k]) ? x_f32[k] : 0.0f;
+            const float   q = v * inv_scale;
             const int32_t r = (int32_t) (q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
             x_bulk_q8_out[k] = (int8_t) (r > 127 ? 127 : (r < -127 ? -127 : r));
         }
@@ -461,10 +554,11 @@ static inline float htp_dq_oasis_bitcos_dot(
         }
         acc += (float) bsum * split->bulk_scale * row_blks[b].scale;
     }
-    // Add exact FP32 sparse outlier residual
+    // Add exact FP32 sparse outlier residual (bounds-checked against n_blks)
     for (uint32_t o = 0u; o < split->count; ++o) {
         const uint32_t k      = (uint32_t) split->idx[o];
         const uint32_t b      = k / HTP_DQ_BLOCK_ELEMS;
+        if (b >= n_blks) continue;
         const uint32_t i      = k % HTP_DQ_BLOCK_ELEMS;
         const uint32_t is_nz  = (row_blks[b].nz_mask[i >> 3] >> (i & 7u)) & 1u;
         const uint32_t is_neg = (row_blks[b].sign_mask[i >> 3] >> (i & 7u)) & 1u;
