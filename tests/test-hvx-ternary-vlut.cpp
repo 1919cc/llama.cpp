@@ -312,6 +312,56 @@ static int suite6_tsar_batched_128x4_mtp() {
     return (max_diff == 0 && saved_lut_bytes_n4 == 393216u) ? 0 : 1;
 }
 
+static int suite7_epilogue_scale_bias_and_nan_guards() {
+    int32_t dot[HVX_TVLUT_M];
+    float   d_row[HVX_TVLUT_M];
+    float   bias[HVX_TVLUT_M];
+    float   acc[HVX_TVLUT_M];
+    float   ref[HVX_TVLUT_M];
+
+    const uint32_t valid_rows = 97u;
+    const float    act_scale  = 0.03125f;
+    for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+        dot[r]   = static_cast<int32_t>(r) * 19 - 900;
+        d_row[r] = 0.005f * static_cast<float>(static_cast<int32_t>(r % 17u) - 8);
+        bias[r]  = -0.25f + 0.01f * static_cast<float>(r);
+        acc[r]   = (r < valid_rows) ? (0.5f - 0.02f * static_cast<float>(r)) : -123.5f;
+        ref[r]   = (r < valid_rows) ? (acc[r] + (d_row[r] * act_scale) * static_cast<float>(dot[r]) + bias[r]) : -123.5f;
+    }
+
+    // Inject NaN / +Inf / -Inf / overflow hazards into active lanes
+    d_row[3] = std::nanf("");
+    ref[3]   = acc[3] + bias[3];
+    acc[5]   = INFINITY;
+    ref[5]   = (d_row[5] * act_scale) * static_cast<float>(dot[5]) + bias[5];
+    bias[7]  = -INFINITY;
+    ref[7]   = acc[7] + (d_row[7] * act_scale) * static_cast<float>(dot[7]);
+    d_row[9] = 1e38f;
+    dot[9]   = 100000;
+    ref[9]   = 0.0f; // overflow quarantined to 0.0f
+
+    hvx_tvlut_apply_scale_bias_f32(acc, dot, d_row, bias, act_scale, valid_rows);
+
+    float max_diff = 0.0f;
+    int   bad      = 0;
+    for (uint32_t r = 0; r < HVX_TVLUT_M; ++r) {
+        if (!std::isfinite(acc[r])) bad++;
+        const float df = std::fabs(acc[r] - ref[r]);
+        if (df > max_diff) max_diff = df;
+    }
+
+    // Non-finite act_scale, null pointers, and valid_rows==0 must be safe no-ops
+    const float snap0 = acc[0];
+    hvx_tvlut_apply_scale_bias_f32(acc, dot, d_row, bias, std::nanf(""), valid_rows);
+    hvx_tvlut_apply_scale_bias_f32(acc, dot, d_row, NULL, INFINITY, valid_rows);
+    hvx_tvlut_apply_scale_bias_f32(acc, dot, d_row, bias, act_scale, 0u);
+    hvx_tvlut_apply_scale_bias_f32(NULL, dot, d_row, bias, act_scale, valid_rows);
+    if (acc[0] != snap0 || acc[valid_rows] != -123.5f) bad++;
+
+    std::printf("SUITE7_EPILOGUE_NAN_GUARDS valid_rows=%u max_diff=%.2e bad=%d\n", valid_rows, max_diff, bad);
+    return (bad == 0 && max_diff <= 1e-6f) ? 0 : 1;
+}
+
 int main() {
     int fails = 0;
     fails += suite1_lossless_pack_bpw();
@@ -320,6 +370,7 @@ int main() {
     fails += suite4_lut_build_and_footprint();
     fails += suite5_tsar_register_resident_gemv();
     fails += suite6_tsar_batched_128x4_mtp();
-    std::printf("HVX_TERNARY_VLUT_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
+    fails += suite7_epilogue_scale_bias_and_nan_guards();
+    std::printf("HVX_TERNARY_VLUT_SUITES_PASSED=%d/7 FAILS=%d\n", 7 - fails, fails);
     return fails ? 1 : 0;
 }

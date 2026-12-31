@@ -250,6 +250,62 @@ static int suite5_tsar_zero_lut_gemv_and_batched() {
     return (max_diff == 0) ? 0 : 1;
 }
 
+static int suite6_fp16_scale_bias_epilogue_and_nan_guards() {
+    int32_t  dot[HVX_BITCOS_M];
+    uint16_t d_f16[HVX_BITCOS_M];
+    float    bias[HVX_BITCOS_M];
+    float    acc[HVX_BITCOS_M];
+    float    ref[HVX_BITCOS_M];
+
+    const uint32_t valid_rows = 109u;
+    const float    act_scale  = 0.0625f;
+    for (uint32_t r = 0; r < HVX_BITCOS_M; ++r) {
+        dot[r] = static_cast<int32_t>(r) * 23 - 1100;
+        const float s = (r == 2u) ? 0.0f : (0.015625f * static_cast<float>(static_cast<int32_t>(r % 19u) - 9));
+        d_f16[r] = f32_to_f16_bits(s);
+        bias[r]  = 0.125f - 0.005f * static_cast<float>(r);
+        acc[r]   = (r < valid_rows) ? (-0.75f + 0.01f * static_cast<float>(r)) : 456.25f;
+        const float df = hvx_bitcos_fp16_to_f32_safe(d_f16[r]);
+        ref[r]   = (r < valid_rows) ? (acc[r] + (df * act_scale) * static_cast<float>(dot[r]) + bias[r]) : 456.25f;
+    }
+
+    // Exercise FP16 subnormal (0x0010 = 2^-20), FP16 NaN (0x7E00), FP16 +Inf (0x7C00), FP16 -Inf (0xFC00)
+    d_f16[1] = 0x0010u; // subnormal = 16 * 2^-24 = 2^-20
+    ref[1]   = acc[1] + (std::ldexp(1.0f, -20) * act_scale) * static_cast<float>(dot[1]) + bias[1];
+    d_f16[3] = 0x7E00u; // FP16 qNaN -> 0.0f
+    ref[3]   = acc[3] + bias[3];
+    d_f16[4] = 0x7C00u; // FP16 +Inf -> 0.0f
+    ref[4]   = acc[4] + bias[4];
+    d_f16[5] = 0xFC00u; // FP16 -Inf -> 0.0f
+    ref[5]   = acc[5] + bias[5];
+    acc[6]   = std::nanf("");
+    ref[6]   = (hvx_bitcos_fp16_to_f32_safe(d_f16[6]) * act_scale) * static_cast<float>(dot[6]) + bias[6];
+    bias[7]  = INFINITY;
+    ref[7]   = acc[7] + (hvx_bitcos_fp16_to_f32_safe(d_f16[7]) * act_scale) * static_cast<float>(dot[7]);
+
+    hvx_bitcos_apply_fp16_scale_bias_f32(acc, dot, d_f16, bias, act_scale, valid_rows);
+
+    float max_diff = 0.0f;
+    int   bad      = 0;
+    for (uint32_t r = 0; r < HVX_BITCOS_M; ++r) {
+        if (!std::isfinite(acc[r])) bad++;
+        const float df = std::fabs(acc[r] - ref[r]);
+        if (df > max_diff) max_diff = df;
+    }
+
+    // Fail-safe no-op guards
+    const float snap0 = acc[0];
+    hvx_bitcos_apply_fp16_scale_bias_f32(acc, dot, d_f16, bias, std::nanf(""), valid_rows);
+    hvx_bitcos_apply_fp16_scale_bias_f32(acc, dot, d_f16, NULL, -INFINITY, valid_rows);
+    hvx_bitcos_apply_fp16_scale_bias_f32(acc, dot, d_f16, bias, act_scale, 0u);
+    hvx_bitcos_apply_fp16_scale_bias_f32(NULL, dot, d_f16, bias, act_scale, valid_rows);
+    if (acc[0] != snap0 || acc[valid_rows] != 456.25f) bad++;
+
+    std::printf("[Suite 6] FP16-Scale Epilogue & NaN/Subnormal Guards (valid=%u): max_diff=%.2e bad=%d\n",
+        valid_rows, max_diff, bad);
+    return (bad == 0 && max_diff <= 1e-6f) ? 0 : 1;
+}
+
 int main() {
     int fails = 0;
     fails += suite1_compact_stream_bpw_and_roundtrip();
@@ -257,6 +313,7 @@ int main() {
     fails += suite3_worst_case_overflow_and_allzero();
     fails += suite4_lut_build_throughput();
     fails += suite5_tsar_zero_lut_gemv_and_batched();
-    std::printf("HVX_BITCOS_TERNARY_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
+    fails += suite6_fp16_scale_bias_epilogue_and_nan_guards();
+    std::printf("HVX_BITCOS_TERNARY_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
     return fails ? 1 : 0;
 }

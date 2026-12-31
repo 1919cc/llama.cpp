@@ -293,6 +293,69 @@ static inline void hvx_bitcos_tsar_gemv_128x4_i32_scalar(
     hvx_bitcos_tsar_gemv_128x1_i32_scalar(out4 + 3u * HVX_BITCOS_M, tiles, act3, n_groups);
 }
 
+static inline int hvx_bitcos_isfinite_f32(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    return (u & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline float hvx_bitcos_sanitize_f32(float x) {
+    return hvx_bitcos_isfinite_f32(x) ? x : 0.0f;
+}
+
+// Portable IEEE-754 binary16 -> binary32 decode (zero-libm, NaN/Inf mapped to 0.0f).
+static inline float hvx_bitcos_fp16_to_f32_safe(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp  = (uint32_t) ((h >> 10) & 0x1Fu);
+    const uint32_t mant = (uint32_t) (h & 0x03FFu);
+    uint32_t bits = 0u;
+    if (exp == 0x1Fu) {
+        return 0.0f;
+    } else if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t  e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FFu;
+            bits = sign | ((uint32_t) (e + 127) << 23) | (m << 13);
+        }
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+// Portable FP32 scale + optional bias epilogue consuming compact BITCOS uint16_t FP16 row scales:
+// acc_f32[r] += (float) dot_i32[r] * fp16(d_f16[r]) * act_scale (+ bias_opt[r]).
+// Quarantines NaN/Inf inputs and overflows to 0.0f; leaves rows >= valid_rows untouched.
+static inline void hvx_bitcos_apply_fp16_scale_bias_f32(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const uint16_t * __restrict__ d_f16,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_f16 == NULL ||
+        valid_rows == 0u || !hvx_bitcos_isfinite_f32(act_scale)) {
+        return;
+    }
+    const uint32_t rows = (valid_rows < HVX_BITCOS_M) ? valid_rows : HVX_BITCOS_M;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const float d    = hvx_bitcos_fp16_to_f32_safe(d_f16[r]);
+        const float acc  = hvx_bitcos_sanitize_f32(acc_f32[r]);
+        const float bias = (bias_opt != NULL) ? hvx_bitcos_sanitize_f32(bias_opt[r]) : 0.0f;
+        const float val  = acc + (d * act_scale) * (float) dot_i32[r] + bias;
+        acc_f32[r] = hvx_bitcos_sanitize_f32(val);
+    }
+}
+
 #ifdef __HVX_ARCH__
 
 // T-SAR in-register HVX 4-bit subset-sum basis at even halfwords 2*c (c=0..15).
@@ -630,6 +693,98 @@ static inline void hvx_bitcos_tsar_gemv_128x4_i32(
         HVX_BITCOS_TSAR_WIDEN(a2e, a2o, 8u);
         HVX_BITCOS_TSAR_WIDEN(a3e, a3o, 12u);
         #undef HVX_BITCOS_TSAR_WIDEN
+    }
+}
+
+static inline HVX_Vector hvx_bitcos_splat_f32(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return Q6_V_vsplat_R((int32_t) u);
+}
+
+static inline HVX_Vector hvx_bitcos_sanitize_f32_hvx(HVX_Vector v) {
+    const HVX_Vector     exp_mask = Q6_V_vsplat_R(0x7F800000);
+    const HVX_VectorPred bad      = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v, exp_mask), exp_mask);
+    return Q6_V_vmux_QVV(bad, Q6_V_vzero(), v);
+}
+
+static inline HVX_Vector hvx_bitcos_mul_f32_hvx(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vmpy_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+#endif
+}
+
+static inline HVX_Vector hvx_bitcos_add_f32_hvx(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vadd_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+#endif
+}
+
+static inline HVX_VectorPair hvx_bitcos_fp16_to_f32_pair_hvx(HVX_Vector vh) {
+    const HVX_Vector v_one_hf = Q6_Vh_vsplat_R(0x3C00);
+    // Quarantine FP16 NaN/Inf (exp == 0x1F) before widen so both v81+ and <v81 map bad scales to 0.0f.
+    const HVX_Vector     v_em  = Q6_Vh_vsplat_R(0x7C00);
+    const HVX_VectorPred bad_h = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(vh, v_em), v_em);
+    const HVX_Vector     v_ok  = Q6_V_vmux_QVV(bad_h, Q6_V_vzero(), vh);
+#if __HVX_ARCH__ >= 81
+    return Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v_ok), v_one_hf);
+#else
+    HVX_VectorPair pq = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(v_ok), v_one_hf);
+    return Q6_W_vcombine_VV(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(pq)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(pq)));
+#endif
+}
+
+// HVX vectorized FP32 epilogue consuming uint16_t FP16 scales directly (0 spills, NaN/Inf sanitized).
+static inline void hvx_bitcos_apply_fp16_scale_bias_f32_hvx(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const uint16_t * __restrict__ d_f16,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_f16 == NULL ||
+        valid_rows == 0u || !hvx_bitcos_isfinite_f32(act_scale)) {
+        return;
+    }
+    const uint32_t   rows  = (valid_rows < HVX_BITCOS_M) ? valid_rows : HVX_BITCOS_M;
+    const HVX_Vector v_asc = hvx_bitcos_splat_f32(act_scale);
+    const uint32_t   n64   = rows >> 6;
+    const uint32_t   nloe  = rows & 63u;
+    for (uint32_t i = 0; i < n64; ++i) {
+        const uint32_t       base = i << 6;
+        const HVX_Vector     vh   = *(const HVX_UVector *) (d_f16 + base);
+        const HVX_VectorPair dp   = hvx_bitcos_fp16_to_f32_pair_hvx(vh);
+        const HVX_Vector     d_lo = hvx_bitcos_sanitize_f32_hvx(Q6_V_lo_W(dp));
+        const HVX_Vector     d_hi = hvx_bitcos_sanitize_f32_hvx(Q6_V_hi_W(dp));
+
+        HVX_Vector vdot0 = Q6_Vsf_equals_Vw(*(const HVX_UVector *) (dot_i32 + base));
+        HVX_Vector vacc0 = hvx_bitcos_sanitize_f32_hvx(*(const HVX_UVector *) (acc_f32 + base));
+        HVX_Vector out0  = hvx_bitcos_add_f32_hvx(
+            vacc0, hvx_bitcos_mul_f32_hvx(hvx_bitcos_mul_f32_hvx(d_lo, v_asc), vdot0));
+        if (bias_opt != NULL) {
+            out0 = hvx_bitcos_add_f32_hvx(out0, hvx_bitcos_sanitize_f32_hvx(*(const HVX_UVector *) (bias_opt + base)));
+        }
+        *(HVX_UVector *) (acc_f32 + base) = hvx_bitcos_sanitize_f32_hvx(out0);
+
+        const uint32_t off1 = base + 32u;
+        HVX_Vector vdot1 = Q6_Vsf_equals_Vw(*(const HVX_UVector *) (dot_i32 + off1));
+        HVX_Vector vacc1 = hvx_bitcos_sanitize_f32_hvx(*(const HVX_UVector *) (acc_f32 + off1));
+        HVX_Vector out1  = hvx_bitcos_add_f32_hvx(
+            vacc1, hvx_bitcos_mul_f32_hvx(hvx_bitcos_mul_f32_hvx(d_hi, v_asc), vdot1));
+        if (bias_opt != NULL) {
+            out1 = hvx_bitcos_add_f32_hvx(out1, hvx_bitcos_sanitize_f32_hvx(*(const HVX_UVector *) (bias_opt + off1)));
+        }
+        *(HVX_UVector *) (acc_f32 + off1) = hvx_bitcos_sanitize_f32_hvx(out1);
+    }
+    if (nloe) {
+        const uint32_t base = n64 << 6;
+        hvx_bitcos_apply_fp16_scale_bias_f32(
+            acc_f32 + base, dot_i32 + base, d_f16 + base,
+            bias_opt != NULL ? (bias_opt + base) : NULL, act_scale, nloe);
     }
 }
 

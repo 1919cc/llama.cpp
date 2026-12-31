@@ -301,6 +301,40 @@ static inline void hvx_tvlut_tsar_gemv_128x4_i32_scalar(
     }
 }
 
+static inline int hvx_tvlut_isfinite_f32(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    return (u & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline float hvx_tvlut_sanitize_f32(float x) {
+    return hvx_tvlut_isfinite_f32(x) ? x : 0.0f;
+}
+
+// Portable FP32 scale + optional bias epilogue for 1.67-bpw ternary GEMV tiles:
+// acc_f32[r] += (float) dot_i32[r] * d_row[r] * act_scale (+ bias_opt[r]).
+// Quarantines NaN/Inf inputs and overflows to 0.0f; leaves rows >= valid_rows untouched.
+static inline void hvx_tvlut_apply_scale_bias_f32(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const float * __restrict__ d_row,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_row == NULL ||
+        valid_rows == 0u || !hvx_tvlut_isfinite_f32(act_scale)) {
+        return;
+    }
+    const uint32_t rows = (valid_rows < HVX_TVLUT_M) ? valid_rows : HVX_TVLUT_M;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const float d    = hvx_tvlut_sanitize_f32(d_row[r]);
+        const float acc  = hvx_tvlut_sanitize_f32(acc_f32[r]);
+        const float bias = (bias_opt != NULL) ? hvx_tvlut_sanitize_f32(bias_opt[r]) : 0.0f;
+        const float val  = acc + (d * act_scale) * (float) dot_i32[r] + bias;
+        acc_f32[r] = hvx_tvlut_sanitize_f32(val);
+    }
+}
+
 #ifdef __HVX_ARCH__
 
 // T-SAR (arXiv:2511.13676) triad basis vectors at even halfwords 2*k (k=0..26) for
@@ -717,6 +751,70 @@ static inline void hvx_tvlut_tsar_gemv_128x4_i32(
         hvx_tvlut_widen_acc_i16_to_mem(e1, o1, ov + 4,  acc);
         hvx_tvlut_widen_acc_i16_to_mem(e2, o2, ov + 8,  acc);
         hvx_tvlut_widen_acc_i16_to_mem(e3, o3, ov + 12, acc);
+    }
+}
+
+static inline HVX_Vector hvx_tvlut_splat_f32(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return Q6_V_vsplat_R((int32_t) u);
+}
+
+static inline HVX_Vector hvx_tvlut_sanitize_f32_hvx(HVX_Vector v) {
+    const HVX_Vector     exp_mask = Q6_V_vsplat_R(0x7F800000);
+    const HVX_VectorPred bad      = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v, exp_mask), exp_mask);
+    return Q6_V_vmux_QVV(bad, Q6_V_vzero(), v);
+}
+
+static inline HVX_Vector hvx_tvlut_mul_f32_hvx(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vmpy_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+#endif
+}
+
+static inline HVX_Vector hvx_tvlut_add_f32_hvx(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vadd_VsfVsf(a, b);
+#else
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+#endif
+}
+
+// HVX vectorized FP32 scale + optional bias epilogue for 1.67-bpw ternary tiles (0 spills, NaN/Inf sanitized).
+static inline void hvx_tvlut_apply_scale_bias_f32_hvx(
+        float * __restrict__ acc_f32,
+        const int32_t * __restrict__ dot_i32,
+        const float * __restrict__ d_row,
+        const float * __restrict__ bias_opt,
+        float act_scale,
+        uint32_t valid_rows) {
+    if (acc_f32 == NULL || dot_i32 == NULL || d_row == NULL ||
+        valid_rows == 0u || !hvx_tvlut_isfinite_f32(act_scale)) {
+        return;
+    }
+    const uint32_t   rows  = (valid_rows < HVX_TVLUT_M) ? valid_rows : HVX_TVLUT_M;
+    const HVX_Vector v_asc = hvx_tvlut_splat_f32(act_scale);
+    const uint32_t   nvec  = rows >> 5;
+    const uint32_t   nloe  = rows & 31u;
+    for (uint32_t i = 0; i < nvec; ++i) {
+        const uint32_t off = i << 5;
+        HVX_Vector vdot = Q6_Vsf_equals_Vw(*(const HVX_UVector *) (dot_i32 + off));
+        HVX_Vector vd   = hvx_tvlut_sanitize_f32_hvx(*(const HVX_UVector *) (d_row + off));
+        HVX_Vector vacc = hvx_tvlut_sanitize_f32_hvx(*(const HVX_UVector *) (acc_f32 + off));
+        HVX_Vector term = hvx_tvlut_mul_f32_hvx(hvx_tvlut_mul_f32_hvx(vd, v_asc), vdot);
+        HVX_Vector out  = hvx_tvlut_add_f32_hvx(vacc, term);
+        if (bias_opt != NULL) {
+            out = hvx_tvlut_add_f32_hvx(out, hvx_tvlut_sanitize_f32_hvx(*(const HVX_UVector *) (bias_opt + off)));
+        }
+        *(HVX_UVector *) (acc_f32 + off) = hvx_tvlut_sanitize_f32_hvx(out);
+    }
+    if (nloe) {
+        const uint32_t base = nvec << 5;
+        hvx_tvlut_apply_scale_bias_f32(
+            acc_f32 + base, dot_i32 + base, d_row + base,
+            bias_opt != NULL ? (bias_opt + base) : NULL, act_scale, nloe);
     }
 }
 
