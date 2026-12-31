@@ -24,7 +24,9 @@
 #include <deque>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <initializer_list>
+#include <limits>
 
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
@@ -216,6 +218,7 @@ int    opt_opqueue   = 8;    // max number of pending batches
 int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = -1;   // -1 = predictive sleep-then-poll, 0 = block, 1 = spin, >1 = hybrid ms
 int    opt_host_uclamp = -1; // -1 = phase-aware (boost on prefill, 0 on decode), 0 = off, 1 = 320, >1 = exact uclamp_min
+int    opt_fastrpc_qos = -1; // -1 = auto (burst/hp/burst_pinned only), 0 = off, 1 = pm_qos, 2 = adaptive
 int    opt_auto_cap_prefill = 0; // cap compute clocks when cumulative prefill tokens >= N (0 = off)
 int    opt_clk_fd    = -1;   // optional live DSP clock telemetry file (GGML_HEXAGON_CLK_FILE)
 int    opt_opfusion  = 1;    // enable/disable op fusion
@@ -371,20 +374,20 @@ struct ggml_hexagon_event {
 
 struct ggml_hexagon_session {
     std::string      name;
-    remote_handle64  handle;
-    dspqueue_t       queue;
-    uint32_t         session_id;
-    uint32_t         domain_id;
-    uint64_t         queue_id;
-    int              phys_idx;
-    int              virt_idx;
-    bool             valid_session;
-    bool             valid_handle;
-    bool             valid_queue;
-    bool             valid_iface;
+    remote_handle64  handle        = 0;
+    dspqueue_t       queue         = nullptr;
+    uint32_t         session_id    = 0;
+    uint32_t         domain_id     = 0;
+    uint64_t         queue_id      = 0;
+    int              phys_idx      = 0;
+    int              virt_idx      = 0;
+    bool             valid_session = false;
+    bool             valid_handle  = false;
+    bool             valid_queue   = false;
+    bool             valid_iface   = false;
 
-    ggml_hexagon_opbatch* op_batch;
-    ggml_hexagon_opqueue* op_queue;
+    ggml_hexagon_opbatch* op_batch = nullptr;
+    ggml_hexagon_opqueue* op_queue = nullptr;
 
     std::unordered_set<ggml_hexagon_shared_buffer *>                     buffers;
     std::unordered_map<int, std::unique_ptr<ggml_hexagon_shared_buffer>> cloned_buffers;
@@ -419,6 +422,7 @@ struct ggml_hexagon_session {
     int64_t                                    prefill_tokens_acc = 0;
     int64_t                                    last_prefill_us = 0;
     int64_t                                    last_prefill_ntok = 0;
+    uint64_t                                   last_prefill_uid = 0;
     uint64_t                                   ema_decode_us = 0;
     uint64_t                                   ema_prefill_us = 0;
     uint32_t                                   ema_decode_n_ops = 0;
@@ -1196,12 +1200,24 @@ static size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer
 }
 
 static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * t) {
-    if (opt_rt_repack != 0 && !ggml_backend_buft_is_host(buft) && ggml_op_is_empty(t->op) && htp_is_tiled_weight_tensor(t)) {
-        int64_t ne0 = hex_round_up(t->ne[0], 32);
-        int64_t ne1 = hex_round_up(t->ne[1], 32);
-        int64_t ne2 = t->ne[2];
-        int64_t ne3 = t->ne[3];
-        size_t tiled_size = htp_tiled_row_size(t->type, ne0) * ne1 * ne2 * ne3;
+    if (!t) {
+        return 0;
+    }
+    if (opt_rt_repack != 0 && buft && !ggml_backend_buft_is_host(buft) && ggml_op_is_empty(t->op) && htp_is_tiled_weight_tensor(t)) {
+        if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] <= 0) {
+            return ggml_nbytes(t);
+        }
+        const int64_t ne0 = hex_round_up(t->ne[0], 32);
+        const int64_t ne1 = hex_round_up(t->ne[1], 32);
+        const size_t  rs  = htp_tiled_row_size(t->type, ne0);
+        const size_t  dims[3] = { (size_t) ne1, (size_t) t->ne[2], (size_t) t->ne[3] };
+        size_t tiled_size = rs;
+        for (int d = 0; d < 3; ++d) {
+            if (tiled_size != 0 && dims[d] > std::numeric_limits<size_t>::max() / tiled_size) {
+                return std::numeric_limits<size_t>::max();
+            }
+            tiled_size *= dims[d];
+        }
         return std::max(tiled_size, ggml_nbytes(t));
     }
     return ggml_nbytes(t);
@@ -1213,20 +1229,28 @@ static size_t parse_size(const char * str, size_t default_unit = 1024 * 1024) {
     }
     char * end = NULL;
     double val = strtod(str, &end);
-    if (val < 0) {
+    if (!std::isfinite(val) || val < 0.0) {
         return 0;
     }
+    double mult = (double) default_unit;
     if (end && *end) {
         while (*end == ' ') end++;
         if (*end == 'k' || *end == 'K') {
-            return (size_t) (val * 1024);
+            mult = 1024.0;
         } else if (*end == 'm' || *end == 'M') {
-            return (size_t) (val * 1024 * 1024);
+            mult = 1024.0 * 1024.0;
         } else if (*end == 'g' || *end == 'G') {
-            return (size_t) (val * 1024 * 1024 * 1024);
+            mult = 1024.0 * 1024.0 * 1024.0;
         }
     }
-    return (size_t) (val * default_unit);
+    const double scaled = val * mult;
+    if (!std::isfinite(scaled) || scaled <= 0.0) {
+        return 0;
+    }
+    if (scaled >= (double) std::numeric_limits<size_t>::max()) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return (size_t) scaled;
 }
 
 static size_t ggml_backend_hexagon_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
@@ -2088,6 +2112,7 @@ struct ggml_hexagon_opqueue {
     }
 
     void pop(htp_opbatch_rsp rsp, dspqueue_buffer dbuf) {
+        GGML_ASSERT(rsp.seq > 0 && depth > 0);
         const uint32_t slot = (uint32_t) ((rsp.seq - 1) % depth);
 
         const size_t b_size = sizeof(htp_buf_desc)  * rsp.n_bufs;
@@ -2103,7 +2128,7 @@ struct ggml_hexagon_opqueue {
         }
 
         const size_t m_size = b_size + t_size + o_size + p_size + tr_size;
-        GGML_ASSERT(m_size <= slot_size);
+        GGML_ASSERT(m_size <= slot_size && m_size <= dbuf.size);
 
         HEX_VERBOSE("ggml-hex: %s opqueue-pop batch #%llu : n-bufs %u n-tensors %u n-ops %u : m-size %zu b-size %zu t-size %zu o-size %zu\n",
                 shm_buf->sess->c_name(), (unsigned long long) rsp.seq, rsp.n_bufs, rsp.n_tensors, rsp.n_ops,
@@ -2936,14 +2961,15 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         GGML_ASSERT(this->n_hvx > 0 && this->vtcm_size >= 2 * HTP_VTCM_GUARD_SIZE);
     }
 
-    // Enable FastRPC QoS mode
-    {
-        struct remote_rpc_control_latency l;
-        l.enable = 1;
+    // Gate FastRPC PM-QoS latency vote by power mode so adaptive/capped/power-saver modes allow deep CPU C-states during DSP waits
+    const int qos_mode = (opt_fastrpc_qos >= 0) ? opt_fastrpc_qos : (htp_power_mode_uses_block_wait(opt_power_mode) ? 0 : 1);
+    if (qos_mode > 0) {
+        struct remote_rpc_control_latency l {};
+        l.enable = (uint32_t) qos_mode;
 
         int err = remote_handle64_control(this->handle, DSPRPC_CONTROL_LATENCY, (void *) &l, sizeof(l));
         if (err != 0) {
-            GGML_LOG_WARN("ggml-hex: failed to enable fastrpc QOS mode: 0x%08x\n", (unsigned) err);
+            GGML_LOG_WARN("ggml-hex: failed to enable fastrpc QOS mode %d: 0x%08x\n", qos_mode, (unsigned) err);
         }
     }
 
@@ -3273,23 +3299,35 @@ static void ggml_hexagon_graph_append_opnode(
 
 // Number of tokens that go through a weight matmul, 0 for other ops
 static int64_t ggml_hexagon_weight_mm_batch(const ggml_tensor * t) {
-    if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) {
+    if (!t || (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID)) {
         return 0;
     }
     const ggml_tensor * w = t->src[0];
-    if (!w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+    const ggml_tensor * x = t->src[1];
+    if (!w || !x || !w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return 0;
     }
-    const ggml_tensor * x = t->src[1];
-    return t->op == GGML_OP_MUL_MAT_ID ? x->ne[2] : x->ne[1] * x->ne[2] * x->ne[3];
+    if (t->op == GGML_OP_MUL_MAT_ID) {
+        return x->ne[2] > 0 ? x->ne[2] : 0;
+    }
+    if (x->ne[1] <= 0 || x->ne[2] <= 0 || x->ne[3] <= 0) {
+        return 0;
+    }
+    if (x->ne[1] > std::numeric_limits<int64_t>::max() / x->ne[2]) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    const int64_t n12 = x->ne[1] * x->ne[2];
+    if (n12 > std::numeric_limits<int64_t>::max() / x->ne[3]) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return n12 * x->ne[3];
 }
 
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
-    auto sess = static_cast<ggml_hexagon_session *>(backend->context);
-
-    if (!graph || graph->n_nodes < 0) {
+    if (!backend || !backend->context || !graph || graph->n_nodes < 0) {
         return GGML_STATUS_FAILED;
     }
+    auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
     if (sess->last_error > HTP_STATUS_OK) {
         return GGML_STATUS_FAILED;
@@ -3329,7 +3367,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
-            if (!ggml_hexagon_op_is_compute(n)) {
+            if (!n || !ggml_hexagon_op_is_compute(n)) {
                 continue;
             }
 
@@ -3373,6 +3411,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             sess->prefill_tokens_acc = 0;
             sess->last_prefill_us    = 0;
             sess->last_prefill_ntok  = 0;
+            sess->last_prefill_uid   = 0;
             new_cap_compute          = false;
         } else {
             const int64_t now_us = ggml_time_us();
@@ -3380,16 +3419,23 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             if (sess->last_prefill_us > 0 && (now_us - sess->last_prefill_us) > 500000LL) {
                 sess->prefill_tokens_acc = 0;
                 sess->last_prefill_ntok  = 0;
+                sess->last_prefill_uid   = 0;
             }
-            // Do not double-count scheduler subgraph splits belonging to the same prompt evaluation pass
-            const bool same_split_pass = (sess->last_prefill_us > 0 &&
-                                          (now_us - sess->last_prefill_us) < 2000LL &&
-                                          sess->last_prefill_ntok == it->second.n_tokens);
+            // Same graph->uid indicates a new async prefill chunk; distinct uid within a short window is a scheduler split
+            const bool same_split_pass = (graph->uid != 0 && sess->last_prefill_uid != 0)
+                ? (graph->uid != sess->last_prefill_uid &&
+                   sess->last_prefill_us > 0 &&
+                   (now_us - sess->last_prefill_us) < 50000LL &&
+                   sess->last_prefill_ntok == it->second.n_tokens)
+                : (sess->last_prefill_us > 0 &&
+                   (now_us - sess->last_prefill_us) < 2000LL &&
+                   sess->last_prefill_ntok == it->second.n_tokens);
             if (!same_split_pass) {
                 sess->prefill_tokens_acc += it->second.n_tokens;
             }
             sess->last_prefill_us   = now_us;
             sess->last_prefill_ntok = it->second.n_tokens;
+            sess->last_prefill_uid  = graph->uid;
             new_cap_compute         = (opt_auto_cap_prefill > 0 && sess->prefill_tokens_acc >= opt_auto_cap_prefill);
         }
     }
@@ -3986,6 +4032,9 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_device_get_host_buffer_ty
 // Never check buffer usage, buffer properties, or repacking state (is_tiled) here.
 // Support must depend only on static tensor properties (shape, type, strides).
 static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (!dev || !dev->context || !op) {
+        return false;
+    }
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
 
@@ -4025,7 +4074,7 @@ static bool ggml_backend_hexagon_device_supports_buft(ggml_backend_dev_t dev, gg
 
 // large-batch matmuls with host weights (prefill of the layers kept in host memory): see opt_offload_batch
 static bool ggml_backend_hexagon_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    if (opt_offload_batch <= 0 || opt_rt_repack == 0 || op->op != GGML_OP_MUL_MAT) {
+    if (!dev || !op || !op->src[0] || !op->src[1] || opt_offload_batch <= 0 || opt_rt_repack == 0 || op->op != GGML_OP_MUL_MAT) {
         return false;
     }
     const ggml_tensor * w = op->src[0];
@@ -4493,6 +4542,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_offload  = getenv("GGML_HEXAGON_OFFLOAD");
     const char * str_uclamp   = getenv("GGML_HEXAGON_HOST_UCLAMP");
     const char * str_auto_cap = getenv("GGML_HEXAGON_AUTO_CAP_PREFILL");
+    const char * str_rpc_qos  = getenv("GGML_HEXAGON_FASTRPC_QOS");
     const char * str_clk_file = getenv("GGML_HEXAGON_CLK_FILE");
     const char * str_dec_core = getenv("GGML_HEXAGON_DECODE_CORE");
     const char * str_dec_bus  = getenv("GGML_HEXAGON_DECODE_BUS");
@@ -4577,6 +4627,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_host_uclamp = str_uclamp ? atoi(str_uclamp) :
         (opt_power_mode == HTP_POWER_MODE_BURST_PINNED ? 1 :
          (opt_power_mode == HTP_POWER_MODE_BURST || opt_power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE ? -1 : 0));
+    opt_fastrpc_qos = str_rpc_qos ? std::clamp(atoi(str_rpc_qos), 0, 2) : -1;
     opt_auto_cap_prefill = str_auto_cap ? std::max(0, atoi(str_auto_cap)) : opt_auto_cap_prefill;
     opt_decode_core = htp_vcorner_from_str(str_dec_core);
     opt_decode_bus  = htp_vcorner_from_str(str_dec_bus);
