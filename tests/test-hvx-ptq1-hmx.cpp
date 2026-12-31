@@ -276,6 +276,74 @@ static bool test_suite5_reliability_signed_scale_overflow_nan() {
     return true;
 }
 
+// Suite 6: Portable dispatch wrappers, out-of-range trit clamp, null/zero guards, and subnormal/odd-block scales
+static bool test_suite6_portable_wrappers_clamp_and_null_guards() {
+    // 1. Out-of-range trit clamping in pack5 -> always stays in [0, 242]
+    uint8_t c_lo = hvx_ptq1_pack5(-127, -5, -1, -2, -99);
+    uint8_t c_hi = hvx_ptq1_pack5(127, 5, 1, 2, 99);
+    if (c_lo != 0u || c_hi != 242u) {
+        std::printf("  [FAIL] Suite 6: clamp pack5 lo=%u hi=%u\n", (unsigned) c_lo, (unsigned) c_hi);
+        return false;
+    }
+
+    // 2. Null / zero-count fail-safe calls (must not crash or leave dirty outputs)
+    int32_t sum_w[32], l1_w[32];
+    float   gmax[32];
+    for (int i = 0; i < 32; ++i) {
+        sum_w[i] = 777;
+        l1_w[i]  = 888;
+        gmax[i]  = 99.0f;
+    }
+    htp_ptq1_pack_groups128(nullptr, nullptr, 4u);
+    hvx_ptq1_decode_hmx_w8a8_scalar(nullptr, nullptr, nullptr, sum_w, l1_w, 4u);
+    htp_ptq1_compute_kgroup_scales(nullptr, 4u, gmax, nullptr);
+    for (int i = 0; i < 32; ++i) {
+        if (sum_w[i] != 0 || l1_w[i] != 0 || gmax[i] != 0.0f) {
+            std::printf("  [FAIL] Suite 6: null guard did not zero outputs at %d\n", i);
+            return false;
+        }
+    }
+
+    // 3. Odd n_groups=3 pack via portable wrapper + odd n_blocks=5 scales with subnormal channel
+    const uint32_t n_groups = 3u;
+    std::vector<int8_t>  trits(n_groups * HVX_PTQ1_GROUP_WEIGHTS, 0);
+    std::vector<uint8_t> packed(n_groups * HVX_PTQ1_STRIPE_LANES, 0);
+    uint32_t rng = 0x24681357u;
+    for (size_t i = 0; i < trits.size(); ++i) {
+        trits[i] = (int8_t)((int32_t)(xorshift32(&rng) % 5u) - 2); // intentionally includes -2 and +2 to test clamp
+    }
+    htp_ptq1_pack_groups128(trits.data(), packed.data(), n_groups);
+    for (size_t i = 0; i < packed.size(); ++i) {
+        if (packed[i] >= HVX_PTQ1_STATES_PER_BYTE) {
+            std::printf("  [FAIL] Suite 6: packed[%zu]=%u >= 243\n", i, (unsigned) packed[i]);
+            return false;
+        }
+    }
+
+    const uint32_t n_blocks = 5u;
+    std::vector<float>  block_d(n_blocks * 32u, 0.0f);
+    std::vector<int8_t> qsc(n_blocks * 32u, 0);
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            block_d[b * 32u + c] = (c == 0u) ? 1e-42f : (0.05f * (float)(b + 1u));
+        }
+    }
+    htp_ptq1_compute_kgroup_scales(block_d.data(), n_blocks, gmax, qsc.data());
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        if (qsc[b * 32u + 0u] != 0) {
+            std::printf("  [FAIL] Suite 6: subnormal channel not zeroed at b=%u\n", b);
+            return false;
+        }
+    }
+    if (qsc[4u * 32u + 1u] != 127) {
+        std::printf("  [FAIL] Suite 6: expected max block qsc=127 got=%d\n", (int) qsc[4u * 32u + 1u]);
+        return false;
+    }
+
+    std::printf("  [PASS] Suite 6: portable wrappers, trit clamp, null/zero guards, odd n_blocks=5 & subnormal guard OK\n");
+    return true;
+}
+
 int main() {
     std::printf("Running HVX PTQ1_0 5-Trit/Byte (1.600 bpw) -> HMX W8A8 tests...\n");
     int fails = 0;
@@ -284,8 +352,9 @@ int main() {
     if (!test_suite3_fwht32_exact_invariance()) fails++;
     if (!test_suite4_kgroup_w8a8_gemm_accuracy()) fails++;
     if (!test_suite5_reliability_signed_scale_overflow_nan()) fails++;
+    if (!test_suite6_portable_wrappers_clamp_and_null_guards()) fails++;
     if (fails == 0) {
-        std::printf("ALL 5 HVX-PTQ1-HMX SUITES PASSED!\n");
+        std::printf("ALL 6 HVX-PTQ1-HMX SUITES PASSED!\n");
     } else {
         std::printf("HVX-PTQ1-HMX FAILURES: %d\n", fails);
     }
