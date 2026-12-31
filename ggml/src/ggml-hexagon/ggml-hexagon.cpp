@@ -424,8 +424,9 @@ struct ggml_hexagon_session {
     uint32_t                                   ema_decode_n_ops = 0;
     uint32_t                                   ema_prefill_n_ops = 0;
     struct pending_batch_info {
-        uint32_t n_ops     = 0;
-        bool     mem_bound = false;
+        uint32_t n_ops       = 0;
+        bool     mem_bound   = false;
+        bool     cap_compute = false;
     };
     std::deque<pending_batch_info>             pending_batches;
     int32_t                                    host_uclamp_val = -1;
@@ -2204,8 +2205,8 @@ static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess, bool waiting_
 #if defined(__linux__) && defined(SYS_sched_setattr)
     int32_t target = 0;
     if (opt_host_uclamp < 0) {
-        // Phase-aware: boost host thread only on active prefill submission; release during decode and long DSP waits
-        target = (sess->mem_bound || waiting_dsp) ? 0 : 512;
+        // Phase-aware: boost host thread only on uncapped HMX prefill submission; release on decode, capped/HVX-only graphs, and DSP waits
+        target = (sess->mem_bound || sess->cap_compute || !sess->graph_has_hmx || waiting_dsp) ? 0 : 512;
     } else if (opt_host_uclamp == 1) {
         target = 320;
     } else if (opt_host_uclamp > 1) {
@@ -2226,11 +2227,17 @@ static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess, bool waiting_
 }
 
 void ggml_hexagon_session::flush_pending(bool all) {
-    // Release host uclamp boost during decode waits or prefill DSP waits >= 2 ms to save CPU rail power
-    const bool first_mem_bound = !this->pending_batches.empty() ? this->pending_batches.front().mem_bound : this->mem_bound;
-    const bool release_uclamp_on_wait = first_mem_bound || (this->ema_prefill_us == 0 || this->ema_prefill_us >= 2000);
+    if (!this->queue || !this->op_queue) {
+        return;
+    }
+
+    // Release host uclamp boost during decode/capped waits or prefill DSP waits >= 2 ms to save CPU rail power
+    const bool first_mem_bound   = !this->pending_batches.empty() ? this->pending_batches.front().mem_bound   : this->mem_bound;
+    const bool first_cap_compute = !this->pending_batches.empty() ? this->pending_batches.front().cap_compute : this->cap_compute;
+    const bool release_uclamp_on_wait = first_mem_bound || first_cap_compute || (this->ema_prefill_us == 0 || this->ema_prefill_us >= 2000);
     ggml_hex_sync_host_uclamp(this, release_uclamp_on_wait);
     for (auto & sub : this->mdev.sessions) {
+        if (!sub) continue;
         sub->flush_pending(all);
         if (sub->last_error > HTP_STATUS_OK) {
             this->last_error = sub->last_error.load();
@@ -2247,21 +2254,22 @@ void ggml_hexagon_session::flush_pending(bool all) {
 
         const int64_t t_wait_start = ggml_time_us();
         const pending_batch_info pend = this->pending_batches.empty()
-            ? pending_batch_info{ 0u, this->mem_bound }
+            ? pending_batch_info{ 0u, this->mem_bound, this->cap_compute }
             : this->pending_batches.front();
         const uint32_t pend_ops = pend.n_ops;
         int err = 0;
 
         if (opt_oppoll < 0) {
-            // Only predictive-sleep-then-poll on short batches (< 15 ms) where IRQ wakeup latency matters;
-            // long decode tokens and prefill block directly to avoid CPU spin power.
+            // Only predictive-sleep-then-poll on uncapped burst short batches (< 15 ms) where IRQ wakeup latency matters;
+            // long decode tokens, thermal-capped prefills, and low-power modes block directly to avoid CPU spin power.
             err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, 0);
             if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
                 const uint64_t pred_us  = pend.mem_bound ? this->ema_decode_us    : this->ema_prefill_us;
                 const uint32_t ema_nops = pend.mem_bound ? this->ema_decode_n_ops : this->ema_prefill_n_ops;
                 const bool size_match = (pend_ops >= 32 && ema_nops > 0 &&
                                          pend_ops * 2 >= ema_nops && pend_ops <= ema_nops * 2);
-                const bool do_pred_poll = (size_match && pred_us > 1500 && pred_us < 15000);
+                const bool allow_spin   = !pend.cap_compute && !htp_power_mode_uses_block_wait(opt_power_mode);
+                const bool do_pred_poll = (allow_spin && size_match && pred_us > 1500 && pred_us < 15000);
                 int64_t poll_end_us = 0;
                 if (do_pred_poll) {
                     uint64_t margin_us = pred_us / 64;
@@ -2374,7 +2382,7 @@ void ggml_hexagon_session::start_batch() {
 }
 
 void ggml_hexagon_session::flush_batch(size_t min_ops) {
-    if (op_batch->n_ops == 0 || op_batch->n_ops < min_ops) { return; }
+    if (!op_batch || !op_queue || !this->queue || op_batch->n_ops == 0 || op_batch->n_ops < min_ops) { return; }
 
     op_batch->sort_buffers();
     this->mmap_buffers();
@@ -2411,9 +2419,12 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
             GGML_ABORT("ggml-hex: %s op_queue push failed after flush (n_ops=%u)\n", this->c_name(), batch_n_ops);
         }
     }
-    this->pending_batches.push_back({ batch_n_ops, this->mem_bound });
+    this->pending_batches.push_back({ batch_n_ops, this->mem_bound, this->cap_compute });
 
     for (auto & sub : this->mdev.sessions) {
+        if (!sub || !sub->op_queue || !sub->queue) {
+            GGML_ABORT("ggml-hex: %s sub session missing queue during flush_batch\n", this->c_name());
+        }
         htp_opbatch_req sub_req {};
         dspqueue_buffer sub_dbuf{};
 
@@ -2429,7 +2440,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
                 GGML_ABORT("ggml-hex: %s sub op_queue push failed after flush (n_ops=%u)\n", sub->c_name(), batch_n_ops);
             }
         }
-        sub->pending_batches.push_back({ batch_n_ops, this->mem_bound });
+        sub->pending_batches.push_back({ batch_n_ops, this->mem_bound, this->cap_compute });
 
         HEX_VERBOSE("ggml-hex: %s queue-opbatch: %p size %u\n", sub->c_name(), sub_dbuf.ptr, sub_dbuf.size);
 
@@ -3410,6 +3421,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 }
 
 static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
+    if (!backend || !backend->context) {
+        return;
+    }
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
     HEX_VERBOSE("ggml-hex: %s synchronize\n", sess->c_name());
@@ -4563,7 +4577,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_host_uclamp = str_uclamp ? atoi(str_uclamp) :
         (opt_power_mode == HTP_POWER_MODE_BURST_PINNED ? 1 :
          (opt_power_mode == HTP_POWER_MODE_BURST || opt_power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE ? -1 : 0));
-    opt_auto_cap_prefill = str_auto_cap ? atoi(str_auto_cap)              : opt_auto_cap_prefill;
+    opt_auto_cap_prefill = str_auto_cap ? std::max(0, atoi(str_auto_cap)) : opt_auto_cap_prefill;
     opt_decode_core = htp_vcorner_from_str(str_dec_core);
     opt_decode_bus  = htp_vcorner_from_str(str_dec_bus);
     opt_prefill_bus = htp_vcorner_from_str(str_pre_bus);
@@ -4602,13 +4616,13 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
     opt_oplower   = str_oplower  ? (atoi(str_oplower) != 0 ? 1 : 0)       : opt_oplower;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
-    opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
+    opt_profile   = str_profile  ? std::clamp(atoi(str_profile), 0, 3)    : 0;
     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
-    opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
-    opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
-    opt_mm_hmx_min_nrows = str_mm_hmx_min_nrows ? atoi(str_mm_hmx_min_nrows) : opt_mm_hmx_min_nrows;
-    opt_graph_cache = str_graph_cache ? atoi(str_graph_cache) : opt_graph_cache;
+    opt_nhmx      = str_nhmx     ? std::max(0, atoi(str_nhmx))            : opt_nhmx;
+    opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)             : opt_vtcm_size;
+    opt_mm_hmx_min_nrows = str_mm_hmx_min_nrows ? std::max(0, atoi(str_mm_hmx_min_nrows)) : opt_mm_hmx_min_nrows;
+    opt_graph_cache = str_graph_cache ? std::max(0, atoi(str_graph_cache)) : opt_graph_cache;
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
     opt_mm_fwht   = str_mm_fwht   ? atoi(str_mm_fwht)                     : opt_mm_fwht;
     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
