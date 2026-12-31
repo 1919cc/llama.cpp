@@ -63,8 +63,15 @@ ggml_tensor htp_tensor_collapse_rows(const struct ggml_tensor * t) {
 
 // Collapse contiguous dims of elementwise ops so that rows fill at least one HVX vector
 static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, size_t elem_size, uint32_t n_hvx) {
+    if (!tensors || n_tensors == 0 || elem_size == 0 || elem_size > 128 || n_hvx == 0) {
+        return;
+    }
+
     for (size_t t = 0; t < n_tensors; t++) {
-        if (tensors[t]->nb[0] != elem_size) {
+        if (!tensors[t] || tensors[t]->nb[0] != elem_size) {
+            return;
+        }
+        if (tensors[t]->ne[0] <= 0 || tensors[t]->ne[1] <= 0 || tensors[t]->ne[2] <= 0 || tensors[t]->ne[3] <= 0) {
             return;
         }
         if (t > 0 && !ggml_are_same_shape(tensors[0], tensors[t])) {
@@ -91,7 +98,7 @@ static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, s
             }
         }
         const bool can_merge = all_ne1_one ||
-                               (rows_contig && (t0->ne[0] == 1 || (row_size < 128 && row_size * t0->ne[1] <= 2048)));
+                               (rows_contig && (t0->ne[0] == 1 || (row_size < 128 && (uint64_t) row_size * (uint64_t) t0->ne[1] <= 2048ULL)));
         if (!can_merge) {
             break;
         }
@@ -115,8 +122,8 @@ static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, s
             break;
         }
     }
-    if (t0->ne[1] > 1 && row_size < 128 && rows_contig) {
-        int64_t k = 2048 / row_size;
+    if (t0->ne[1] > 1 && row_size > 0 && row_size < 128 && rows_contig) {
+        int64_t k = (int64_t) (2048 / row_size);
         while (k > 1 && t0->ne[1] % k != 0) {
             k--;
         }
@@ -130,8 +137,8 @@ static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, s
     }
 
     // nrows too small to saturate HVX units: split ne0 into k rows (k divides ne0)
-    const size_t   row_size_curr = (size_t) t0->ne[0] * elem_size;
-    const uint32_t nrows         = (uint32_t) (t0->ne[1] * t0->ne[2] * t0->ne[3]);
+    const size_t  row_size_curr = (size_t) t0->ne[0] * elem_size;
+    const int64_t nrows64       = t0->ne[1] * t0->ne[2] * t0->ne[3];
     rows_contig = true;
     for (size_t t = 0; t < n_tensors; t++) {
         if (tensors[t]->ne[1] != 1 && tensors[t]->nb[1] != row_size_curr) {
@@ -139,18 +146,20 @@ static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, s
             break;
         }
     }
-    if (nrows < n_hvx && rows_contig && row_size_curr >= 4096) {
+    if (nrows64 > 0 && nrows64 < (int64_t) n_hvx && rows_contig && row_size_curr >= 4096) {
         const size_t vec_elems = 128 / elem_size;
-        int64_t k = std::max<int64_t>(row_size_curr / 16384, (n_hvx * 4 + nrows - 1) / nrows);
-        k = std::min<int64_t>(k, row_size_curr / 2048);
-        while (k > 1 && t0->ne[0] % (k * vec_elems) != 0) {
-            k--;
-        }
-        if (k > 1) {
-            for (size_t t = 0; t < n_tensors; t++) {
-                tensors[t]->ne[0] /= k;
-                tensors[t]->ne[1] *= k;
-                tensors[t]->nb[1]  = tensors[t]->ne[0] * elem_size;
+        if (vec_elems > 0) {
+            int64_t k = std::max<int64_t>((int64_t) (row_size_curr / 16384), ((int64_t) n_hvx * 4 + nrows64 - 1) / nrows64);
+            k = std::min<int64_t>(k, (int64_t) (row_size_curr / 2048));
+            while (k > 1 && t0->ne[0] % (k * (int64_t) vec_elems) != 0) {
+                k--;
+            }
+            if (k > 1) {
+                for (size_t t = 0; t < n_tensors; t++) {
+                    tensors[t]->ne[0] /= k;
+                    tensors[t]->ne[1] *= k;
+                    tensors[t]->nb[1]  = tensors[t]->ne[0] * elem_size;
+                }
             }
         }
     }

@@ -255,6 +255,9 @@ public:
 
     template <typename Fn>
     void run(int n_threads, int n_col_tiles, Fn && fn) {
+        if (n_col_tiles <= 0) {
+            return;
+        }
         n_threads = (std::min)({ n_threads, max_threads_, n_col_tiles });
         if (n_threads <= 1) {
             fn(0, n_col_tiles);
@@ -3047,11 +3050,19 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
 // repacks whole matrices [offset, offset + size) of a tiled tensor, offset and size in source bytes (an expert of a
 // MUL_MAT_ID weight is one matrix); false for partial matrices
 bool htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    const size_t matrix = (size_t) tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
-    if (offset % matrix != 0 || size % matrix != 0) {
+    if (!tensor || (!data && size > 0) || tensor->ne[0] <= 0 || tensor->ne[1] <= 0) {
         return false;
     }
-    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+    const size_t row = ggml_row_size(tensor->type, tensor->ne[0]);
+    if (row == 0 || (size_t) tensor->ne[1] > SIZE_MAX / row) {
+        return false;
+    }
+    const size_t matrix = (size_t) tensor->ne[1] * row;
+    if (matrix == 0 || offset % matrix != 0 || size % matrix != 0) {
+        return false;
+    }
+    const size_t total = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= total && size <= total - offset);
 
     // every matrix has its own tiles, so the range is a tensor of fewer matrices
     const size_t tiled_matrix = htp_tiled_row_size(tensor->type, tensor->ne[0]) * hex_round_up(tensor->ne[1], 32);
@@ -3066,14 +3077,21 @@ bool htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size
 }
 
 bool htp_repack_tensor_tiled_rows(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    const size_t  row    = ggml_row_size(tensor->type, tensor->ne[0]);
+    if (!tensor || (!data && size > 0) || tensor->ne[0] <= 0 || tensor->ne[1] <= 0) {
+        return false;
+    }
+    const size_t row = ggml_row_size(tensor->type, tensor->ne[0]);
+    if (row == 0 || (size_t) tensor->ne[1] > SIZE_MAX / row) {
+        return false;
+    }
     const size_t  matrix = (size_t) tensor->ne[1] * row;
-    const int64_t i0     = offset % matrix / row;
-    const int64_t n      = size / row;
+    const int64_t i0     = (int64_t) ((offset % matrix) / row);
+    const int64_t n      = (int64_t) (size / row);
     if (offset % row != 0 || size % row != 0 || i0 % 32 != 0 || i0 + n > tensor->ne[1] || (n % 32 != 0 && i0 + n != tensor->ne[1])) {
         return false;
     }
-    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+    const size_t total = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= total && size <= total - offset);
 
     // the tiles of 32 rows are contiguous, so the range is a matrix of fewer rows
     ggml_tensor range = *tensor;
@@ -3090,7 +3108,13 @@ bool htp_repack_tensor_tiled_rows(ggml_tensor * tensor, const void * data, size_
 }
 
 void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t offset, size_t size) {
-    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+    GGML_ASSERT(tensor != nullptr);
+    if (size == 0) {
+        return;
+    }
+    GGML_ASSERT(data != nullptr);
+    const size_t total = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= total && size <= total - offset);
 
     switch (tensor->type) {
         case GGML_TYPE_Q1_0:
