@@ -94,6 +94,23 @@ static inline bool hex_add_overflow(size_t a, size_t b, size_t *out) {
 #endif
 }
 
+static inline bool hex_mul3_overflow(size_t a, size_t b, size_t c, size_t * out) {
+    size_t ab = 0;
+    return hex_mul_overflow(a, b, &ab) || hex_mul_overflow(ab, c, out);
+}
+
+static inline bool hex_align_up_overflow(size_t v, size_t align, size_t * out) {
+    if (align == 0) {
+        return true;
+    }
+    size_t tmp = 0;
+    if (hex_add_overflow(v, align - 1u, &tmp)) {
+        return true;
+    }
+    *out = (tmp / align) * align;
+    return false;
+}
+
 static inline uint32_t hex_gcd_u32(uint32_t a, uint32_t b) {
 #if defined(__GNUC__) || defined(__clang__)
     if (a == 0u) return b;

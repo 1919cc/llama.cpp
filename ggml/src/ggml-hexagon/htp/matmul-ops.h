@@ -134,24 +134,50 @@ static inline bool htp_mm_scale_is_per_channel(uint32_t mode) {
 }
 
 static inline size_t htp_mm_fused_scale_vtcm_bytes(uint32_t ne01, uint32_t ne02, uint32_t smode, bool for_hmx) {
+    size_t raw = 0, aligned = 0;
     switch (smode) {
         case HTP_MM_FUSED_SCALE_PER_TENSOR:
             return 128;
         case HTP_MM_FUSED_SCALE_PER_CHANNEL:
-            return hex_round_up((size_t) ne01 * sizeof(float), 128);
+            if (hex_mul_overflow((size_t) ne01, sizeof(float), &raw) ||
+                hex_align_up_overflow(raw, 128, &aligned)) {
+                return SIZE_MAX;
+            }
+            return aligned;
         case HTP_MM_FUSED_SCALE_PER_EXPERT:
-            return for_hmx ? 128 : hex_round_up((size_t) ne02 * sizeof(float), 128);
+            if (for_hmx) {
+                return 128;
+            }
+            if (hex_mul_overflow((size_t) ne02, sizeof(float), &raw) ||
+                hex_align_up_overflow(raw, 128, &aligned)) {
+                return SIZE_MAX;
+            }
+            return aligned;
         case HTP_MM_FUSED_SCALE_PER_CHANNEL_EXPERT:
-            return for_hmx
-                ? hex_round_up((size_t) ne01 * sizeof(float), 128)
-                : hex_round_up((size_t) ne01 * (size_t) ne02 * sizeof(float), 128);
+            if (for_hmx) {
+                if (hex_mul_overflow((size_t) ne01, sizeof(float), &raw) ||
+                    hex_align_up_overflow(raw, 128, &aligned)) {
+                    return SIZE_MAX;
+                }
+                return aligned;
+            }
+            if (hex_mul3_overflow((size_t) ne01, (size_t) ne02, sizeof(float), &raw) ||
+                hex_align_up_overflow(raw, 128, &aligned)) {
+                return SIZE_MAX;
+            }
+            return aligned;
         default:
             return 0;
     }
 }
 
 static inline size_t htp_mm_fused_norm_vtcm_bytes(uint32_t k) {
-    return hex_align_up((size_t) k * sizeof(float), 128);
+    size_t raw = 0, aligned = 0;
+    if (hex_mul_overflow((size_t) k, sizeof(float), &raw) ||
+        hex_align_up_overflow(raw, 128, &aligned)) {
+        return SIZE_MAX;
+    }
+    return aligned;
 }
 
 enum htp_mm_flags {
@@ -234,6 +260,7 @@ static inline int htp_mm_hmx_compute_chunks(size_t   vtcm_total,
                               size_t * m_chunk_out,
                               size_t * n_chunk_out,
                               size_t * total_out) {
+    if (!m_chunk_out || !n_chunk_out || !total_out) return -1;
     if (m == 0 || n == 0 || m_align == 0) return -1;
     if (vtcm_total <= overhead) return -1;
     if (per_n_cost == 0 || per_m_cost == 0 || per_mn_cost == 0) return -1;
@@ -265,11 +292,14 @@ static inline int htp_mm_hmx_compute_chunks(size_t   vtcm_total,
             if (mc != 0) {
                 const size_t mblocks = (m + mc - 1u) / mc;
                 const size_t nblocks = (n + nc - 1u) / nc;
-                const size_t cost    = mblocks * m_block_cost + nblocks * n_block_cost;
-                if (cost <= best_cost) {
+                size_t cm = 0, cn = 0, cost = 0, mn = 0;
+                if (!hex_mul_overflow(mblocks, m_block_cost, &cm) &&
+                    !hex_mul_overflow(nblocks, n_block_cost, &cn) &&
+                    !hex_add_overflow(cm, cn, &cost) &&
+                    !hex_mul_overflow(mc, nc, &mn) &&
+                    cost <= best_cost) {
                     const size_t rem        = n - (nblocks - 1u) * nc;
                     const size_t tail_waste = nc - rem;
-                    const size_t mn         = mc * nc;
                     if (cost < best_cost ||
                         tail_waste < best_tail_waste ||
                         (tail_waste == best_tail_waste && mn > best_mn)) {
@@ -427,10 +457,20 @@ static inline void htp_mm_hmx_get_2d_chunk_costs_ex(
     int kernel_type, int wtype, uint32_t k, bool pipeline, uint32_t aligned_tile_size,
     size_t * size_per_n_out, size_t * size_per_m_out, size_t * size_per_mn_out
 ) {
+    if (!size_per_n_out || !size_per_m_out || !size_per_mn_out) {
+        return;
+    }
     const bool is_quant = (wtype != HTP_TYPE_F16 && wtype != HTP_TYPE_F32 && wtype != HTP_TYPE_BF16);
+    const uint32_t tile_k = htp_tensor_get_tile_k(wtype);
+    if (k == 0 || (is_quant && tile_k == 0)) {
+        *size_per_n_out  = 0;
+        *size_per_m_out  = 0;
+        *size_per_mn_out = 0;
+        return;
+    }
     const size_t row_stride = htp_tensor_get_row_size(wtype, k);
-    const uint32_t n_weight_tiles = k / htp_tensor_get_tile_k(wtype);
-    const size_t qweight_row_stride = is_quant ? (size_t)(n_weight_tiles * aligned_tile_size) / 32 : 0;
+    const uint32_t n_weight_tiles = k / tile_k;
+    const size_t qweight_row_stride = is_quant ? ((size_t) n_weight_tiles * (size_t) aligned_tile_size) / 32u : 0;
 
     if (htp_mm_kernel_is_hmx_w8a8(kernel_type)) {
         const size_t n_groups = (k + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP;
@@ -566,6 +606,9 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
     size_t scale_size,
     size_t norm_size
 ) {
+    if (!L) {
+        return;
+    }
     size_t off = 0;
     L->lut_bytes             = 0;
     L->off_lut               = 0;
@@ -593,40 +636,77 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
     L->weight_bias_offset    = 0;
     L->weight_scales_offset  = 0;
 
+    if (k == 0 || mc == 0 || nc == 0 || act_hvx == 0) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
+
+    size_t tmp = 0, tmp2 = 0;
     if (kernel_type == HTP_MM_KERNEL_HMX_F16_BATCHED) {
-        const size_t vec_dot_size     = k * sizeof(uint16_t);
-        const size_t act_head_stride   = mc * k;
-        const size_t weight_area_size  = hex_align_up(nc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
-        const size_t activation_area_size = hex_align_up(group_size * act_head_stride * sizeof(uint16_t), HTP_MM_HMX_TILE_SIZE);
-        const size_t output_area_size  = hex_align_up(group_size * mc * nc * sizeof(uint16_t), HTP_MM_HMX_TILE_SIZE);
-        const size_t scratch_area_size = hex_align_up(nc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
-        const size_t res_out_size      = (res_out_elem_size > 0)
-            ? hex_align_up(mc * hex_align_up(nc * res_out_elem_size, 128), HTP_MM_HMX_TILE_SIZE) : 0;
-        const size_t min_f32_size = hex_align_up(act_hvx * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float), 128);
+        if (group_size == 0) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+        size_t vec_dot_size = 0, act_head_stride = 0, weight_area_size = 0;
+        size_t activation_area_size = 0, output_area_size = 0, scratch_area_size = 0;
+        size_t res_out_size = 0, min_f32_size = 0, bias_aligned = 0;
+        if (hex_mul_overflow((size_t) k, sizeof(uint16_t), &vec_dot_size) ||
+            hex_mul_overflow(mc, (size_t) k, &act_head_stride) ||
+            hex_mul_overflow(nc, vec_dot_size, &tmp) || hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &weight_area_size) ||
+            hex_mul3_overflow((size_t) group_size, act_head_stride, sizeof(uint16_t), &tmp) ||
+            hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &activation_area_size) ||
+            hex_mul3_overflow((size_t) group_size, mc, nc, &tmp) ||
+            hex_mul_overflow(tmp, sizeof(uint16_t), &tmp2) ||
+            hex_align_up_overflow(tmp2, HTP_MM_HMX_TILE_SIZE, &output_area_size)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+        scratch_area_size = weight_area_size;
+        if (res_out_elem_size > 0) {
+            if (hex_mul_overflow(nc, res_out_elem_size, &tmp) || hex_align_up_overflow(tmp, 128, &tmp) ||
+                hex_mul_overflow(mc, tmp, &tmp2) || hex_align_up_overflow(tmp2, HTP_MM_HMX_TILE_SIZE, &res_out_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
+        }
+        if (hex_mul3_overflow((size_t) act_hvx, HTP_MM_DMA_ACT_MULTIPLIER, (size_t) k, &tmp) ||
+            hex_mul_overflow(tmp, sizeof(float), &tmp2) || hex_align_up_overflow(tmp2, 128, &min_f32_size) ||
+            (bias_size > 0 && hex_align_up_overflow(bias_size, HTP_MM_HMX_TILE_SIZE, &bias_aligned))) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
 
         // Group A: Permanent activation tiles and scales
         size_t off_group_a = 0;
-        VTCM_LAYOUT_ALLOC(off_group_a, off_act, activation_area_size);
-        VTCM_LAYOUT_ALLOC(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE); // Padded to 2K for alignment and future persistent data
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE), bias_size > 0);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_a, off_act, activation_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_bias, bias_aligned, bias_size > 0, total_bytes);
 
         // Group B: Compute-only buffers (starts at off_group_a)
         size_t off_group_b = off_group_a;
-        VTCM_LAYOUT_ALLOC(off_group_b, off_weight[0], weight_area_size);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_weight[1], weight_area_size, false);
-        VTCM_LAYOUT_ALLOC(off_group_b, off_dst[0], output_area_size);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_dst[1], output_area_size, false);
-        VTCM_LAYOUT_ALLOC(off_group_b, off_scratch[0], scratch_area_size);
-        VTCM_LAYOUT_ALLOC(off_group_b, off_scratch[1], scratch_area_size);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_res_out[0], res_out_size, res_out_size > 0);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_weight[0], weight_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_weight[1], weight_area_size, false, total_bytes);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_dst[0], output_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_dst[1], output_area_size, false, total_bytes);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_scratch[0], scratch_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_scratch[1], scratch_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_res_out[0], res_out_size, res_out_size > 0, total_bytes);
 
         const size_t group_b_size = off_group_b - off_group_a;
 
         // Group C: Activation prep temporary buffer (overlaps Group B, starting at off_group_a)
-        const size_t max_f32_size = act_hvx * 64 * k * sizeof(float);
-        const size_t act_f32_size = hex_align_up(hex_smin(max_f32_size, hex_smax(min_f32_size, group_b_size)), 128);
+        size_t max_f32_size = SIZE_MAX;
+        if (!hex_mul3_overflow((size_t) act_hvx, 64u, (size_t) k, &tmp) &&
+            !hex_mul_overflow(tmp, sizeof(float), &tmp2)) {
+            max_f32_size = tmp2;
+        }
+        size_t act_f32_size = 0;
+        if (hex_align_up_overflow(hex_smin(max_f32_size, hex_smax(min_f32_size, group_b_size)), 128, &act_f32_size)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
         size_t off_group_c = off_group_a;
-        VTCM_LAYOUT_ALLOC(off_group_c, off_act_f32, act_f32_size);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_c, off_act_f32, act_f32_size, total_bytes);
 
         const size_t group_c_size = off_group_c - off_group_a;
 
@@ -640,19 +720,43 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
         L->act_head_stride   = act_head_stride;
         L->bias_bytes        = bias_size;
 
-        off = off_group_a + hex_smax(group_b_size, group_c_size);
+        if (hex_add_overflow(off_group_a, hex_smax(group_b_size, group_c_size), &off)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
     } else {
         // HTP_MM_KERNEL_HMX_F16_2D / W8A8
         const bool is_w8a8 = htp_mm_kernel_is_hmx_w8a8(kernel_type);
         const bool is_quant = (wtype != HTP_TYPE_F16 && wtype != HTP_TYPE_F32 && wtype != HTP_TYPE_BF16);
+        const uint32_t tile_k = htp_tensor_get_tile_k(wtype);
+        if (is_quant && tile_k == 0) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
         const size_t row_stride = htp_tensor_get_row_size(wtype, k);
-        const uint32_t n_weight_tiles = k / htp_tensor_get_tile_k(wtype);
+        const uint32_t n_weight_tiles = is_quant ? (k / tile_k) : 0u;
 
         const uint32_t dma_act_mult = is_w8a8 ? 8u : HTP_MM_DMA_ACT_MULTIPLIER;
-        const size_t min_f32_size = hex_align_up((size_t) act_hvx * dma_act_mult * k * sizeof(float), 128);
-        const size_t weight_area_size = is_quant
-            ? hex_align_up((nc / 32) * n_weight_tiles * aligned_tile_size, HTP_MM_HMX_TILE_SIZE)
-            : hex_align_up(nc * row_stride, HTP_MM_HMX_TILE_SIZE);
+        size_t min_f32_size = 0, weight_area_size = 0;
+        if (hex_mul3_overflow((size_t) act_hvx, (size_t) dma_act_mult, (size_t) k, &tmp) ||
+            hex_mul_overflow(tmp, sizeof(float), &tmp2) ||
+            hex_align_up_overflow(tmp2, 128, &min_f32_size)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+        if (is_quant) {
+            if (hex_mul3_overflow(nc / 32u, (size_t) n_weight_tiles, (size_t) aligned_tile_size, &tmp) ||
+                hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &weight_area_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
+        } else {
+            if (hex_mul_overflow(nc, row_stride, &tmp) ||
+                hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &weight_area_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
+        }
 
         size_t act_area_size    = 0;
         size_t act_scales_size  = 0;
@@ -660,82 +764,132 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
         size_t scratch0_size    = 0;
 
         if (is_w8a8) {
-            const size_t n_groups = (k + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP;
-            const size_t mc_pad   = hex_align_up(mc, 64);
-            const size_t nc_pad   = hex_align_up(nc, 32);
-
-            act_area_size    = hex_align_up(mc_pad * k * sizeof(uint8_t), HTP_MM_HMX_TILE_SIZE);
-            act_scales_size  = hex_align_up(n_groups * mc_pad * sizeof(float), HTP_MM_HMX_TILE_SIZE);
-            output_area_size = hex_align_up(n_groups * mc_pad * nc_pad * sizeof(uint16_t), HTP_MM_HMX_TILE_SIZE);
-
-            const size_t w_tiles_bytes  = hex_align_up(nc_pad * k * sizeof(uint8_t), 256);
-            const size_t w_bias_bytes   = hex_align_up((nc_pad / 32) * n_groups * 512, 256);
-            const size_t w_scales_bytes = hex_align_up(nc_pad * n_groups * sizeof(float), 256);
+            const size_t n_groups = ((size_t) k + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP;
+            size_t mc_pad = 0, nc_pad = 0;
+            size_t w_tiles_bytes = 0, w_bias_bytes = 0, w_scales_bytes = 0, s0_raw = 0;
+            size_t w_scales_off = 0, wt_scales_bytes = 0;
+            if (hex_align_up_overflow(mc, 64, &mc_pad) || hex_align_up_overflow(nc, 32, &nc_pad) ||
+                hex_mul_overflow(mc_pad, (size_t) k, &tmp) || hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &act_area_size) ||
+                hex_mul3_overflow(n_groups, mc_pad, sizeof(float), &tmp) || hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &act_scales_size) ||
+                hex_mul3_overflow(n_groups, mc_pad, nc_pad, &tmp) ||
+                hex_mul_overflow(tmp, sizeof(uint16_t), &tmp2) ||
+                hex_align_up_overflow(tmp2, HTP_MM_HMX_TILE_SIZE, &output_area_size) ||
+                hex_mul_overflow(nc_pad, (size_t) k, &tmp) || hex_align_up_overflow(tmp, 256, &w_tiles_bytes) ||
+                hex_mul3_overflow(nc_pad / 32u, n_groups, 512u, &tmp) || hex_align_up_overflow(tmp, 256, &w_bias_bytes) ||
+                hex_mul3_overflow(nc_pad, n_groups, sizeof(float), &tmp) || hex_align_up_overflow(tmp, 256, &w_scales_bytes) ||
+                hex_add_overflow(w_tiles_bytes, w_bias_bytes, &w_scales_off)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
+            if (is_glu) {
+                if (hex_align_up_overflow(w_scales_bytes, HTP_MM_HMX_TILE_SIZE, &wt_scales_bytes)) {
+                    L->total_bytes = SIZE_MAX;
+                    return;
+                }
+                s0_raw = w_scales_off;
+            } else {
+                if (hex_add_overflow(w_scales_off, w_scales_bytes, &s0_raw)) {
+                    L->total_bytes = SIZE_MAX;
+                    return;
+                }
+            }
+            if (hex_align_up_overflow(s0_raw, HTP_MM_HMX_TILE_SIZE, &scratch0_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
 
             L->weight_tiles_bytes   = w_tiles_bytes;
             L->weight_bias_offset   = w_tiles_bytes;
-            L->weight_scales_offset = w_tiles_bytes + w_bias_bytes;
-            L->wt_scales_bytes      = is_glu ? hex_align_up(w_scales_bytes, HTP_MM_HMX_TILE_SIZE) : 0;
-            scratch0_size           = hex_align_up(w_tiles_bytes + w_bias_bytes + (is_glu ? 0 : w_scales_bytes), HTP_MM_HMX_TILE_SIZE);
+            L->weight_scales_offset = w_scales_off;
+            L->wt_scales_bytes      = wt_scales_bytes;
         } else {
-            const size_t vec_dot_size = k * sizeof(uint16_t);
-            act_area_size    = hex_align_up(mc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
-            output_area_size = hex_align_up(mc * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
-            scratch0_size    = hex_align_up(nc * vec_dot_size, HTP_MM_HMX_TILE_SIZE);
+            size_t vec_dot_size = 0;
+            if (hex_mul_overflow((size_t) k, sizeof(uint16_t), &vec_dot_size) ||
+                hex_mul_overflow(mc, vec_dot_size, &tmp) || hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &act_area_size) ||
+                hex_mul3_overflow(mc, nc, sizeof(__fp16), &tmp) || hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &output_area_size) ||
+                hex_mul_overflow(nc, vec_dot_size, &tmp) || hex_align_up_overflow(tmp, HTP_MM_HMX_TILE_SIZE, &scratch0_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
         }
 
         const size_t scratch1_size = pipeline ? scratch0_size : 0;
-        const size_t res_in_size   = (pipeline && res_in_elem_size > 0)
-            ? hex_align_up(mc * hex_align_up(nc * res_in_elem_size, 128), HTP_MM_HMX_TILE_SIZE) : 0;
-        const size_t res_out_size  = (res_out_elem_size > 0)
-            ? hex_align_up(mc * hex_align_up(nc * res_out_elem_size, 128), HTP_MM_HMX_TILE_SIZE) : 0;
+        size_t res_in_size = 0, res_out_size = 0;
+        if (pipeline && res_in_elem_size > 0) {
+            if (hex_mul_overflow(nc, res_in_elem_size, &tmp) || hex_align_up_overflow(tmp, 128, &tmp) ||
+                hex_mul_overflow(mc, tmp, &tmp2) || hex_align_up_overflow(tmp2, HTP_MM_HMX_TILE_SIZE, &res_in_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
+        }
+        if (res_out_elem_size > 0) {
+            if (hex_mul_overflow(nc, res_out_elem_size, &tmp) || hex_align_up_overflow(tmp, 128, &tmp) ||
+                hex_mul_overflow(mc, tmp, &tmp2) || hex_align_up_overflow(tmp2, HTP_MM_HMX_TILE_SIZE, &res_out_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
+        }
+        size_t bias_aligned = 0, scale_aligned = 0, norm_aligned = 0;
+        if ((bias_size > 0 && hex_align_up_overflow(bias_size, HTP_MM_HMX_TILE_SIZE, &bias_aligned)) ||
+            (scale_size > 0 && hex_align_up_overflow(scale_size, HTP_MM_HMX_TILE_SIZE, &scale_aligned)) ||
+            (norm_size > 0 && hex_align_up_overflow(norm_size, HTP_MM_HMX_TILE_SIZE, &norm_aligned))) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
 
         // Group A: Scales and activation tiles (must not overlap with Group B or C)
         size_t off_group_a = 0;
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE, !is_w8a8);
-        VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_area_size);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_act_scales, act_scales_size, act_scales_size > 0);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE), bias_size > 0);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scale, hex_align_up(scale_size, HTP_MM_HMX_TILE_SIZE), scale_size > 0);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_norm, hex_align_up(norm_size, HTP_MM_HMX_TILE_SIZE), norm_size > 0);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE, !is_w8a8, total_bytes);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_a, off_act, act_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_act_scales, act_scales_size, act_scales_size > 0, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_bias, bias_aligned, bias_size > 0, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_scale, scale_aligned, scale_size > 0, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_norm, norm_aligned, norm_size > 0, total_bytes);
 
         // Group B: Compute-only buffers (starts at off_group_a)
         size_t off_group_b = off_group_a;
-        VTCM_LAYOUT_ALLOC(off_group_b, off_weight[0], weight_area_size);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_weight[1], weight_area_size, pipeline);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_weight[0], weight_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_weight[1], weight_area_size, pipeline, total_bytes);
         const size_t off_after_weights = off_group_b;
-        VTCM_LAYOUT_ALLOC(off_group_b, off_dst[0], output_area_size);
-        VTCM_LAYOUT_ALLOC(off_group_b, off_scratch[0], scratch0_size);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_scratch[1], scratch0_size, pipeline);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_dst[1], output_area_size, pipeline);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_dst_up[0], output_area_size, is_glu);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_dst_up[1], output_area_size, is_glu && pipeline);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_wt_scales_gate[0], L->wt_scales_bytes, is_glu);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_wt_scales_gate[1], L->wt_scales_bytes, is_glu && pipeline);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_wt_scales_up[0], L->wt_scales_bytes, is_glu);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_wt_scales_up[1], L->wt_scales_bytes, is_glu && pipeline);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_res_in[0], res_in_size, res_in_size > 0);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_res_in[1], res_in_size, res_in_size > 0);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_res_out[0], res_out_size, res_out_size > 0);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_res_out[1], res_out_size, pipeline && res_out_size > 0);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_dst[0], output_area_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_scratch[0], scratch0_size, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_scratch[1], scratch0_size, pipeline, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_dst[1], output_area_size, pipeline, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_dst_up[0], output_area_size, is_glu, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_dst_up[1], output_area_size, is_glu && pipeline, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_wt_scales_gate[0], L->wt_scales_bytes, is_glu, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_wt_scales_gate[1], L->wt_scales_bytes, is_glu && pipeline, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_wt_scales_up[0], L->wt_scales_bytes, is_glu, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_wt_scales_up[1], L->wt_scales_bytes, is_glu && pipeline, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_res_in[0], res_in_size, res_in_size > 0, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_res_in[1], res_in_size, res_in_size > 0, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_res_out[0], res_out_size, res_out_size > 0, total_bytes);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_res_out[1], res_out_size, pipeline && res_out_size > 0, total_bytes);
 
         const size_t group_b_size = off_group_b - off_group_a;
 
         // Group C: Activation prep temporary buffer (overlaps Group B).
         // Place after weight staging when space permits so chunk-0 weight DMA overlaps activation quant.
-        const size_t max_f32_size  = act_hvx * 64 * k * sizeof(float);
+        size_t max_f32_size = SIZE_MAX;
+        if (!hex_mul3_overflow((size_t) act_hvx, 64u, (size_t) k, &tmp) &&
+            !hex_mul_overflow(tmp, sizeof(float), &tmp2)) {
+            max_f32_size = tmp2;
+        }
         const size_t avail_after_w = off_group_b - off_after_weights;
-        size_t act_f32_size;
-        size_t group_c_size;
+        size_t act_f32_size = 0;
+        size_t group_c_size = 0;
         if (is_w8a8 && avail_after_w >= min_f32_size) {
             act_f32_size           = hex_align_down(hex_smin(max_f32_size, avail_after_w), 128);
             L->off_act_f32         = off_after_weights;
             group_c_size           = group_b_size;
             L->can_preissue_weight = true;
         } else {
-            act_f32_size           = hex_align_up(hex_smin(max_f32_size, hex_smax(min_f32_size, group_b_size)), 128);
+            if (hex_align_up_overflow(hex_smin(max_f32_size, hex_smax(min_f32_size, group_b_size)), 128, &act_f32_size)) {
+                L->total_bytes = SIZE_MAX;
+                return;
+            }
             size_t off_group_c     = off_group_a;
-            VTCM_LAYOUT_ALLOC(off_group_c, off_act_f32, act_f32_size);
+            VTCM_LAYOUT_ALLOC_CHK(off_group_c, off_act_f32, act_f32_size, total_bytes);
             group_c_size           = off_group_c - off_group_a;
         }
 
@@ -753,10 +907,13 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
         L->scale_bytes       = scale_size;
         L->norm_bytes        = norm_size;
 
-        off = off_group_a + hex_smax(group_b_size, group_c_size);
+        if (hex_add_overflow(off_group_a, hex_smax(group_b_size, group_c_size), &off)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
 
         L->lut_bytes = htp_mm_hmx_lut_bytes(wtype);
-        VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_lut, L->lut_bytes, L->lut_bytes > 0);
+        VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_lut, L->lut_bytes, L->lut_bytes > 0, total_bytes);
     }
 
     L->total_bytes = off;
@@ -851,96 +1008,176 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     bool is_matmul_id,
     bool is_fused_nx
 ) {
+    if (!L) {
+        return;
+    }
+    if (ne10 == 0 || act_nrows == 0 || n_hvx == 0) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
     const size_t raw_elem_size = (act_elem_size == sizeof(__fp16)) ? sizeof(__fp16) : sizeof(float);
     const size_t hvx_dst_stage_bytes = 32u * 128u; // 4KB per HVX for DMA output staging
     size_t src0_sz    = 0;
     size_t act_sz     = 0;
-    size_t bias_sz    = bias_row_size > 0 ? htp_mm_round_up(bias_row_size, 128) : 0;
-    const size_t scale_sz = scale_size > 0 ? htp_mm_round_up(scale_size, 128) : 0;
-    const size_t norm_sz  = norm_size > 0 ? htp_mm_round_up(norm_size, 128) : 0;
-    const size_t gate_row_sz = gate_elem_size > 0 ? hex_round_up((size_t) ne10 * gate_elem_size, 128) : 0;
-    const size_t gate_raw_sz = gate_elem_size > 0 ? hex_round_up(gate_row_sz * act_nrows, 128) : 0;
+    size_t bias_sz    = 0;
+    size_t scale_sz   = 0;
+    size_t norm_sz    = 0;
+    size_t gate_row_sz = 0;
+    size_t gate_raw_sz = 0;
     size_t dst_sz     = 0;
     size_t act_raw_sz = 0;
     const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
+    size_t tmp = 0, tmp2 = 0;
+
+    if ((bias_row_size > 0 && hex_align_up_overflow(bias_row_size, 128, &bias_sz)) ||
+        (scale_size > 0 && hex_align_up_overflow(scale_size, 128, &scale_sz)) ||
+        (norm_size > 0 && hex_align_up_overflow(norm_size, 128, &norm_sz))) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
+    if (gate_elem_size > 0) {
+        if (hex_mul_overflow((size_t) ne10, gate_elem_size, &tmp) || hex_align_up_overflow(tmp, 128, &gate_row_sz) ||
+            hex_mul_overflow(gate_row_sz, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 128, &gate_raw_sz)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+    }
 
     if (is_fused_nx) {
-        uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, ne10);
-        uint32_t n_k_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-        uint32_t tile_row_size = n_k_tiles * aligned_tile_size;
-        size_t weight_sz_per_hvx = hex_round_up(n_prefetch * tile_row_size, 128);
-
-        size_t tiled_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
-        size_t q_act_sz = hex_round_up(tiled_act_row_size * act_nrows, 128);
-        size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
-
-        size_t dst_per_hvx = (act_nrows == 1)
-                           ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                           : hvx_dst_stage_bytes;
-
-        src0_sz    = weight_sz_per_hvx * n_hvx; // shared single-weight prefetch buffer
-        act_sz     = q_act_sz;                         // quantized activation buffer
-        bias_sz    = 0;
-        dst_sz     = dst_per_hvx * n_hvx;
-        act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
-    } else if (is_matmul_id) {
-        const size_t act_row_size_tiled = htp_mm_tiled_act_row_size(wtype, ne10);
+        const uint32_t tk = htp_tensor_get_tile_k(wtype);
+        if (tk == 0) { L->total_bytes = SIZE_MAX; return; }
         const uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, ne10);
-        const uint32_t n_k_tiles         = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-        const uint32_t tile_row_size     = n_k_tiles * aligned_tile_size;
-        size_t src0_sz_per_hvx           = htp_mm_round_up(n_prefetch * tile_row_size, 256);
+        const size_t   n_k_tiles = ((size_t) ne10 + tk - 1u) / tk;
+        size_t tile_row_size = 0, weight_sz_per_hvx = 0;
+        if (hex_mul_overflow(n_k_tiles, (size_t) aligned_tile_size, &tile_row_size) ||
+            hex_mul_overflow((size_t) n_prefetch, tile_row_size, &tmp) ||
+            hex_align_up_overflow(tmp, 128, &weight_sz_per_hvx)) { L->total_bytes = SIZE_MAX; return; }
 
-        act_sz = htp_mm_round_up(act_row_size_tiled * act_nrows, 256);
+        const size_t tiled_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
+        size_t q_act_sz = 0;
+        if (hex_mul_overflow(tiled_act_row_size, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 128, &q_act_sz)) { L->total_bytes = SIZE_MAX; return; }
+        const size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
 
-        size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
-        size_t dst_per_hvx  = (act_nrows == 1)
-                            ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                            : hvx_dst_stage_bytes;
+        size_t dst_per_hvx = hvx_dst_stage_bytes;
+        if (act_nrows == 1) {
+            const size_t per_hvx_raw = (dst_row_size / n_hvx) + ((dst_row_size % n_hvx) ? 1u : 0u);
+            if (hex_align_up_overflow(per_hvx_raw, 128, &tmp)) { L->total_bytes = SIZE_MAX; return; }
+            dst_per_hvx = hex_smax(tmp, hvx_dst_stage_bytes);
+        }
 
-        src0_sz    = src0_sz_per_hvx * n_hvx;
-        dst_sz     = dst_per_hvx * n_hvx;
-        bias_sz    = 0;
-        act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
+        if (hex_mul_overflow(weight_sz_per_hvx, (size_t) n_hvx, &src0_sz) ||
+            hex_mul_overflow(dst_per_hvx, (size_t) n_hvx, &dst_sz) ||
+            hex_mul_overflow(raw_row_size, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 128, &act_raw_sz)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+        act_sz  = q_act_sz;
+        bias_sz = 0;
+    } else if (is_matmul_id) {
+        const uint32_t tk = htp_tensor_get_tile_k(wtype);
+        if (tk == 0) { L->total_bytes = SIZE_MAX; return; }
+        const size_t   act_row_size_tiled = htp_mm_tiled_act_row_size(wtype, ne10);
+        const uint32_t aligned_tile_size  = htp_mm_hvx_aligned_tile_size(wtype, ne10);
+        const size_t   n_k_tiles          = ((size_t) ne10 + tk - 1u) / tk;
+        size_t tile_row_size = 0, src0_sz_per_hvx = 0;
+        if (hex_mul_overflow(n_k_tiles, (size_t) aligned_tile_size, &tile_row_size) ||
+            hex_mul_overflow((size_t) n_prefetch, tile_row_size, &tmp) ||
+            hex_align_up_overflow(tmp, 256, &src0_sz_per_hvx) ||
+            hex_mul_overflow(act_row_size_tiled, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 256, &act_sz)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+
+        const size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
+        size_t dst_per_hvx = hvx_dst_stage_bytes;
+        if (act_nrows == 1) {
+            const size_t per_hvx_raw = (dst_row_size / n_hvx) + ((dst_row_size % n_hvx) ? 1u : 0u);
+            if (hex_align_up_overflow(per_hvx_raw, 128, &tmp)) { L->total_bytes = SIZE_MAX; return; }
+            dst_per_hvx = hex_smax(tmp, hvx_dst_stage_bytes);
+        }
+
+        if (hex_mul_overflow(src0_sz_per_hvx, (size_t) n_hvx, &src0_sz) ||
+            hex_mul_overflow(dst_per_hvx, (size_t) n_hvx, &dst_sz) ||
+            hex_mul_overflow(raw_row_size, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 128, &act_raw_sz)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+        bias_sz = 0;
     } else {
-        const size_t src0_row_size_padded = htp_mm_round_up(src0_row_size, 128);
+        size_t src0_row_size_padded = 0;
+        if (hex_align_up_overflow(src0_row_size, 128, &src0_row_size_padded)) { L->total_bytes = SIZE_MAX; return; }
 
         switch (kernel_type) {
             case HTP_MM_KERNEL_HVX_F16_F16_VTCM: {
-                size_t f16_act_row_size = htp_mm_round_up(ne10 * 2, 128);
-                act_sz     = htp_mm_round_up(f16_act_row_size * act_nrows, 256);
-                src0_sz    = htp_mm_round_up(n_prefetch * src0_row_size_padded, 256) * n_hvx;
-                dst_sz     = ((act_nrows == 1) ? hex_smax(htp_mm_round_up(dst_row_size, 128), hvx_dst_stage_bytes) : hvx_dst_stage_bytes) * n_hvx;
-                act_raw_sz = hex_round_up(hex_round_up(ne10 * raw_elem_size, 128) * act_nrows, 128);
+                size_t f16_act_row_size = 0, dst_per_hvx = hvx_dst_stage_bytes;
+                if (hex_mul_overflow((size_t) ne10, 2u, &tmp) || hex_align_up_overflow(tmp, 128, &f16_act_row_size) ||
+                    hex_mul_overflow(f16_act_row_size, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 256, &act_sz) ||
+                    hex_mul_overflow((size_t) n_prefetch, src0_row_size_padded, &tmp) ||
+                    hex_align_up_overflow(tmp, 256, &tmp2) ||
+                    hex_mul_overflow(tmp2, (size_t) n_hvx, &src0_sz)) { L->total_bytes = SIZE_MAX; return; }
+                if (act_nrows == 1) {
+                    if (hex_align_up_overflow(dst_row_size, 128, &tmp)) { L->total_bytes = SIZE_MAX; return; }
+                    dst_per_hvx = hex_smax(tmp, hvx_dst_stage_bytes);
+                }
+                if (hex_mul_overflow(dst_per_hvx, (size_t) n_hvx, &dst_sz) ||
+                    hex_mul_overflow((size_t) ne10, raw_elem_size, &tmp) || hex_align_up_overflow(tmp, 128, &tmp) ||
+                    hex_mul_overflow(tmp, (size_t) act_nrows, &tmp2) || hex_align_up_overflow(tmp2, 128, &act_raw_sz)) {
+                    L->total_bytes = SIZE_MAX;
+                    return;
+                }
                 break;
             }
             case HTP_MM_KERNEL_HVX_F32_F32_VTCM:
             case HTP_MM_KERNEL_HVX_BF16_F32_VTCM: {
-                size_t f32_act_row_size = htp_mm_round_up(ne10 * 4, 128);
-                act_sz     = htp_mm_round_up(f32_act_row_size * act_nrows, 256);
-                src0_sz    = htp_mm_round_up(n_prefetch * src0_row_size_padded, 256) * n_hvx;
-                dst_sz     = ((act_nrows == 1) ? hex_smax(htp_mm_round_up(dst_row_size, 128), hvx_dst_stage_bytes) : hvx_dst_stage_bytes) * n_hvx;
-                act_raw_sz = (raw_elem_size == sizeof(__fp16))
-                           ? hex_round_up(hex_round_up(ne10 * sizeof(__fp16), 128) * act_nrows, 128)
-                           : 0;
+                size_t f32_act_row_size = 0, dst_per_hvx = hvx_dst_stage_bytes;
+                if (hex_mul_overflow((size_t) ne10, 4u, &tmp) || hex_align_up_overflow(tmp, 128, &f32_act_row_size) ||
+                    hex_mul_overflow(f32_act_row_size, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 256, &act_sz) ||
+                    hex_mul_overflow((size_t) n_prefetch, src0_row_size_padded, &tmp) ||
+                    hex_align_up_overflow(tmp, 256, &tmp2) ||
+                    hex_mul_overflow(tmp2, (size_t) n_hvx, &src0_sz)) { L->total_bytes = SIZE_MAX; return; }
+                if (act_nrows == 1) {
+                    if (hex_align_up_overflow(dst_row_size, 128, &tmp)) { L->total_bytes = SIZE_MAX; return; }
+                    dst_per_hvx = hex_smax(tmp, hvx_dst_stage_bytes);
+                }
+                if (hex_mul_overflow(dst_per_hvx, (size_t) n_hvx, &dst_sz)) { L->total_bytes = SIZE_MAX; return; }
+                if (raw_elem_size == sizeof(__fp16)) {
+                    if (hex_mul_overflow((size_t) ne10, sizeof(__fp16), &tmp) || hex_align_up_overflow(tmp, 128, &tmp) ||
+                        hex_mul_overflow(tmp, (size_t) act_nrows, &tmp2) || hex_align_up_overflow(tmp2, 128, &act_raw_sz)) {
+                        L->total_bytes = SIZE_MAX;
+                        return;
+                    }
+                }
                 break;
             }
             case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
             case HTP_MM_KERNEL_HVX_QUANT_ROW: {
-                size_t q_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
-                uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, ne10);
-                uint32_t n_weight_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-                uint32_t tile_row_size = n_weight_tiles * aligned_tile_size;
-                size_t tiled_vtcm_size = htp_mm_round_up(n_prefetch * tile_row_size, 256);
+                const uint32_t tk = htp_tensor_get_tile_k(wtype);
+                if (tk == 0) { L->total_bytes = SIZE_MAX; return; }
+                const size_t   q_act_row_size    = htp_mm_tiled_act_row_size(wtype, ne10);
+                const uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, ne10);
+                const size_t   n_weight_tiles    = ((size_t) ne10 + tk - 1u) / tk;
+                size_t tile_row_size = 0, tiled_vtcm_size = 0;
+                if (hex_mul_overflow(n_weight_tiles, (size_t) aligned_tile_size, &tile_row_size) ||
+                    hex_mul_overflow((size_t) n_prefetch, tile_row_size, &tmp) ||
+                    hex_align_up_overflow(tmp, 256, &tiled_vtcm_size) ||
+                    hex_mul_overflow(tiled_vtcm_size, (size_t) n_hvx, &src0_sz) ||
+                    hex_mul_overflow(q_act_row_size, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 256, &act_sz)) {
+                    L->total_bytes = SIZE_MAX;
+                    return;
+                }
 
-                src0_sz = tiled_vtcm_size * n_hvx;
-                act_sz  = htp_mm_round_up(q_act_row_size * act_nrows, 256);
-
-                size_t dst_per_hvx = (act_nrows == 1)
-                                   ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                                   : hvx_dst_stage_bytes;
-                dst_sz = dst_per_hvx * n_hvx;
-                size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
-                act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
+                size_t dst_per_hvx = hvx_dst_stage_bytes;
+                if (act_nrows == 1) {
+                    const size_t per_hvx_raw = (dst_row_size / n_hvx) + ((dst_row_size % n_hvx) ? 1u : 0u);
+                    if (hex_align_up_overflow(per_hvx_raw, 128, &tmp)) { L->total_bytes = SIZE_MAX; return; }
+                    dst_per_hvx = hex_smax(tmp, hvx_dst_stage_bytes);
+                }
+                const size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
+                if (hex_mul_overflow(dst_per_hvx, (size_t) n_hvx, &dst_sz) ||
+                    hex_mul_overflow(raw_row_size, (size_t) act_nrows, &tmp) || hex_align_up_overflow(tmp, 128, &act_raw_sz)) {
+                    L->total_bytes = SIZE_MAX;
+                    return;
+                }
                 break;
             }
             default:
@@ -950,23 +1187,29 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
 
     // Group A: Persistent buffers across chunk compute
     size_t off_group_a = 0;
-    VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_sz);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, bias_sz, bias_sz > 0);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scale, scale_sz, scale_sz > 0);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_norm, norm_sz, norm_sz > 0);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_lut, lut_sz, lut_sz > 0);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_a, off_act, act_sz, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_bias, bias_sz, bias_sz > 0, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_scale, scale_sz, scale_sz > 0, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_norm, norm_sz, norm_sz > 0, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_a, off_lut, lut_sz, lut_sz > 0, total_bytes);
 
     // Group B: Compute-only buffers (starts at off_group_a)
     size_t off_group_b = off_group_a;
-    VTCM_LAYOUT_ALLOC(off_group_b, off_src0, src0_sz);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_dst, dst_sz, dst_sz > 0);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_src0, src0_sz, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_dst, dst_sz, dst_sz > 0, total_bytes);
     const size_t group_b_size = off_group_b - off_group_a;
 
     // Group C: Raw activation staging buffer (overlaps Group B, starts at off_group_a)
     size_t off_group_c = off_group_a;
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_c, off_act_raw, act_raw_sz, act_raw_sz > 0);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_c, off_gate_raw, gate_raw_sz, gate_raw_sz > 0);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_c, off_act_raw, act_raw_sz, act_raw_sz > 0, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_c, off_gate_raw, gate_raw_sz, gate_raw_sz > 0, total_bytes);
     const size_t group_c_size = off_group_c - off_group_a;
+
+    size_t total = 0;
+    if (hex_add_overflow(off_group_a, hex_smax(group_b_size, group_c_size), &total)) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
 
     L->src0_bytes     = src0_sz;
     L->act_bytes      = act_sz;
@@ -977,7 +1220,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     L->act_raw_bytes  = act_raw_sz;
     L->gate_raw_bytes = gate_raw_sz;
     L->lut_bytes      = lut_sz;
-    L->total_bytes    = off_group_a + hex_smax(group_b_size, group_c_size);
+    L->total_bytes    = total;
 }
 
 static inline void htp_mm_hvx_vtcm_layout_build(
@@ -1019,6 +1262,10 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
     struct htp_mm_hvx_vtcm_layout * L_out,
     uint32_t * m_chunk_out
 ) {
+    if (!L_out || !m_chunk_out || ne10 == 0 || act_nrows == 0 || n_hvx == 0 ||
+        vtcm_budget == 0 || vtcm_budget == SIZE_MAX) {
+        return false;
+    }
     const size_t raw_elem_size = (act_elem_size == sizeof(__fp16)) ? sizeof(__fp16) : sizeof(float);
     struct htp_mm_hvx_vtcm_layout L;
     htp_mm_hvx_vtcm_layout_build_ex(
@@ -1026,10 +1273,20 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
         dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
     );
 
-    if (L.total_bytes <= vtcm_budget) {
+    if (L.total_bytes != SIZE_MAX && L.total_bytes <= vtcm_budget) {
         *L_out = L;
         *m_chunk_out = act_nrows;
         return true;
+    }
+    if (L.total_bytes == SIZE_MAX) {
+        // Re-evaluate fixed footprint at m_chunk=1 so huge act_nrows overflow still allows chunking
+        htp_mm_hvx_vtcm_layout_build_ex(
+            &L, kernel_type, wtype, ne10, 1u, n_hvx,
+            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, n_prefetch, false, false
+        );
+        if (L.total_bytes == SIZE_MAX || L.total_bytes > vtcm_budget) {
+            return false;
+        }
     }
 
     const size_t fixed_bytes = L.src0_bytes + L.bias_bytes + L.scale_bytes + L.norm_bytes + L.dst_bytes + L.lut_bytes;
@@ -1206,13 +1463,23 @@ static inline bool htp_mm_hmx_solve_batched_params(
     int * act_hvx_out,
     size_t * vtcm_size_out
 ) {
-    if (n_hvx < 1) {
+    if (!m_chunk_out || !n_chunk_out || !act_hvx_out || !vtcm_size_out ||
+        k == 0 || ne01_padded == 0 || ne11 == 0 || group_size == 0 || n_hvx < 1 ||
+        vtcm_budget == 0 || vtcm_budget == SIZE_MAX) {
         return false;
     }
-    const size_t group_overhead = htp_mm_hmx_get_batched_overhead() + (bias_size > 0 ? hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE) : 0);
+    size_t bias_aligned = 0, group_overhead = 0;
+    if (bias_size > 0 && hex_align_up_overflow(bias_size, HTP_MM_HMX_TILE_SIZE, &bias_aligned)) {
+        return false;
+    }
+    if (hex_add_overflow(htp_mm_hmx_get_batched_overhead(), bias_aligned, &group_overhead)) {
+        return false;
+    }
     size_t group_size_per_n, group_size_per_m, group_size_per_mn;
     htp_mm_hmx_get_batched_chunk_costs(k, group_size, &group_size_per_n, &group_size_per_m, &group_size_per_mn);
-    group_size_per_mn += res_out_elem_size;
+    if (hex_add_overflow(group_size_per_mn, res_out_elem_size, &group_size_per_mn)) {
+        return false;
+    }
 
     size_t m_chunk_candidate = 0;
     size_t n_chunk_candidate = 0;
@@ -1261,11 +1528,17 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
     int * act_hvx_out,
     size_t * vtcm_size_out
 ) {
+    if (!m_chunk_out || !n_chunk_out || !act_hvx_out || !vtcm_size_out ||
+        k == 0 || n_hvx < 1 || vtcm_budget == 0 || vtcm_budget == SIZE_MAX) {
+        return false;
+    }
     const bool   is_w8a8    = htp_mm_kernel_is_hmx_w8a8(kernel_type);
     const size_t m_align    = is_w8a8 ? 64u : HTP_MM_HMX_TILE_N_ROWS;
-    const size_t n_total    = hex_align_up((size_t) ne01_padded, HTP_MM_HMX_TILE_N_COLS);
-    const size_t m_target   = is_matmul_id ? hex_align_up((size_t) m_id_rows, m_align)
-                                           : hex_align_up((size_t) ne11_padded, m_align);
+    size_t n_total = 0, m_target = 0;
+    if (hex_align_up_overflow((size_t) ne01_padded, HTP_MM_HMX_TILE_N_COLS, &n_total) ||
+        hex_align_up_overflow(is_matmul_id ? (size_t) m_id_rows : (size_t) ne11_padded, m_align, &m_target)) {
+        return false;
+    }
     const size_t m_rows     = (m_for_cost > 0) ? (size_t) m_for_cost : m_target;
     if (m_target == 0 || n_total == 0) {
         return false;
@@ -1275,16 +1548,29 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
     htp_mm_hmx_get_2d_chunk_costs_ex(kernel_type, wtype, k, pipeline, aligned_tile_size,
                                      &per_n_approx, &per_m_approx, &per_mn_approx);
     if (is_glu) {
-        const size_t n_groups = (k + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP;
-        per_mn_approx += (pipeline ? 2u : 1u) * (is_w8a8 ? (n_groups * sizeof(uint16_t)) : sizeof(__fp16));
+        const size_t n_groups = ((size_t) k + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP;
+        size_t glu_extra = 0;
+        if (hex_mul_overflow(pipeline ? 2u : 1u, is_w8a8 ? (n_groups * sizeof(uint16_t)) : sizeof(__fp16), &glu_extra) ||
+            hex_add_overflow(per_mn_approx, glu_extra, &per_mn_approx)) {
+            return false;
+        }
     }
-    per_mn_approx += (pipeline ? 2u : 1u) * res_out_elem_size + (pipeline ? 2u * res_in_elem_size : 0u);
-    const size_t base_overhead = htp_mm_hmx_get_2d_overhead(wtype, pipeline, is_matmul_id) +
-                                 (is_w8a8 ? (HTP_MM_HMX_TILE_SIZE + (pipeline ? 2u : 1u) * 768u) : 0u) +
-                                 ((is_glu && is_w8a8) ? ((pipeline ? 4u : 2u) * HTP_MM_HMX_TILE_SIZE) : 0u) +
-                                 (bias_size > 0 ? hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE) : 0u) +
-                                 (scale_size > 0 ? hex_align_up(scale_size, HTP_MM_HMX_TILE_SIZE) : 0u) +
-                                 (norm_size > 0 ? hex_align_up(norm_size, HTP_MM_HMX_TILE_SIZE) : 0u);
+    {
+        size_t res_out_extra = 0, res_in_extra = 0;
+        if (hex_mul_overflow(pipeline ? 2u : 1u, res_out_elem_size, &res_out_extra) ||
+            hex_mul_overflow(pipeline ? 2u : 0u, res_in_elem_size, &res_in_extra) ||
+            hex_add_overflow(per_mn_approx, res_out_extra, &per_mn_approx) ||
+            hex_add_overflow(per_mn_approx, res_in_extra, &per_mn_approx)) {
+            return false;
+        }
+    }
+    size_t base_overhead = htp_mm_hmx_get_2d_overhead(wtype, pipeline, is_matmul_id);
+    size_t extra_ov = 0;
+    if (is_w8a8 && hex_add_overflow(base_overhead, HTP_MM_HMX_TILE_SIZE + (pipeline ? 2u : 1u) * 768u, &base_overhead)) return false;
+    if (is_glu && is_w8a8 && hex_add_overflow(base_overhead, (pipeline ? 4u : 2u) * HTP_MM_HMX_TILE_SIZE, &base_overhead)) return false;
+    if (bias_size > 0 && (hex_align_up_overflow(bias_size, HTP_MM_HMX_TILE_SIZE, &extra_ov) || hex_add_overflow(base_overhead, extra_ov, &base_overhead))) return false;
+    if (scale_size > 0 && (hex_align_up_overflow(scale_size, HTP_MM_HMX_TILE_SIZE, &extra_ov) || hex_add_overflow(base_overhead, extra_ov, &base_overhead))) return false;
+    if (norm_size > 0 && (hex_align_up_overflow(norm_size, HTP_MM_HMX_TILE_SIZE, &extra_ov) || hex_add_overflow(base_overhead, extra_ov, &base_overhead))) return false;
     if (vtcm_budget <= base_overhead || per_n_approx == 0 || per_m_approx == 0 || per_mn_approx == 0) {
         return false;
     }
@@ -1560,25 +1846,52 @@ static inline void htp_mm_smallk_vtcm_layout_build(
     uint32_t CB,
     uint32_t n_hvx
 ) {
-    L->x_bytes   = hex_align_up((size_t) CB * K * sizeof(float), 128);
-    L->s_bytes   = 128;
-    L->bc_bytes  = (size_t) Q * K * 128;
-    L->xh_bytes  = (size_t) K * CB * 2;
-    L->soa_bytes = (size_t) K * CB * sizeof(float);
-    L->acc_bytes = (size_t) Q * CB * sizeof(float);
-    L->h16_bytes = (size_t) Q * CB * 2;
-    L->out_bytes = (size_t) Q * CB * sizeof(float);
+    if (!L) {
+        return;
+    }
+    if (K == 0 || Q == 0 || CB == 0 || n_hvx == 0) {
+        L->total = SIZE_MAX;
+        return;
+    }
+    size_t tmp = 0, x_b = 0, bc_b = 0, xh_b = 0, soa_b = 0, acc_b = 0, h16_b = 0, out_b = 0;
+    if (hex_mul3_overflow((size_t) CB, (size_t) K, sizeof(float), &tmp) || hex_align_up_overflow(tmp, 128, &x_b) ||
+        hex_mul3_overflow((size_t) Q,  (size_t) K, 128u, &bc_b) ||
+        hex_mul3_overflow((size_t) K,  (size_t) CB, 2u, &xh_b) ||
+        hex_mul3_overflow((size_t) K,  (size_t) CB, sizeof(float), &soa_b) ||
+        hex_mul3_overflow((size_t) Q,  (size_t) CB, sizeof(float), &acc_b) ||
+        hex_mul3_overflow((size_t) Q,  (size_t) CB, 2u, &h16_b)) {
+        L->total = SIZE_MAX;
+        return;
+    }
+    out_b = acc_b;
 
-    size_t off = 0;
-    L->off_x   = off; off += (size_t) n_hvx * 2 * L->x_bytes;
-    L->off_s   = off; off += (size_t) n_hvx * 2 * L->s_bytes;
-    L->off_bc  = off; off += (size_t) n_hvx * L->bc_bytes;
-    L->off_xh  = off; off += (size_t) n_hvx * L->xh_bytes;
-    L->off_soa = off; off += (size_t) n_hvx * L->soa_bytes;
-    L->off_acc = off; off += (size_t) n_hvx * L->acc_bytes;
-    L->off_h16 = off; off += (size_t) n_hvx * L->h16_bytes;
-    L->off_out = off; off += (size_t) n_hvx * 2 * L->out_bytes;
-    L->total   = off;
+    L->x_bytes   = x_b;
+    L->s_bytes   = 128;
+    L->bc_bytes  = bc_b;
+    L->xh_bytes  = xh_b;
+    L->soa_bytes = soa_b;
+    L->acc_bytes = acc_b;
+    L->h16_bytes = h16_b;
+    L->out_bytes = out_b;
+
+    size_t off = 0, step = 0;
+    if (hex_mul3_overflow((size_t) n_hvx, 2u, x_b, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_x, step, total);
+    if (hex_mul3_overflow((size_t) n_hvx, 2u, L->s_bytes, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_s, step, total);
+    if (hex_mul_overflow((size_t) n_hvx, bc_b, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_bc, step, total);
+    if (hex_mul_overflow((size_t) n_hvx, xh_b, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_xh, step, total);
+    if (hex_mul_overflow((size_t) n_hvx, soa_b, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_soa, step, total);
+    if (hex_mul_overflow((size_t) n_hvx, acc_b, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_acc, step, total);
+    if (hex_mul_overflow((size_t) n_hvx, h16_b, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_h16, step, total);
+    if (hex_mul3_overflow((size_t) n_hvx, 2u, out_b, &step)) { L->total = SIZE_MAX; return; }
+    VTCM_LAYOUT_ALLOC_CHK(off, off_out, step, total);
+    L->total = off;
 }
 
 // Pick the largest block of columns that fits the VTCM budget and still gives every thread at least two units.
@@ -1592,18 +1905,22 @@ static inline bool htp_mm_smallk_solve(
     struct htp_mm_smallk_vtcm_layout * L_out,
     uint32_t * cb_out
 ) {
-    const uint32_t n_round = ((N + 63) / 64) * 64;
+    if (!L_out || !cb_out || K == 0 || Q == 0 || N == 0 || n_hvx == 0 ||
+        vtcm_budget == 0 || vtcm_budget == SIZE_MAX) {
+        return false;
+    }
+    const uint32_t n_round = (N > UINT32_MAX - 63u) ? HTP_MM_SMALLK_MAX_CB : (((N + 63u) / 64u) * 64u);
     const uint32_t cb_cap  = n_round < HTP_MM_SMALLK_MAX_CB ? n_round : HTP_MM_SMALLK_MAX_CB;
 
     uint32_t best = 0;
     for (uint32_t cb = cb_cap; cb >= 64; cb -= 64) {
         struct htp_mm_smallk_vtcm_layout L;
         htp_mm_smallk_vtcm_layout_build(&L, K, Q, cb, n_hvx);
-        if (L.total > vtcm_budget) {
+        if (L.total == SIZE_MAX || L.total > vtcm_budget) {
             continue;
         }
         best = cb;
-        const uint32_t ncb = (N + cb - 1) / cb;
+        const uint32_t ncb = (N / cb) + ((N % cb) ? 1u : 0u);
         if ((uint64_t) n_batch * ncb >= 2ull * n_hvx) {
             break;
         }

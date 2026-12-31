@@ -50,8 +50,12 @@ enum htp_fa_flags {
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
                                      uint32_t * n_teams, uint32_t * team_size) {
     const uint32_t t = (head_split && n_kv_heads > 0 && mdev_count > 1) ? hex_gcd_u32(n_kv_heads, mdev_count) : 1;
-    *n_teams   = t;
-    *team_size = mdev_count > 1 ? mdev_count / t : 1;
+    if (n_teams) {
+        *n_teams = t;
+    }
+    if (team_size) {
+        *team_size = mdev_count > 1 ? mdev_count / t : 1;
+    }
 }
 
 struct htp_fa_kernel_params {
@@ -196,6 +200,13 @@ struct hmx_fa_layout_params {
 
 static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
                                             const struct hmx_fa_layout_params * p) {
+    if (!L) {
+        return;
+    }
+    if (!p || p->gqa_factor == 0 || p->DK == 0 || p->DV == 0 || p->Br == 0 || p->Bc == 0 || p->n_hvx == 0) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
     const bool   is_w8a8        = (p->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
     const size_t gqa_factor     = p->gqa_factor;
     const size_t DK             = p->DK;
@@ -209,131 +220,181 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const bool   mask_broadcast = p->mask_broadcast;
     const bool   has_sinks      = p->has_sinks;
 
-    const size_t g_br           = hex_align_up(gqa_factor * Br, is_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
+    size_t g_br_raw = 0, g_br = 0;
+    if (hex_mul_overflow(gqa_factor, Br, &g_br_raw) ||
+        hex_align_up_overflow(g_br_raw, is_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS, &g_br)) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
     const size_t n_row_tiles_64 = g_br / HMX_W8A8_ACT_TILE_N_ROWS;
     const size_t n_col_tiles    = Bc   / HMX_W8A8_TILE_N_COLS;
     const size_t n_k_tiles      = DK   / HMX_W8A8_TILE_N_COLS;
     const size_t n_v_tiles      = DV   / HMX_W8A8_TILE_N_COLS;
 
-    const size_t q_tile_size = is_w8a8
-        ? (n_row_tiles_64 * n_k_tiles * HMX_W8A8_ACT_TILE_SIZE)
-        : hex_align_up(g_br * DK * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t o_tile_size = is_w8a8
-        ? 0
-        : hex_align_up(g_br * DV * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t k_tile_size = is_w8a8
-        ? hex_align_up(n_col_tiles * n_k_tiles * HMX_W8A8_WT_TILE_SIZE, HTP_FA_HMX_TILE_SIZE)
-        : hex_align_up(Bc * DK * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t v_tile_size = is_w8a8
-        ? hex_align_up(n_v_tiles * n_col_tiles * HMX_W8A8_WT_TILE_SIZE, HTP_FA_HMX_TILE_SIZE)
-        : hex_align_up(Bc * DV * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t s_tile_size = is_w8a8
-        ? (n_row_tiles_64 * n_col_tiles * 2 * HMX_W8A8_ACT_TILE_SIZE)
-        : hex_align_up(g_br * Bc * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t p_tile_size = is_w8a8
-        ? (n_row_tiles_64 * n_col_tiles * HMX_W8A8_ACT_TILE_SIZE)
-        : hex_align_up(g_br * Bc * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
+    size_t tmp = 0;
+    size_t q_tile_size = 0, o_tile_size = 0, k_tile_size = 0, v_tile_size = 0;
+    size_t s_tile_size = 0, p_tile_size = 0, d_tile_size = 0, o_f32_size = 0, do_tile_size = 0;
+    if (is_w8a8) {
+        if (hex_mul3_overflow(n_row_tiles_64, n_k_tiles, HMX_W8A8_ACT_TILE_SIZE, &q_tile_size) ||
+            hex_mul3_overflow(n_col_tiles, n_k_tiles, HMX_W8A8_WT_TILE_SIZE, &tmp) ||
+            hex_align_up_overflow(tmp, HTP_FA_HMX_TILE_SIZE, &k_tile_size) ||
+            hex_mul3_overflow(n_v_tiles, n_col_tiles, HMX_W8A8_WT_TILE_SIZE, &tmp) ||
+            hex_align_up_overflow(tmp, HTP_FA_HMX_TILE_SIZE, &v_tile_size) ||
+            hex_mul3_overflow(n_row_tiles_64, n_col_tiles, 2u * HMX_W8A8_ACT_TILE_SIZE, &s_tile_size) ||
+            hex_mul3_overflow(n_row_tiles_64, n_col_tiles, HMX_W8A8_ACT_TILE_SIZE, &p_tile_size) ||
+            hex_mul3_overflow(n_row_tiles_64, n_v_tiles, 2u * HMX_W8A8_ACT_TILE_SIZE, &do_tile_size)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+    } else {
+        if (hex_mul3_overflow(g_br, DK, sizeof(__fp16), &tmp) ||
+            hex_align_up_overflow(tmp, HTP_FA_HMX_TILE_SIZE, &q_tile_size) ||
+            hex_mul3_overflow(g_br, DV, sizeof(__fp16), &tmp) ||
+            hex_align_up_overflow(tmp, HTP_FA_HMX_TILE_SIZE, &o_tile_size) ||
+            hex_mul3_overflow(Bc, DK, sizeof(__fp16), &tmp) ||
+            hex_align_up_overflow(tmp, HTP_FA_HMX_TILE_SIZE, &k_tile_size) ||
+            hex_mul3_overflow(Bc, DV, sizeof(__fp16), &tmp) ||
+            hex_align_up_overflow(tmp, HTP_FA_HMX_TILE_SIZE, &v_tile_size) ||
+            hex_mul3_overflow(g_br, Bc, sizeof(__fp16), &tmp) ||
+            hex_align_up_overflow(tmp, HTP_FA_HMX_TILE_SIZE, &s_tile_size) ||
+            hex_mul_overflow(g_br / HMX_FP16_TILE_N_ROWS, HTP_FA_HMX_TILE_SIZE, &d_tile_size)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+        p_tile_size = s_tile_size;
+    }
+    if (hex_mul3_overflow(g_br, DV, sizeof(float), &tmp) ||
+        hex_align_up_overflow(tmp, 128, &o_f32_size)) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
 
-    // The rescale matrices are diagonal: the HMX kernels only ever load the g_br/32
-    // tiles that sit on the diagonal, so store just those, packed back to back with
-    // a stride of one tile.  The old [g_br, g_br] square layout allocated g_br/32
-    // times more than it used, which is also why a second D buffer was unaffordable.
-    const size_t d_tile_size  = is_w8a8 ? 0 : (g_br / HMX_FP16_TILE_N_ROWS) * HTP_FA_HMX_TILE_SIZE;
-    const size_t o_f32_size   = hex_align_up(g_br * DV * sizeof(float), 128);
-    const size_t do_tile_size = n_row_tiles_64 * n_v_tiles * 2 * HMX_W8A8_ACT_TILE_SIZE;
+    size_t k_raw_row_padded = 0, v_raw_row_padded = 0;
+    if (is_w8a8) {
+        if (hex_mul_overflow(DK / 32u, 34u, &tmp) || hex_align_up_overflow(tmp, 128, &k_raw_row_padded) ||
+            hex_mul_overflow(DV / 32u, 34u, &tmp) || hex_align_up_overflow(tmp, 128, &v_raw_row_padded)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+    } else {
+        if (hex_mul_overflow(DK, sizeof(__fp16), &tmp) || hex_align_up_overflow(tmp, 128, &k_raw_row_padded) ||
+            hex_mul_overflow(DV, sizeof(__fp16), &tmp) || hex_align_up_overflow(tmp, 128, &v_raw_row_padded)) {
+            L->total_bytes = SIZE_MAX;
+            return;
+        }
+    }
 
-    const size_t k_raw_row_padded = is_w8a8
-        ? hex_round_up((DK / 32) * 34, 128)
-        : hex_round_up(DK * sizeof(__fp16), 128);
-    const size_t v_raw_row_padded = is_w8a8
-        ? hex_round_up((DV / 32) * 34, 128)
-        : hex_round_up(DV * sizeof(__fp16), 128);
+    size_t q_dma_size = 0, k_dma_size = 0, v_dma_size = 0;
+    size_t col_vec_size = 0, row_vec_size = 0, row_bufs_size = 0;
+    size_t m_line_size = 0, m_buf_slot = 0, m_buf_slots = 0, m_buf_size = 0;
+    size_t slopes_size = 0, sinks_size = 0, q_scales_size = 0, k_scales_size = 0;
+    size_t k_bias_size = 0, v_scales_size = 0, v_bias_size = 0, p_scales_size = 0, exp_mdiff_size = 0;
 
-    const size_t q_dma_size     = hex_align_up(g_br * htp_tensor_get_row_size(p->q_type, DK), 128);
-    const size_t k_dma_size     = hex_align_up(Bc * k_raw_row_padded, 128);
-    const size_t v_dma_size     = hex_align_up(Bc * v_raw_row_padded, 128);
-    const size_t col_vec_size   = hex_align_up(g_br * sizeof(float),  256);
-    const size_t row_vec_size   = hex_align_up(Bc   * sizeof(__fp16), 256);
-    const size_t m_line_size    = hex_align_up(Bc   * sizeof(__fp16), 128);
-    const size_t m_buf_slot     = hex_align_up(Br * m_line_size, 256);
-    const size_t m_buf_slots    = mask_broadcast ? HMX_FA_DMA_CACHE_SIZE : (pipeline ? 2 * gqa_factor : gqa_factor);
-    const size_t m_buf_size     = m_buf_slot * m_buf_slots;
-    const size_t slopes_size    = hex_align_up(g_br * sizeof(__fp16), 128);
-    const size_t sinks_size     = hex_round_up(n_heads * sizeof(float), 128);
-    const size_t q_scales_size  = hex_align_up(g_br * sizeof(float), 128);
-    const size_t k_scales_size  = hex_align_up(Bc   * sizeof(float), 128);
-    const size_t k_bias_size    = hex_align_up(n_col_tiles * 2 * HMX_W8A8_BIAS_BANK_SIZE, HMX_W8A8_BIAS_BANK_SIZE);
-    const size_t v_scales_size  = hex_align_up(DV   * sizeof(float), 128);
-    const size_t v_bias_size    = hex_align_up(n_v_tiles * 2 * HMX_W8A8_BIAS_BANK_SIZE, HMX_W8A8_BIAS_BANK_SIZE);
-    const size_t p_scales_size  = hex_align_up(g_br * sizeof(float), 128);
-    const size_t exp_mdiff_size = hex_align_up(g_br * sizeof(float), 128);
+    if (hex_mul_overflow(g_br, htp_tensor_get_row_size(p->q_type, DK), &tmp) ||
+        hex_align_up_overflow(tmp, 128, &q_dma_size) ||
+        hex_mul_overflow(Bc, k_raw_row_padded, &tmp) || hex_align_up_overflow(tmp, 128, &k_dma_size) ||
+        hex_mul_overflow(Bc, v_raw_row_padded, &tmp) || hex_align_up_overflow(tmp, 128, &v_dma_size) ||
+        hex_mul_overflow(g_br, sizeof(float), &tmp)  || hex_align_up_overflow(tmp, 256, &col_vec_size) ||
+        hex_mul_overflow(Bc, sizeof(__fp16), &tmp)   || hex_align_up_overflow(tmp, 256, &row_vec_size) ||
+        hex_mul3_overflow(row_vec_size, 4u, n_hvx, &row_bufs_size) ||
+        hex_mul_overflow(Bc, sizeof(__fp16), &tmp)   || hex_align_up_overflow(tmp, 128, &m_line_size) ||
+        hex_mul_overflow(Br, m_line_size, &tmp)      || hex_align_up_overflow(tmp, 256, &m_buf_slot)) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
+    if (mask_broadcast) {
+        m_buf_slots = HMX_FA_DMA_CACHE_SIZE;
+    } else if (pipeline) {
+        if (hex_mul_overflow(2u, gqa_factor, &m_buf_slots)) { L->total_bytes = SIZE_MAX; return; }
+    } else {
+        m_buf_slots = gqa_factor;
+    }
+    if ((has_mask && hex_mul_overflow(m_buf_slot, m_buf_slots, &m_buf_size)) ||
+        hex_mul_overflow(g_br, sizeof(__fp16), &tmp)    || hex_align_up_overflow(tmp, 128, &slopes_size) ||
+        (has_sinks && (hex_mul_overflow(n_heads, sizeof(float), &tmp) || hex_align_up_overflow(tmp, 128, &sinks_size))) ||
+        hex_mul_overflow(g_br, sizeof(float), &tmp)     || hex_align_up_overflow(tmp, 128, &q_scales_size) ||
+        hex_mul_overflow(Bc, sizeof(float), &tmp)       || hex_align_up_overflow(tmp, 128, &k_scales_size) ||
+        hex_mul3_overflow(n_col_tiles, 2u, HMX_W8A8_BIAS_BANK_SIZE, &tmp) ||
+        hex_align_up_overflow(tmp, HMX_W8A8_BIAS_BANK_SIZE, &k_bias_size) ||
+        hex_mul_overflow(DV, sizeof(float), &tmp)       || hex_align_up_overflow(tmp, 128, &v_scales_size) ||
+        hex_mul3_overflow(n_v_tiles, 2u, HMX_W8A8_BIAS_BANK_SIZE, &tmp) ||
+        hex_align_up_overflow(tmp, HMX_W8A8_BIAS_BANK_SIZE, &v_bias_size)) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
+    p_scales_size  = q_scales_size;
+    exp_mdiff_size = q_scales_size;
 
     size_t off = 0;
 
     // Group A (Part 1 - HMX Tiled buffers)
-    VTCM_LAYOUT_ALLOC(off, off_q_tiles,                 q_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_tiles[0],     o_tile_size, !is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_tiles[1],     o_tile_size, !is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_tiles[0],     d_tile_size, !is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_tiles[1],     d_tile_size, !is_w8a8 && pipeline);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_q_tiles,                 q_tile_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_o_tiles[0],          o_tile_size, !is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_o_tiles[1],          o_tile_size, !is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_d_tiles[0],          d_tile_size, !is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_d_tiles[1],          d_tile_size, !is_w8a8 && pipeline, total_bytes);
 
     // Group B & C share start offset (Group B tiles must be 2KB aligned)
-    size_t off_group_b_c = hex_align_up(off, HTP_FA_HMX_TILE_SIZE);
+    size_t off_group_b_c = 0;
+    if (hex_align_up_overflow(off, HTP_FA_HMX_TILE_SIZE, &off_group_b_c)) { L->total_bytes = SIZE_MAX; return; }
 
     // Group B: Compute-only buffers
     size_t off_group_b = off_group_b_c;
-    VTCM_LAYOUT_ALLOC(off_group_b, off_k_tiles[0],    k_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_tiles[1], k_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_v_tiles[0],    v_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_tiles[1], v_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_s_tiles[0],    s_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_s_tiles[1], s_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_p_tiles[0],    p_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_tiles[1], p_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_do_tiles,   do_tile_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_s_rowmax,      col_vec_size);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_p_rowsum,      col_vec_size);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_row_bufs,      row_vec_size * 4 * n_hvx);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[0],  k_scales_size,  is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_scales[1],  k_scales_size,  is_w8a8 && pipeline);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_scales[0],  v_scales_size,  is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_scales[1],  v_scales_size,  is_w8a8 && pipeline);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_scales[0],  p_scales_size,  is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_scales[1],  p_scales_size,  is_w8a8 && pipeline);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_exp_mdiff[0], exp_mdiff_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_exp_mdiff[1], exp_mdiff_size, is_w8a8 && pipeline);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_k_tiles[0],         k_tile_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_k_tiles[1],     k_tile_size, pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_v_tiles[0],         v_tile_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_v_tiles[1],     v_tile_size, pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_s_tiles[0],         s_tile_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_s_tiles[1],     s_tile_size, pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_p_tiles[0],         p_tile_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_p_tiles[1],     p_tile_size, pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_do_tiles,       do_tile_size, is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_s_rowmax,           col_vec_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_p_rowsum,           col_vec_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_b, off_row_bufs,           row_bufs_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_k_scales[0],    k_scales_size,  is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_k_scales[1],    k_scales_size,  is_w8a8 && pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_v_scales[0],    v_scales_size,  is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_v_scales[1],    v_scales_size,  is_w8a8 && pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_p_scales[0],    p_scales_size,  is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_p_scales[1],    p_scales_size,  is_w8a8 && pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_exp_mdiff[0],   exp_mdiff_size, is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_exp_mdiff[1],   exp_mdiff_size, is_w8a8 && pipeline, total_bytes);
     if (is_w8a8) {
-        off_group_b = hex_align_up(off_group_b, HMX_W8A8_BIAS_BANK_SIZE);
+        if (hex_align_up_overflow(off_group_b, HMX_W8A8_BIAS_BANK_SIZE, &off_group_b)) { L->total_bytes = SIZE_MAX; return; }
     }
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_bias[0],   k_bias_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_bias[1],   k_bias_size, is_w8a8 && pipeline);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_bias[0],   v_bias_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_bias[1],   v_bias_size, is_w8a8 && pipeline);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_k_bias[0],      k_bias_size, is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_k_bias[1],      k_bias_size, is_w8a8 && pipeline, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_v_bias[0],      v_bias_size, is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off_group_b, off_v_bias[1],      v_bias_size, is_w8a8 && pipeline, total_bytes);
 
     const size_t group_b_size = off_group_b - off_group_b_c;
 
     // Group C: Q fetch DMA buffer
     size_t off_group_c = off_group_b_c;
-    VTCM_LAYOUT_ALLOC(off_group_c, off_q_dma,         q_dma_size);
+    VTCM_LAYOUT_ALLOC_CHK(off_group_c, off_q_dma, q_dma_size, total_bytes);
 
     const size_t group_c_size = off_group_c - off_group_b_c;
 
-    off = off_group_b_c + hex_smax(group_b_size, group_c_size);
+    if (hex_add_overflow(off_group_b_c, hex_smax(group_b_size, group_c_size), &off)) { L->total_bytes = SIZE_MAX; return; }
 
     // Group A (Part 2 - remaining non-HMX buffers)
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_f32, o_f32_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC(off, off_k_fp16[0],     k_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_k_fp16[1],     k_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_v_fp16[0],     v_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_v_fp16[1],     v_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_m_vec,         col_vec_size);
-    VTCM_LAYOUT_ALLOC(off, off_l_vec,         col_vec_size);
-    VTCM_LAYOUT_ALLOC(off, off_hmx_scales_id, 256);
-    VTCM_LAYOUT_ALLOC(off, off_hmx_scales_qk, 256);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_mask_buf, m_buf_size, has_mask);
-    VTCM_LAYOUT_ALLOC(off, off_slopes,        slopes_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_q_scales, q_scales_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, sinks_size, has_sinks);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_o_f32, o_f32_size, is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_k_fp16[0],     k_dma_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_k_fp16[1],     k_dma_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_v_fp16[0],     v_dma_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_v_fp16[1],     v_dma_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_m_vec,         col_vec_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_l_vec,         col_vec_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_hmx_scales_id, 256, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_hmx_scales_qk, 256, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_mask_buf,  m_buf_size, has_mask, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_slopes,        slopes_size, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_q_scales,  q_scales_size, is_w8a8, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_sinks,     sinks_size, has_sinks, total_bytes);
+
+    size_t d_tile_bytes = 0;
+    if (!is_w8a8 && hex_mul_overflow(pipeline ? 2u : 1u, d_tile_size, &d_tile_bytes)) { L->total_bytes = SIZE_MAX; return; }
 
     L->q_tile_bytes        = q_tile_size;
     L->o_tile_bytes        = o_tile_size;
@@ -341,7 +402,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     L->col_vec_bytes       = col_vec_size;
     L->s_tile_bytes        = s_tile_size;
     L->p_tile_bytes        = p_tile_size;
-    L->d_tile_bytes        = is_w8a8 ? 0 : ((pipeline ? 2u : 1u) * d_tile_size);
+    L->d_tile_bytes        = d_tile_bytes;
     L->o_f32_bytes         = is_w8a8 ? o_f32_size : 0;
     L->m_line_bytes        = m_line_size;
     L->m_buf_slot_bytes    = m_buf_slot;
@@ -358,6 +419,9 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
 
 // Exact VTCM usage for a given HMX layout configuration.
 static inline size_t hmx_fa_compute_vtcm_usage(const struct hmx_fa_layout_params * p) {
+    if (!p) {
+        return SIZE_MAX;
+    }
     struct hmx_fa_vtcm_layout L;
     hmx_fa_vtcm_layout_build(&L, p);
     return L.total_bytes;
@@ -396,25 +460,45 @@ struct hvx_fa_vtcm_layout {
 
 static inline void hvx_fa_vtcm_layout_build(struct hvx_fa_vtcm_layout * L,
                                             const struct hvx_fa_layout_params * p) {
-    const size_t size_q_row_padded = hex_round_up(htp_tensor_get_row_size(p->q_type, p->DK), 128);
-    const size_t size_k_row_padded = hex_round_up(p->DK * sizeof(__fp16), 128);
-    const size_t size_v_row_padded = hex_round_up(p->DV * sizeof(__fp16), 128);
+    if (!L) {
+        return;
+    }
+    if (!p || p->DK == 0 || p->DV == 0 || p->n_hvx == 0) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
+    size_t tmp = 0;
+    size_t size_q_row_padded = 0, size_k_row_padded = 0, size_v_row_padded = 0;
+    size_t size_q_block = 0, size_k_block = 0, size_v_block = 0, size_vkq_acc = 0, size_sinks = 0;
+    size_t q_total = 0, k_total = 0, v_total = 0, m_total = 0, a_total = 0;
 
-    const size_t size_q_block = size_q_row_padded * FA_HVX_G_MAX;
-    const size_t size_k_block = size_k_row_padded * FA_HVX_BLOCK_SIZE;
-    const size_t size_v_block = size_v_row_padded * FA_HVX_BLOCK_SIZE;
+    if (hex_align_up_overflow(htp_tensor_get_row_size(p->q_type, p->DK), 128, &size_q_row_padded) ||
+        hex_mul_overflow(p->DK, sizeof(__fp16), &tmp) || hex_align_up_overflow(tmp, 128, &size_k_row_padded) ||
+        hex_mul_overflow(p->DV, sizeof(__fp16), &tmp) || hex_align_up_overflow(tmp, 128, &size_v_row_padded) ||
+        hex_mul_overflow(size_q_row_padded, FA_HVX_G_MAX, &size_q_block) ||
+        hex_mul_overflow(size_k_row_padded, FA_HVX_BLOCK_SIZE, &size_k_block) ||
+        hex_mul_overflow(size_v_row_padded, FA_HVX_BLOCK_SIZE, &size_v_block) ||
+        hex_mul_overflow(p->DV, sizeof(float), &tmp) || hex_align_up_overflow(tmp, 256, &tmp) ||
+        hex_mul_overflow(tmp, FA_HVX_G_MAX, &size_vkq_acc) ||
+        (p->has_sinks && (hex_mul_overflow(p->n_heads, sizeof(float), &tmp) || hex_align_up_overflow(tmp, 128, &size_sinks))) ||
+        hex_mul_overflow(size_q_block, p->n_hvx, &q_total) ||
+        hex_mul3_overflow(size_k_block, 2u, p->n_hvx, &k_total) ||
+        hex_mul3_overflow(size_v_block, 2u, p->n_hvx, &v_total) ||
+        (p->has_mask && hex_mul3_overflow(hex_round_up(FA_HVX_BLOCK_SIZE * sizeof(__fp16), 128), HVX_FA_DMA_CACHE_SIZE, p->n_hvx, &m_total)) ||
+        hex_mul_overflow(size_vkq_acc, p->n_hvx, &a_total)) {
+        L->total_bytes = SIZE_MAX;
+        return;
+    }
     const size_t size_m_block = hex_round_up(FA_HVX_BLOCK_SIZE * sizeof(__fp16), 128);
-    const size_t size_vkq_acc = hex_round_up(p->DV * sizeof(float), 256) * FA_HVX_G_MAX;
-    const size_t size_sinks   = hex_round_up(p->n_heads * sizeof(float), 128);
 
     size_t off = 0;
 
-    VTCM_LAYOUT_ALLOC(off, off_q, size_q_block * p->n_hvx);
-    VTCM_LAYOUT_ALLOC(off, off_k, size_k_block * 2 * p->n_hvx);
-    VTCM_LAYOUT_ALLOC(off, off_v, size_v_block * 2 * p->n_hvx);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_m, size_m_block * HVX_FA_DMA_CACHE_SIZE * p->n_hvx, p->has_mask);
-    VTCM_LAYOUT_ALLOC(off, off_a, size_vkq_acc * p->n_hvx);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, size_sinks, p->has_sinks);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_q, q_total, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_k, k_total, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_v, v_total, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_m, m_total, p->has_mask, total_bytes);
+    VTCM_LAYOUT_ALLOC_CHK(off, off_a, a_total, total_bytes);
+    VTCM_LAYOUT_ALLOC_OPT_CHK(off, off_sinks, size_sinks, p->has_sinks, total_bytes);
 
     L->size_q_block = size_q_block;
     L->size_k_block = size_k_block;
@@ -426,6 +510,9 @@ static inline void hvx_fa_vtcm_layout_build(struct hvx_fa_vtcm_layout * L,
 }
 
 static inline size_t hvx_fa_compute_vtcm_usage(const struct hvx_fa_layout_params * p) {
+    if (!p) {
+        return SIZE_MAX;
+    }
     struct hvx_fa_vtcm_layout L;
     hvx_fa_vtcm_layout_build(&L, p);
     return L.total_bytes;
@@ -439,6 +526,10 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
                                          size_t kv_len,
                                          size_t vtcm_budget,
                                          size_t q_split) {
+    if (!p || p->gqa_factor == 0 || p->DK == 0 || p->DV == 0 || p->n_hvx == 0 ||
+        qo_len == 0 || kv_len == 0 || vtcm_budget == 0 || vtcm_budget == SIZE_MAX) {
+        return -1;
+    }
     const size_t gqa_factor   = p->gqa_factor;
     const size_t n_hvx        = p->n_hvx;
     const bool   is_w8a8      = (p->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
@@ -476,11 +567,12 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
 
     // VTCM usage is non-decreasing in Br and Bc, so walk Br up while shrinking feasible Bc.
     size_t Bc = Bc_limit;
-    for (size_t Br = br_unit; Br <= Br_max; Br += br_unit) {
+    for (size_t Br = br_unit; Br <= Br_max; ) {
         cand.Br = Br;
         for (;;) {
             cand.Bc = Bc;
-            if (hmx_fa_compute_vtcm_usage(&cand) <= vtcm_budget) {
+            const size_t usage = hmx_fa_compute_vtcm_usage(&cand);
+            if (usage != SIZE_MAX && usage <= vtcm_budget) {
                 break;
             }
             if (Bc == bc_unit) {
@@ -496,23 +588,33 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
         const size_t q_blocks      = (qo_len + Br - 1) / Br;
         const size_t kv_blocks     = (kv_len + Bc - 1) / Bc;
         const size_t actual_hvx    = (kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
-        const size_t n_rows_g      = Br * gqa_factor;
+        size_t n_rows_g = 0;
+        if (hex_mul_overflow(Br, gqa_factor, &n_rows_g)) {
+            break;
+        }
         const size_t n_row_vec_cnt = (n_rows_g + 63) / 64;
         const size_t n_use         = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;
         const size_t vecs_per_t    = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
 
         const size_t c_iter_actual = c_iter_base + c_softmax * vecs_per_t;
         const size_t q_blocks_nsp  = (q_blocks + q_split_safe - 1) / q_split_safe;
-        const size_t cost          = q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual);
-        const size_t mn            = Br * Bc;
-
-        // Break (cost, mn) ties toward larger Br to match descending-Br search order.
-        if (cost < best_cost || (cost == best_cost && mn >= best_mn)) {
-            best_cost = cost;
-            best_mn   = mn;
-            best_Br   = Br;
-            best_Bc   = Bc;
+        size_t cost_inner = 0, cost = SIZE_MAX, mn = 0;
+        if (!hex_mul_overflow(kv_blocks, c_iter_actual, &cost_inner) &&
+            !hex_add_overflow(c_q_fixed, cost_inner, &cost_inner) &&
+            !hex_mul_overflow(q_blocks_nsp, cost_inner, &cost) &&
+            !hex_mul_overflow(Br, Bc, &mn)) {
+            // Break (cost, mn) ties toward larger Br to match descending-Br search order.
+            if (cost < best_cost || (cost == best_cost && mn >= best_mn)) {
+                best_cost = cost;
+                best_mn   = mn;
+                best_Br   = Br;
+                best_Bc   = Bc;
+            }
         }
+        if (Br > Br_max - br_unit) {
+            break;
+        }
+        Br += br_unit;
     }
 
     if (best_Br == 0 || best_Bc == 0) {

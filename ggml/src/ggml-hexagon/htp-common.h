@@ -47,14 +47,20 @@ extern int    opt_rt_repack;
 #endif
 
 static inline uint32_t ggml_hexagon_tensor_get_flags(const struct ggml_tensor * t) {
-    return (uint32_t) (uintptr_t) t->extra;
+    return t ? (uint32_t) (uintptr_t) t->extra : 0u;
 }
 
 static inline void ggml_hexagon_tensor_set_flags(struct ggml_tensor * t, uint32_t flags) {
+    if (!t) {
+        return;
+    }
     t->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) | flags);
 }
 
 static inline void ggml_hexagon_tensor_clear_flags(struct ggml_tensor * t, uint32_t flags) {
+    if (!t) {
+        return;
+    }
     t->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) & ~flags);
 }
 
@@ -89,18 +95,30 @@ static inline bool htp_tensor_is_stored_f16(const struct ggml_tensor * t) {
 }
 
 static inline enum ggml_type htp_effective_type(const struct ggml_tensor * t) {
+    if (!t) {
+        return GGML_TYPE_COUNT;
+    }
     return htp_tensor_is_stored_f16(t) ? GGML_TYPE_F16 : t->type;
 }
 
 static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
+    if (!t) {
+        return nullptr;
+    }
     if (!htp_tensor_is_stored_f16(t) || !t->view_src) {
         return (uint8_t *) t->data;
     }
     const struct ggml_tensor * root = htp_tensor_root(t);
+    if (!root || !root->data || !t->data || (uintptr_t) t->data < (uintptr_t) root->data) {
+        return (uint8_t *) t->data;
+    }
     return (uint8_t *) root->data + ((const uint8_t *) t->data - (const uint8_t *) root->data) / 2;
 }
 
 static inline size_t htp_tensor_nbytes(const struct ggml_tensor * t) {
+    if (!t) {
+        return 0;
+    }
     return htp_tensor_is_stored_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
 }
 
@@ -120,7 +138,7 @@ static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor *
 }
 
 static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
-    if (opt_rt_repack == 0) {
+    if (!t || opt_rt_repack == 0) {
         return false;
     }
     if (!ggml_op_is_empty(t->op)) {
@@ -147,10 +165,18 @@ static inline bool htp_iq_weight_can_tile(const struct ggml_tensor * t) {
 }
 
 static inline bool htp_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a || !b) {
+        return false;
+    }
     const uintptr_t a0 = (uintptr_t) htp_tensor_data_ptr(a);
     const uintptr_t b0 = (uintptr_t) htp_tensor_data_ptr(b);
-    const uintptr_t a1 = a0 + htp_tensor_nbytes(a);
-    const uintptr_t b1 = b0 + htp_tensor_nbytes(b);
+    const size_t    na = htp_tensor_nbytes(a);
+    const size_t    nb = htp_tensor_nbytes(b);
+    if (a0 == 0 || b0 == 0 || na == 0 || nb == 0) {
+        return false;
+    }
+    const uintptr_t a1 = (a0 > UINTPTR_MAX - na) ? UINTPTR_MAX : (a0 + na);
+    const uintptr_t b1 = (b0 > UINTPTR_MAX - nb) ? UINTPTR_MAX : (b0 + nb);
 
     return a0 < b1 && b0 < a1;
 }
@@ -175,6 +201,9 @@ enum htp_mm_scale_mode {
 
 // classify weight scale (src_scale(op, 0)) of GGML_OP_MUL_MAT / GGML_OP_MUL_MAT_ID
 static inline enum htp_mm_scale_mode htp_get_mm_scale_mode(const struct ggml_tensor * op) {
+    if (!op || !op->src[0]) {
+        return HTP_MM_SCALE_NONE;
+    }
     const struct ggml_tensor * scale = ggml_get_src_scale(op, 0);
     if (!scale) {
         return HTP_MM_SCALE_NONE;
@@ -210,8 +239,10 @@ struct htp_ptr_map {
     size_t            count = 0;
 
     void init(size_t expected) {
+        constexpr size_t max_cap = (size_t) 1u << 31; // uint32_t mask limit
+        GGML_ASSERT(expected <= max_cap / 2);
         size_t cap = 64;
-        while (cap < expected * 2) {
+        while (cap < expected * 2 && cap < max_cap) {
             cap <<= 1;
         }
         slots.assign(cap, { nullptr, 0 });
@@ -228,6 +259,8 @@ struct htp_ptr_map {
     }
 
     void grow() {
+        constexpr size_t max_cap = (size_t) 1u << 31;
+        GGML_ASSERT(slots.size() <= max_cap / 2);
         std::vector<slot> old = std::move(slots);
         size_t new_cap = old.empty() ? 64 : old.size() * 2;
         slots.assign(new_cap, { nullptr, 0 });
