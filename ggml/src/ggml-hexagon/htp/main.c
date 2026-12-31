@@ -202,17 +202,19 @@ AEEResult htp_iface_close(remote_handle64 handle) {
                 htp_munmap(ctx->mmap[i].base, ctx->mmap[i].size, ctx->mmap[i].flags);
                 ctx->mmap[i].size = 0;
                 ctx->mmap[i].base = 0;
-                ctx->mmap[i].fd   = -1;
+                ctx->mmap[i].fd   = (uint32_t) -1;
                 ctx->mmap[i].flags = 0;
             }
         }
 
         if (ctx->profiler) {
-            qurt_pmu_enable(1);
+            qurt_pmu_enable(0);
+            ctx->profiler = 0;
         }
 
         if (ctx->etm) {
             HAP_user_etm_disable();
+            ctx->etm = false;
         }
 
         // Free the unified block (ctx is the base address of the block)
@@ -234,7 +236,7 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
     // See if we already have this mapping
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
-        if (m->fd == fd) {
+        if (m->size && m->fd == fd) {
             return AEE_SUCCESS;
         }
     }
@@ -271,12 +273,12 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
 
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
-        if (fd < 0 || m->fd == fd) {
+        if (m->size && (fd == (uint32) -1 || m->fd == fd)) {
             FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
             htp_munmap(m->base, m->size, m->flags);
             m->size   = 0;
-            m->base   = NULL;
-            m->fd     = -1;
+            m->base   = 0;
+            m->fd     = (uint32_t) -1;
             m->flags  = 0;
         }
     }
@@ -340,14 +342,14 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
     // Allocate VTCM for scratch pads
     uint32_t rctx = HAP_compute_res_acquire(&attr, 1000000 /* timeout */);
     if (!rctx) {
-        FARF(ERROR, "failed to allocate %zu bytes VTCM\n", ctx->vtcm_size);
+        FARF(ERROR, "failed to allocate %u bytes VTCM\n", vtcm_size);
         return AEE_ENOMEMORY;
     }
 
     void * vtcm_ptr;
     if (HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &vtcm_ptr, &vtcm_size) != 0 || vtcm_size < 2 * HTP_VTCM_GUARD_SIZE) {
         HAP_compute_res_release(rctx);
-        FARF(ERROR, "failed to allocate %zu bytes VTCM (new)\n", ctx->vtcm_size);
+        FARF(ERROR, "failed to allocate %u bytes VTCM (new)\n", vtcm_size);
         return AEE_ENOMEMORY;
     }
 
@@ -565,6 +567,7 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     }
 
     ctx->power_mode    = power_mode;
+    ctx->hvx_powered   = true;
     ctx->hmx_powered   = true;
     ctx->clk_valid     = true;
     ctx->clk_core_min  = pwr->core_min_corner;
@@ -631,11 +634,14 @@ static void power_down(struct htp_context * ctx) {
     }
 #endif
 
-    memset(&request, 0, sizeof(request));
-    request.type         = HAP_power_set_HVX;
-    request.hvx.power_up = FALSE;
-    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-        FARF(ERROR, "failed to power off HVX : 0x%08x", (unsigned) err);
+    if (ctx->hvx_powered) {
+        memset(&request, 0, sizeof(request));
+        request.type         = HAP_power_set_HVX;
+        request.hvx.power_up = FALSE;
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            FARF(ERROR, "failed to power off HVX : 0x%08x", (unsigned) err);
+        }
+        ctx->hvx_powered = false;
     }
 
     HAP_power_set_dcvs_v3_init(&request);
@@ -661,6 +667,7 @@ static int power_wake_hvx(struct htp_context * ctx) {
         FARF(ERROR, "failed to power on HVX : 0x%08x", (unsigned) err);
         return err;
     }
+    ctx->hvx_powered = true;
     ctx->clk_valid = false;
     return AEE_SUCCESS;
 }
@@ -910,8 +917,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     if (n_hvx > HTP_MAX_NHVX) {
         n_hvx = HTP_MAX_NHVX;
     }
-    if (n_hvx > hw_nth - 2) {
-        n_hvx = hw_nth - 2;
+    const uint32_t max_hvx = hw_nth > 2 ? hw_nth - 2 : 1;
+    if (n_hvx > max_hvx) {
+        n_hvx = max_hvx;
     }
 
     uint32_t n_threads = hw_nth;
@@ -975,6 +983,10 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     h->ctx = (struct htp_context *) block;
     struct htp_context * ctx = h->ctx;
     ctx->footprint = footprint;
+    ctx->shm.fd    = (uint32_t) -1;
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+        ctx->mmap[i].fd = (uint32_t) -1;
+    }
 
     ctx->thread_id   = fastrpc_tid;
     ctx->thread_prio = main_prio;
@@ -1026,22 +1038,42 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
 
     ctx->ddr_spad_size = HTP_DDR_SPAD_SIZE;
     ctx->ddr_spad_base = memalign(128, ctx->ddr_spad_size);
+    if (!ctx->ddr_spad_base) {
+        FARF(ERROR, "Unable to allocate %zu bytes DDR scratchpad\n", ctx->ddr_spad_size);
+        htp_iface_stop(handle);
+        return AEE_ENOMEMORY;
+    }
 
     htp_thread_reset();
 
     void * wq_ptr = (void *) ((uintptr_t) block + offset_wq);
     ctx->hvx_queue = work_queue_init(wq_ptr, n_hvx, WORK_QUEUE_STACK_SIZE, ctx->dma, ctx->trace);
+    if (!ctx->hvx_queue) {
+        FARF(ERROR, "Unable to initialize HVX work queue\n");
+        htp_iface_stop(handle);
+        return AEE_ENOMEMORY;
+    }
 
     ctx->hmx_enabled = n_hmx;
     ctx->hmx_queue   = NULL;
     if (n_hmx) {
         void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
         ctx->hmx_queue = hmx_queue_init(hmx_ptr, HMX_QUEUE_CAPACITY, HMX_QUEUE_STACK_SIZE, ctx->vtcm_rctx, ctx->dma, ctx->trace);
+        if (!ctx->hmx_queue) {
+            FARF(ERROR, "Unable to initialize HMX work queue\n");
+            htp_iface_stop(handle);
+            return AEE_ENOMEMORY;
+        }
     }
     FARF(HIGH, "HMX %s (n_hmx=%d)", ctx->hmx_enabled ? "enabled" : "disabled", n_hmx);
 
     void * dp_ptr  = (void *) ((uintptr_t) block + offset_dma_proxy);
     ctx->dma_proxy = dma_proxy_init(dp_ptr, DMA_PROXY_CAPACITY, DMA_PROXY_STACK_SIZE, ctx->dma, ctx->trace);
+    if (!ctx->dma_proxy) {
+        FARF(ERROR, "Unable to initialize DMA proxy\n");
+        htp_iface_stop(handle);
+        return AEE_ENOMEMORY;
+    }
 
     ctx->main_stack = NULL;
     ctx->main_thread = 0;
@@ -1086,13 +1118,19 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
         ctx->main_thread = 0;
     }
 
-    int err = dspqueue_close(ctx->dsp_queue); ctx->dsp_queue = NULL;
-    if (err != 0) {
-        FARF(ERROR, "Queue close failed with 0x%08x", (unsigned) err);
-        return err;
+    int close_err = AEE_SUCCESS;
+    if (ctx->dsp_queue) {
+        close_err = dspqueue_close(ctx->dsp_queue);
+        ctx->dsp_queue = NULL;
+        if (close_err != 0) {
+            FARF(ERROR, "Queue close failed with 0x%08x", (unsigned) close_err);
+        }
     }
 
-    work_queue_free(ctx->hvx_queue);
+    if (ctx->hvx_queue) {
+        work_queue_free(ctx->hvx_queue);
+        ctx->hvx_queue = NULL;
+    }
 
     if (ctx->hmx_queue) {
         hmx_queue_free(ctx->hmx_queue);
@@ -1105,8 +1143,22 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
         ctx->dma_proxy = NULL;
     }
 
-    for (int i = 0; i < ctx->n_threads; i++) {
-        dma_queue_free(ctx->dma[i]);
+    for (uint32_t i = 0; i < ctx->n_threads; i++) {
+        if (ctx->dma[i]) {
+            dma_queue_free(ctx->dma[i]);
+            ctx->dma[i] = NULL;
+        }
+    }
+
+    // Release active buffer mappings before freeing ctx so CDSP 32-bit vmem never leaks across restarts
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+        if (ctx->mmap[i].size) {
+            htp_munmap(ctx->mmap[i].base, ctx->mmap[i].size, ctx->mmap[i].flags);
+            ctx->mmap[i].size  = 0;
+            ctx->mmap[i].base  = 0;
+            ctx->mmap[i].fd    = (uint32_t) -1;
+            ctx->mmap[i].flags = 0;
+        }
     }
 
     vtcm_free(ctx);
@@ -1117,22 +1169,24 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
         ctx->ddr_spad_size = 0;
     }
 
-#if (__HEXAGON_ARCH__ >= 79)
-    {
-        HAP_power_request_t request;
-        memset(&request, 0, sizeof(request));
-        request.type                    = HAP_power_set_DCVS_v3;
-        request.dcvs_v3.set_dcvs_enable = TRUE;
-        request.dcvs_v3.dcvs_enable     = TRUE;
-        HAP_set_ddr_perf_mode(&request, 0);
-        HAP_power_set((void *) ctx, &request);
+    if (ctx->profiler) {
+        qurt_pmu_enable(0);
+        ctx->profiler = 0;
     }
-#endif
+
+    if (ctx->etm) {
+        HAP_user_etm_disable();
+        ctx->etm = false;
+    }
+
+    if (ctx->hvx_powered || ctx->hmx_powered || ctx->clk_valid) {
+        power_down(ctx);
+    }
 
     free(ctx);
     h->ctx = NULL;
 
-    return AEE_SUCCESS;
+    return close_err;
 }
 
 AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_t * n_hvx, uint32_t * n_hmx, uint64_t * vtcm_size) {
@@ -1154,8 +1208,9 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
     if (n_hvx_val > HTP_MAX_NHVX) {
         n_hvx_val = HTP_MAX_NHVX;
     }
-    if (n_hvx_val > n_threads_val - 2) {
-        n_hvx_val = n_threads_val - 2;
+    const uint32_t max_hvx_val = n_threads_val > 2 ? n_threads_val - 2 : 1;
+    if (n_hvx_val > max_hvx_val) {
+        n_hvx_val = max_hvx_val;
     }
 
     *n_threads = n_threads_val;
@@ -1526,7 +1581,7 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
     return false;
 }
 
-static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
+static bool prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
     uint32_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
     uint32_t b_reuse = 0; // buf reuse count
 
@@ -1544,7 +1599,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
         FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
     }
 
-    if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
+    if (b_reuse == n_bufs) return true; // all bufs reuse existing mappings
 
     // See how much vmem we have mmaped right now
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
@@ -1593,27 +1648,40 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
             }
             if (!mmap_buf(ctx, b)) {
                 FARF(ERROR, "prep-bufs : mmap failed after defragmentation (fd %u size %llu)", b->fd, (unsigned long long) b->size);
-                abort();
+                return false;
             }
             FARF(HIGH, "prep-buf #%u : pass2 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
         }
     }
+
+    return true;
 }
 
-static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
+static bool prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
+    (void) ctx;
+    (void) tens;
     uint64_t offset = t->data;
     uint32_t bi     = t->bi;
+
+    if (bi >= n_bufs) {
+        FARF(ERROR, "prep-tensor #%u: invalid buffer index %u (n-bufs %u)", idx, bi, n_bufs);
+        return false;
+    }
 
     t->data  = bufs[bi].base + offset;  // update data to the actual pointer
 
     FARF(HIGH, "prep-tensor #%u: bi %u offset %llu size %u data 0x%llx : %u:%u:%u:%u", idx, t->bi, (unsigned long long) offset, t->size, (unsigned long long) t->data,
         t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+    return true;
 }
 
-static void prep_tensors(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t n_tens) {
+static bool prep_tensors(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs, struct htp_tensor *tens, uint32_t n_tens) {
     for (uint32_t i=0; i < n_tens; i++) {
-        prep_tensor(ctx, bufs, tens, i, tens + i);
+        if (!prep_tensor(ctx, bufs, n_bufs, tens, i, tens + i)) {
+            return false;
+        }
     }
+    return true;
 }
 
 static void mdev_group_init(struct htp_context * ctx, const struct htp_opbatch_req * req) {
@@ -1622,7 +1690,9 @@ static void mdev_group_init(struct htp_context * ctx, const struct htp_opbatch_r
 }
 
 static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs, uint32_t n_bufs,
-                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op) {
+                       struct htp_tensor * tens, uint32_t n_tens, uint32_t idx, struct htp_op_desc * op) {
+    (void) bufs;
+    (void) n_bufs;
     memcpy(octx->op_params,     op->params, sizeof(octx->op_params));
     memcpy(octx->kernel_params, op->kernel_params, sizeof(octx->kernel_params));
     octx->flags     = op->flags;
@@ -1639,6 +1709,10 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
             octx->src[i]     = NULL;
             continue;
         }
+        if (src_idx >= n_tens) {
+            FARF(ERROR, "proc-op #%u: invalid src[%u] index %u (n-tensors %u)", idx, i, src_idx, n_tens);
+            return HTP_STATUS_INVAL_PARAMS;
+        }
 
         struct htp_tensor *src = tens + src_idx;
         octx->src[i]     = src;
@@ -1653,6 +1727,10 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
         if (dst_idx == 0xffff) {
             octx->dsts[i]    = NULL;
             continue;
+        }
+        if (dst_idx >= n_tens) {
+            FARF(ERROR, "proc-op #%u: invalid dst[%u] index %u (n-tensors %u)", idx, i, dst_idx, n_tens);
+            return HTP_STATUS_INVAL_PARAMS;
         }
         struct htp_tensor *dst = tens + dst_idx;
         octx->dsts[i]    = dst;
@@ -1671,27 +1749,57 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     return octx->status;
 }
 
-static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf) {
-    dspqueue_t queue = ctx->dsp_queue;
-    int err;
+static void send_opbatch_rsp(struct htp_context * ctx, const struct htp_opbatch_req * req,
+                             const struct dspqueue_buffer * dbuf, uint32_t status,
+                             const struct profile_data * batch_prof) {
+    struct htp_opbatch_rsp rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.seq       = req->seq;
+    rsp.status    = status;
+    rsp.n_bufs    = req->n_bufs;
+    rsp.n_tensors = req->n_tensors;
+    rsp.n_ops     = req->n_ops;
+    if (batch_prof) {
+        rsp.usecs        = batch_prof->usecs;
+        rsp.cycles_start = batch_prof->cycles_start;
+        rsp.cycles_stop  = batch_prof->cycles_stop;
+    }
 
+    if (ctx->profiler == HTP_PROF_TRACE) {
+        for (uint32_t t = 0; t < ctx->n_threads; t++) {
+            rsp.n_traces[t] = ctx->trace[t].count;
+        }
+    }
+
+    struct dspqueue_buffer write_dbuf = *dbuf;
+    write_dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+
+    int err = dspqueue_write(ctx->dsp_queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
+    if (err != 0) {
+        FARF(ERROR, "dspqueue_write failed: 0x%08x", (unsigned) err);
+    }
+}
+
+static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf) {
     const uint32_t n_bufs = req->n_bufs;
     const uint32_t n_tens = req->n_tensors;
     const uint32_t n_ops  = req->n_ops;
 
-    const uint32_t b_size = sizeof(struct htp_buf_desc)  * n_bufs;
-    const uint32_t t_size = sizeof(struct htp_tensor)    * n_tens;
-    const uint32_t o_size = sizeof(struct htp_op_desc)   * n_ops;
-    const uint32_t p_size = sizeof(struct htp_prof_desc) * n_ops;
-    const uint32_t tr_size = ctx->n_threads * req->n_traces * sizeof(struct htp_trace_desc);
+    const uint64_t b_size  = (uint64_t) sizeof(struct htp_buf_desc)  * n_bufs;
+    const uint64_t t_size  = (uint64_t) sizeof(struct htp_tensor)    * n_tens;
+    const uint64_t o_size  = (uint64_t) sizeof(struct htp_op_desc)   * n_ops;
+    const uint64_t p_size  = (uint64_t) sizeof(struct htp_prof_desc) * n_ops;
+    const uint64_t tr_size = (uint64_t) ctx->n_threads * req->n_traces * sizeof(struct htp_trace_desc);
+    const uint64_t total_size = b_size + t_size + o_size + p_size + tr_size;
 
-    if (dbuf->size < b_size + t_size + o_size + p_size + tr_size) {
-        FARF(ERROR, "invalid opbatch memory block size %u (req %u)", dbuf->size, b_size + t_size + o_size + p_size + tr_size);
+    if ((uint64_t) dbuf->size < total_size) {
+        FARF(ERROR, "invalid opbatch memory block size %u (req %llu)", dbuf->size, (unsigned long long) total_size);
+        send_opbatch_rsp(ctx, req, dbuf, HTP_STATUS_INVAL_PARAMS, NULL);
         return;
     }
 
-    FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %u t-size %u o-size %u", (unsigned long long) req->seq,
-            n_bufs, n_tens, n_ops, req->n_traces, dbuf->size, b_size, t_size, o_size);
+    FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %llu t-size %llu o-size %llu", (unsigned long long) req->seq,
+            n_bufs, n_tens, n_ops, req->n_traces, dbuf->size, (unsigned long long) b_size, (unsigned long long) t_size, (unsigned long long) o_size);
 
     set_batch_clocks(ctx, req->flags, req->clk_override);
 
@@ -1724,10 +1832,19 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
-    prep_op_bufs(ctx, bufs, n_bufs);
+    const bool bufs_ok = prep_op_bufs(ctx, bufs, n_bufs);
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
+    if (!bufs_ok) {
+        profile_stop(HTP_PROF_BASIC, &batch_prof);
+        send_opbatch_rsp(ctx, req, dbuf, HTP_STATUS_INTERNAL_ERR, &batch_prof);
+        return;
+    }
 
-    prep_tensors(ctx, bufs, tens, n_tens);
+    if (!prep_tensors(ctx, bufs, n_bufs, tens, n_tens)) {
+        profile_stop(HTP_PROF_BASIC, &batch_prof);
+        send_opbatch_rsp(ctx, req, dbuf, HTP_STATUS_INVAL_PARAMS, &batch_prof);
+        return;
+    }
 
     struct htp_ops_context *octx = &ctx->octx;
     htp_ops_context_reset(octx, ctx);
@@ -1745,7 +1862,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
         profile_start(ctx->profiler, &prof);
 
-        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i]);
+        op_status = proc_op_req(octx, bufs, n_bufs, tens, n_tens, i, &ops[i]);
 
         profile_stop(ctx->profiler, &prof);
 
@@ -1778,30 +1895,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     profile_stop(HTP_PROF_BASIC, &batch_prof);
 
-    struct htp_opbatch_rsp rsp;
-    memset(&rsp, 0, sizeof(rsp));
-    rsp.seq          = req->seq;
-    rsp.status       = octx->status;
-    rsp.n_bufs       = n_bufs;
-    rsp.n_tensors    = n_tens;
-    rsp.n_ops        = n_ops;
-    rsp.usecs        = batch_prof.usecs;
-    rsp.cycles_start = batch_prof.cycles_start;
-    rsp.cycles_stop  = batch_prof.cycles_stop;
-
-    if (ctx->profiler == HTP_PROF_TRACE) {
-        for (uint32_t t = 0; t < ctx->n_threads; t++) {
-            rsp.n_traces[t] = ctx->trace[t].count;
-        }
-    }
-
-    struct dspqueue_buffer write_dbuf = *dbuf;
-    write_dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
-
-    err = dspqueue_write(queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
-    if (err != 0) {
-        FARF(ERROR, "dspqueue_write failed: 0x%08x", (unsigned) err);
-    }
+    send_opbatch_rsp(ctx, req, dbuf, octx->status, &batch_prof);
 }
 
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000

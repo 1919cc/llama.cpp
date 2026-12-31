@@ -87,6 +87,7 @@ struct htp_context {
     int                    thread_prio;
 
     bool                   hmx_enabled;
+    bool                   hvx_powered;    // current HVX power state, managed by power_up/down/wake
     bool                   hmx_powered;    // current HMX power state, managed by power_up/down/set_batch_clocks
     bool                   clk_valid;      // false after power_down until set_batch_clocks/power_up re-votes DCVS_v3
     bool                   etm;
