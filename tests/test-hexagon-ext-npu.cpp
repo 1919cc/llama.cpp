@@ -1969,6 +1969,120 @@ static int test_orion_closed_loop_disagg_thermal_fault_controller() {
     return 0;
 }
 
+static int test_mhi_channel_credits_nan_guard_and_tree_allreduce() {
+    const auto eps = htp_transport_enumerate("dragonwing:8");
+    CHECK(eps.size() == 8u);
+
+    std::vector<std::unique_ptr<htp_ext_loopback_device>> devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sessions;
+    std::vector<htp_mhi_transport_session *> sess_ptrs;
+    std::vector<uint64_t> addrs(8, 0), dst_addrs(8, 0);
+
+    constexpr size_t N_FLOATS = 256;
+    constexpr size_t N_BYTES  = N_FLOATS * sizeof(float);
+    for (size_t r = 0; r < 8; ++r) {
+        devs.push_back(std::make_unique<htp_ext_loopback_device>(eps[r].caps, 4ull * 1024 * 1024));
+        sessions.push_back(std::make_unique<htp_mhi_transport_session>(eps[r], devs.back().get()));
+        sess_ptrs.push_back(sessions.back().get());
+        addrs[r]     = devs.back()->alloc_device(N_BYTES, 128, HTP_EXT_MEM_SCRATCH);
+        dst_addrs[r] = devs.back()->alloc_device(N_BYTES, 128, HTP_EXT_MEM_SCRATCH);
+        CHECK(addrs[r] != 0 && dst_addrs[r] != 0);
+    }
+
+    // 1. Isolated per-channel MHI credit backpressure: cap H2D to 2 while OPBATCH stays unblocked
+    sessions[0]->set_channel_credit_limit(HTP_MHI_CH_DMA_H2D, 2);
+    CHECK(sessions[0]->channel_credits_available(HTP_MHI_CH_DMA_H2D) == 2u);
+    std::vector<float> tmp(N_FLOATS, 1.0f);
+    htp_mhi_sg_desc desc{ tmp.data(), addrs[0], N_BYTES, 0 };
+    CHECK(sessions[0]->submit_sg_dma(&desc, 1, true) > 0);
+    CHECK(sessions[0]->submit_sg_dma(&desc, 1, true) > 0);
+    CHECK(sessions[0]->channel_credits_available(HTP_MHI_CH_DMA_H2D) == 0u);
+    CHECK(sessions[0]->submit_sg_dma(&desc, 1, true) == 0); // rejected by H2D channel credit limit
+    CHECK(sessions[0]->stats().n_rejected_credits == 1u);
+    CHECK(sessions[0]->submit_opbatch_msg(16, 120) > 0); // independent channel still succeeds
+    htp_mhi_cq_entry cqes[4];
+    CHECK(sessions[0]->poll_cq(cqes, 4) == 3u);
+    CHECK(sessions[0]->channel_credits_available(HTP_MHI_CH_DMA_H2D) == 2u);
+    CHECK(sessions[0]->submit_sg_dma(&desc, 1, true) > 0);
+    sessions[0]->drain_cq();
+    CHECK(sessions[0]->channel_credits_available(HTP_MHI_CH_DMA_H2D) == 2u);
+
+    // 2. Fail-closed NaN/Inf guard across ring_allreduce_sum, tree_allreduce_sum, and alltoall_f32
+    htp_mhi_p2p_fabric fabric(sess_ptrs);
+    std::vector<float> clean_ref(N_FLOATS, 0.0f);
+    for (size_t i = 0; i < N_FLOATS; ++i) clean_ref[i] = (float) (i + 1) * 0.25f;
+    for (size_t r = 0; r < 8; ++r) {
+        std::vector<float> v = clean_ref;
+        if (r == 5) v[19] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(addrs[r], v.data(), N_BYTES)));
+    }
+    CHECK(!fabric.ring_allreduce_sum(addrs, N_FLOATS, HTP_P2P_WIRE_F32));
+    CHECK(!fabric.tree_allreduce_sum(addrs, N_FLOATS, HTP_P2P_WIRE_F32));
+    CHECK(!fabric.alltoall_f32(addrs, dst_addrs, N_FLOATS / 8u, HTP_P2P_WIRE_F32));
+    CHECK(fabric.stats().n_nan_aborts == 3u);
+    // Healthy rank 0 VRAM must remain completely untouched
+    std::vector<float> r0_check(N_FLOATS, 0.0f);
+    CHECK(devs[0]->wait_ticket(devs[0]->submit_d2h_raw(r0_check.data(), addrs[0], N_BYTES)));
+    for (size_t i = 0; i < N_FLOATS; ++i) CHECK(r0_check[i] == clean_ref[i]);
+
+    // 3. Binomial-tree AllReduce vs Ring AllReduce on 8 discrete eNPUs (2.0x+ lower PCIe RTT latency)
+    const htp_p2p_wire_format fmts[5] = {
+        HTP_P2P_WIRE_F32, HTP_P2P_WIRE_F16, HTP_P2P_WIRE_Q8_0, HTP_P2P_WIRE_W158A4, HTP_P2P_WIRE_KV2_KITTY
+    };
+    const float tols[5] = { 1e-4f, 0.01f, 0.05f, 4.0f, 2.5f };
+    const double min_cos[5] = { 0.999999, 0.9999, 0.9999, 0.980, 0.975 };
+
+    double ring_f32_lat = 0.0;
+    double tree_f32_lat = 0.0;
+    for (int f = 0; f < 5; ++f) {
+        std::vector<float> expected(N_FLOATS, 0.0f);
+        for (size_t r = 0; r < 8; ++r) {
+            std::vector<float> init(N_FLOATS);
+            for (size_t i = 0; i < N_FLOATS; ++i) {
+                init[i] = std::sin((float) (i + 1) * 0.07f) * (0.4f + 0.05f * (float) r) + 0.1f * std::cos((float) (i * 3 + r) * 0.03f);
+                expected[i] += init[i];
+            }
+            CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(addrs[r], init.data(), N_BYTES)));
+        }
+        const double prev_lat = fabric.stats().total_est_latency_us;
+        CHECK(fabric.tree_allreduce_sum(addrs, N_FLOATS, fmts[f]));
+        const double d_lat = fabric.stats().total_est_latency_us - prev_lat;
+        if (f == 0) tree_f32_lat = d_lat;
+
+        for (size_t r = 0; r < 8; ++r) {
+            std::vector<float> got(N_FLOATS, 0.0f);
+            CHECK(devs[r]->wait_ticket(devs[r]->submit_d2h_raw(got.data(), addrs[r], N_BYTES)));
+            double dot = 0.0, ng = 0.0, ne = 0.0;
+            for (size_t i = 0; i < N_FLOATS; ++i) {
+                CHECK(std::isfinite(got[i]));
+                CHECK(std::fabs(got[i] - expected[i]) <= tols[f]);
+                dot += (double) got[i] * (double) expected[i];
+                ng  += (double) got[i] * (double) got[i];
+                ne  += (double) expected[i] * (double) expected[i];
+            }
+            const double cos_sim = dot / (std::sqrt(ng * ne) + 1e-12);
+            CHECK(cos_sim >= min_cos[f]);
+        }
+    }
+
+    // Measure 8-rank ring latency on identical 256-float decode tensor to confirm tree RTT win
+    for (size_t r = 0; r < 8; ++r) {
+        CHECK(devs[r]->wait_ticket(devs[r]->submit_h2d_raw(addrs[r], clean_ref.data(), N_BYTES)));
+    }
+    const double before_ring = fabric.stats().total_est_latency_us;
+    CHECK(fabric.ring_allreduce_sum(addrs, N_FLOATS, HTP_P2P_WIRE_F32));
+    ring_f32_lat = fabric.stats().total_est_latency_us - before_ring;
+    CHECK(tree_f32_lat * 2.0 < ring_f32_lat);
+    CHECK(fabric.stats().n_tree_allreduce_calls == 5u);
+
+    for (size_t r = 0; r < 8; ++r) {
+        sessions[r]->drain_cq();
+        devs[r]->free_device(addrs[r]);
+        devs[r]->free_device(dst_addrs[r]);
+    }
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2003,6 +2117,7 @@ int main() {
     if (test_enerinfer_phase_slack_thermal_mj_governor() != 0) return 1;
     if (test_fastrpc_mhi_fault_circuit_breaker() != 0) return 1;
     if (test_orion_closed_loop_disagg_thermal_fault_controller() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 33 SUITES PASSED\n");
+    if (test_mhi_channel_credits_nan_guard_and_tree_allreduce() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 34 SUITES PASSED\n");
     return 0;
 }

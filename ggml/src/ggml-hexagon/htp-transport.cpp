@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 std::vector<htp_transport_endpoint> htp_transport_enumerate(const char * spec) {
     const std::vector<htp_ext_npu_caps> caps_list = htp_ext_npu_discover(spec);
@@ -36,6 +37,27 @@ htp_mhi_transport_session::htp_mhi_transport_session(
         htp_ext_loopback_device *      loopback_dev)
     : ep_(ep), dev_(loopback_dev) {
     link_state_ = (dev_ != nullptr) ? HTP_LINK_UP : HTP_LINK_DOWN;
+    const uint32_t def_lim = std::max<uint32_t>(1u, ep_.ring_depth);
+    for (int c = 0; c < HTP_MHI_CH_COUNT; ++c) {
+        ch_limit_[c]    = def_lim;
+        ch_inflight_[c] = 0;
+    }
+}
+
+void htp_mhi_transport_session::set_channel_credit_limit(htp_mhi_channel_id ch, uint32_t limit) {
+    const int idx = (int) ch;
+    if (idx < 0 || idx >= HTP_MHI_CH_COUNT) {
+        return;
+    }
+    ch_limit_[idx] = std::max<uint32_t>(1u, std::min<uint32_t>(limit, std::max<uint32_t>(1u, ep_.ring_depth)));
+}
+
+uint32_t htp_mhi_transport_session::channel_credits_available(htp_mhi_channel_id ch) const {
+    const int idx = (int) ch;
+    if (idx < 0 || idx >= HTP_MHI_CH_COUNT) {
+        return 0;
+    }
+    return (ch_inflight_[idx] < ch_limit_[idx]) ? (ch_limit_[idx] - ch_inflight_[idx]) : 0u;
 }
 
 uint64_t htp_mhi_transport_session::submit_sg_dma(
@@ -51,6 +73,11 @@ uint64_t htp_mhi_transport_session::submit_sg_dma(
     }
     if (cq_.size() >= ep_.ring_depth) {
         stats_.n_rejected_full++;
+        return 0;
+    }
+    const htp_mhi_channel_id ch = is_h2d ? HTP_MHI_CH_DMA_H2D : HTP_MHI_CH_DMA_D2H;
+    if (ch_inflight_[ch] >= ch_limit_[ch]) {
+        stats_.n_rejected_credits++;
         return 0;
     }
 
@@ -77,11 +104,12 @@ uint64_t htp_mhi_transport_session::submit_sg_dma(
 
     htp_mhi_cq_entry cqe;
     cqe.seq_id            = seq;
-    cqe.channel           = is_h2d ? HTP_MHI_CH_DMA_H2D : HTP_MHI_CH_DMA_D2H;
+    cqe.channel           = ch;
     cqe.status            = 0;
     cqe.bytes_transferred = total_bytes;
     cqe.est_latency_us    = us;
     cq_.push_back(cqe);
+    ch_inflight_[ch]++;
 
     stats_.n_doorbells++;
     stats_.n_sg_submissions++;
@@ -106,6 +134,10 @@ uint64_t htp_mhi_transport_session::submit_opbatch_msg(uint32_t n_ops, uint64_t 
         stats_.n_rejected_full++;
         return 0;
     }
+    if (ch_inflight_[HTP_MHI_CH_OPBATCH_TX] >= ch_limit_[HTP_MHI_CH_OPBATCH_TX]) {
+        stats_.n_rejected_credits++;
+        return 0;
+    }
 
     const uint64_t seq = next_seq_++;
     htp_mhi_cq_entry cqe;
@@ -115,6 +147,7 @@ uint64_t htp_mhi_transport_session::submit_opbatch_msg(uint32_t n_ops, uint64_t 
     cqe.bytes_transferred = (size_t) n_ops * 64u;
     cqe.est_latency_us    = ep_.caps.link_rtt_us + (double) est_dsp_us;
     cq_.push_back(cqe);
+    ch_inflight_[HTP_MHI_CH_OPBATCH_TX]++;
 
     stats_.n_doorbells++;
     stats_.n_opbatch_msgs++;
@@ -127,8 +160,13 @@ size_t htp_mhi_transport_session::poll_cq(htp_mhi_cq_entry * out, size_t max_ent
     }
     size_t n = 0;
     while (n < max_entries && !cq_.empty()) {
-        out[n++] = cq_.front();
+        const htp_mhi_cq_entry cqe = cq_.front();
         cq_.pop_front();
+        const int idx = (int) cqe.channel;
+        if (idx >= 0 && idx < HTP_MHI_CH_COUNT && ch_inflight_[idx] > 0) {
+            ch_inflight_[idx]--;
+        }
+        out[n++] = cqe;
         stats_.n_cq_completions++;
     }
     return n;
@@ -137,6 +175,9 @@ size_t htp_mhi_transport_session::poll_cq(htp_mhi_cq_entry * out, size_t max_ent
 size_t htp_mhi_transport_session::drain_cq() {
     const size_t n = cq_.size();
     cq_.clear();
+    for (int c = 0; c < HTP_MHI_CH_COUNT; ++c) {
+        ch_inflight_[c] = 0;
+    }
     stats_.n_cq_completions += n;
     return n;
 }
@@ -152,6 +193,9 @@ bool htp_mhi_transport_session::recover_link() {
     }
     link_state_ = HTP_LINK_RECOVERING;
     cq_.clear();
+    for (int c = 0; c < HTP_MHI_CH_COUNT; ++c) {
+        ch_inflight_[c] = 0;
+    }
     link_state_ = HTP_LINK_UP;
     stats_.n_link_recoveries++;
     return true;
@@ -166,6 +210,10 @@ uint64_t htp_mhi_transport_session::record_p2p_completion(size_t wire_bytes, dou
         stats_.n_rejected_full++;
         return 0;
     }
+    if (ch_inflight_[HTP_MHI_CH_P2P_COLLECTIVE] >= ch_limit_[HTP_MHI_CH_P2P_COLLECTIVE]) {
+        stats_.n_rejected_credits++;
+        return 0;
+    }
     const uint64_t seq = next_seq_++;
     htp_mhi_cq_entry cqe;
     cqe.seq_id            = seq;
@@ -174,6 +222,7 @@ uint64_t htp_mhi_transport_session::record_p2p_completion(size_t wire_bytes, dou
     cqe.bytes_transferred = wire_bytes;
     cqe.est_latency_us    = est_latency_us;
     cq_.push_back(cqe);
+    ch_inflight_[HTP_MHI_CH_P2P_COLLECTIVE]++;
     stats_.n_doorbells++;
     return seq;
 }
@@ -209,6 +258,32 @@ static bool p2p_wire_roundtrip(std::vector<float> & buf, htp_p2p_wire_format fmt
         return false;
     }
     return htp_ext_decompress_f32(wire.data(), written, buf.size(), mode, buf.data());
+}
+
+static bool p2p_all_finite(const std::vector<float> & buf) {
+    for (float v : buf) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void p2p_rollback_vram(
+        const std::vector<htp_mhi_transport_session *> & sessions,
+        const std::vector<uint64_t> &                    addrs,
+        const std::vector<std::vector<float>> &          saved,
+        size_t                                           n_written,
+        size_t                                           nbytes) {
+    for (size_t k = 0; k < n_written; ++k) {
+        auto * dev = sessions[k]->loopback_device();
+        if (dev != nullptr) {
+            const uint64_t t = dev->submit_h2d_raw(addrs[k], saved[k].data(), nbytes);
+            if (t != 0) {
+                (void) dev->wait_ticket(t);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -324,7 +399,8 @@ bool htp_mhi_p2p_fabric::ring_allreduce_sum(
         size_t                        n_floats,
         htp_p2p_wire_format           wire_fmt) {
     const size_t n_ranks = sessions_.size();
-    if (n_ranks < 2 || vram_addrs.size() != n_ranks || n_floats == 0) {
+    if (n_ranks < 2 || vram_addrs.size() != n_ranks || n_floats == 0 ||
+            n_floats > std::numeric_limits<size_t>::max() / sizeof(float)) {
         return false;
     }
 
@@ -345,15 +421,21 @@ bool htp_mhi_p2p_fabric::ring_allreduce_sum(
     }
 
     const size_t nbytes = n_floats * sizeof(float);
-    std::vector<std::vector<float>> rank_bufs(n_ranks, std::vector<float>(n_floats, 0.0f));
+    std::vector<std::vector<float>> orig_bufs(n_ranks, std::vector<float>(n_floats, 0.0f));
     for (size_t r = 0; r < n_ranks; ++r) {
         auto * dev = sessions_[r]->loopback_device();
-        const uint64_t t = dev->submit_d2h_raw(rank_bufs[r].data(), vram_addrs[r], nbytes);
+        const uint64_t t = dev->submit_d2h_raw(orig_bufs[r].data(), vram_addrs[r], nbytes);
         if (t == 0 || !dev->wait_ticket(t)) {
             stats_.n_fault_aborts++;
             return false;
         }
+        if (!p2p_all_finite(orig_bufs[r])) {
+            stats_.n_nan_aborts++;
+            stats_.n_fault_aborts++;
+            return false;
+        }
     }
+    std::vector<std::vector<float>> rank_bufs = orig_bufs;
 
     // Partition into n_ranks chunks for ring reduce-scatter + ring all-gather.
     std::vector<size_t> chunk_off(n_ranks + 1, 0);
@@ -411,6 +493,8 @@ bool htp_mhi_p2p_fabric::ring_allreduce_sum(
         auto * dev = sessions_[r]->loopback_device();
         const uint64_t t = dev->submit_h2d_raw(vram_addrs[r], rank_bufs[r].data(), nbytes);
         if (t == 0 || !dev->wait_ticket(t)) {
+            p2p_rollback_vram(sessions_, vram_addrs, orig_bufs, r, nbytes);
+            stats_.n_rollbacks++;
             stats_.n_fault_aborts++;
             return false;
         }
@@ -433,13 +517,115 @@ bool htp_mhi_p2p_fabric::ring_allreduce_sum(
     return true;
 }
 
+bool htp_mhi_p2p_fabric::tree_allreduce_sum(
+        const std::vector<uint64_t> & vram_addrs,
+        size_t                        n_floats,
+        htp_p2p_wire_format           wire_fmt) {
+    const size_t n_ranks = sessions_.size();
+    if (n_ranks < 2 || vram_addrs.size() != n_ranks || n_floats == 0 ||
+            n_floats > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return false;
+    }
+
+    double min_bw_gbps = 1e9;
+    double max_rtt_us  = 0.0;
+    for (size_t r = 0; r < n_ranks; ++r) {
+        if (sessions_[r] == nullptr || sessions_[r]->loopback_device() == nullptr || vram_addrs[r] == 0) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+        if (sessions_[r]->link_state() != HTP_LINK_UP) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+        min_bw_gbps = std::min(min_bw_gbps, std::max(1.0, sessions_[r]->endpoint().caps.link_bw_gbps));
+        max_rtt_us  = std::max(max_rtt_us, sessions_[r]->endpoint().caps.link_rtt_us);
+    }
+
+    const size_t nbytes = n_floats * sizeof(float);
+    std::vector<std::vector<float>> orig_bufs(n_ranks, std::vector<float>(n_floats, 0.0f));
+    for (size_t r = 0; r < n_ranks; ++r) {
+        auto * dev = sessions_[r]->loopback_device();
+        const uint64_t t = dev->submit_d2h_raw(orig_bufs[r].data(), vram_addrs[r], nbytes);
+        if (t == 0 || !dev->wait_ticket(t)) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+        if (!p2p_all_finite(orig_bufs[r])) {
+            stats_.n_nan_aborts++;
+            stats_.n_fault_aborts++;
+            return false;
+        }
+    }
+    std::vector<std::vector<float>> rank_bufs = orig_bufs;
+
+    // Binomial-tree reduce to rank 0 in ceil(log2(P)) hops
+    size_t n_levels = 0;
+    size_t total_hops = 0;
+    for (size_t stride = 1; stride < n_ranks; stride <<= 1) {
+        n_levels++;
+        for (size_t r = 0; r + stride < n_ranks; r += (stride << 1)) {
+            std::vector<float> tx = rank_bufs[r + stride];
+            if (!p2p_wire_roundtrip(tx, wire_fmt)) {
+                stats_.n_fault_aborts++;
+                return false;
+            }
+            for (size_t i = 0; i < n_floats; ++i) {
+                rank_bufs[r][i] += tx[i];
+            }
+            total_hops++;
+        }
+    }
+
+    // Binomial-tree broadcast from rank 0 in ceil(log2(P)) hops
+    for (size_t lvl = n_levels; lvl > 0; --lvl) {
+        const size_t stride = (size_t) 1u << (lvl - 1u);
+        for (size_t r = 0; r + stride < n_ranks; r += (stride << 1)) {
+            std::vector<float> tx = rank_bufs[r];
+            if (!p2p_wire_roundtrip(tx, wire_fmt)) {
+                stats_.n_fault_aborts++;
+                return false;
+            }
+            rank_bufs[r + stride] = std::move(tx);
+            total_hops++;
+        }
+    }
+
+    for (size_t r = 0; r < n_ranks; ++r) {
+        auto * dev = sessions_[r]->loopback_device();
+        const uint64_t t = dev->submit_h2d_raw(vram_addrs[r], rank_bufs[r].data(), nbytes);
+        if (t == 0 || !dev->wait_ticket(t)) {
+            p2p_rollback_vram(sessions_, vram_addrs, orig_bufs, r, nbytes);
+            stats_.n_rollbacks++;
+            stats_.n_fault_aborts++;
+            return false;
+        }
+    }
+
+    const size_t wire_1msg      = p2p_wire_bytes_for_floats(n_floats, wire_fmt);
+    const size_t critical_hops  = 2u * n_levels;
+    const double tree_lat_us    = (double) critical_hops * (max_rtt_us + ((double) wire_1msg / (min_bw_gbps * 1e9)) * 1e6);
+    const size_t wire_per_rank  = (total_hops * wire_1msg) / n_ranks;
+
+    for (size_t r = 0; r < n_ranks; ++r) {
+        sessions_[r]->record_p2p_completion(wire_per_rank, tree_lat_us, 0);
+    }
+
+    stats_.n_tree_allreduce_calls++;
+    stats_.logical_bytes        += total_hops * nbytes;
+    stats_.wire_bytes           += total_hops * wire_1msg;
+    stats_.total_est_latency_us += tree_lat_us;
+    return true;
+}
+
 bool htp_mhi_p2p_fabric::alltoall_f32(
         const std::vector<uint64_t> & src_vram_addrs,
         const std::vector<uint64_t> & dst_vram_addrs,
         size_t                        elems_per_peer,
         htp_p2p_wire_format           wire_fmt) {
     const size_t n_ranks = sessions_.size();
-    if (n_ranks < 2 || src_vram_addrs.size() != n_ranks || dst_vram_addrs.size() != n_ranks || elems_per_peer == 0) {
+    if (n_ranks < 2 || src_vram_addrs.size() != n_ranks || dst_vram_addrs.size() != n_ranks || elems_per_peer == 0 ||
+            elems_per_peer > std::numeric_limits<size_t>::max() / (n_ranks * sizeof(float))) {
         return false;
     }
 
@@ -462,12 +648,23 @@ bool htp_mhi_p2p_fabric::alltoall_f32(
     const size_t total_elems = n_ranks * elems_per_peer;
     const size_t total_bytes = total_elems * sizeof(float);
     std::vector<std::vector<float>> src_bufs(n_ranks, std::vector<float>(total_elems, 0.0f));
+    std::vector<std::vector<float>> orig_dst(n_ranks, std::vector<float>(total_elems, 0.0f));
     std::vector<std::vector<float>> dst_bufs(n_ranks, std::vector<float>(total_elems, 0.0f));
 
     for (size_t r = 0; r < n_ranks; ++r) {
         auto * dev = sessions_[r]->loopback_device();
         const uint64_t t = dev->submit_d2h_raw(src_bufs[r].data(), src_vram_addrs[r], total_bytes);
         if (t == 0 || !dev->wait_ticket(t)) {
+            stats_.n_fault_aborts++;
+            return false;
+        }
+        if (!p2p_all_finite(src_bufs[r])) {
+            stats_.n_nan_aborts++;
+            stats_.n_fault_aborts++;
+            return false;
+        }
+        const uint64_t td = dev->submit_d2h_raw(orig_dst[r].data(), dst_vram_addrs[r], total_bytes);
+        if (td == 0 || !dev->wait_ticket(td)) {
             stats_.n_fault_aborts++;
             return false;
         }
@@ -495,6 +692,8 @@ bool htp_mhi_p2p_fabric::alltoall_f32(
         auto * dev = sessions_[r]->loopback_device();
         const uint64_t t = dev->submit_h2d_raw(dst_vram_addrs[r], dst_bufs[r].data(), total_bytes);
         if (t == 0 || !dev->wait_ticket(t)) {
+            p2p_rollback_vram(sessions_, dst_vram_addrs, orig_dst, r, total_bytes);
+            stats_.n_rollbacks++;
             stats_.n_fault_aborts++;
             return false;
         }

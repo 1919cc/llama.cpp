@@ -26,6 +26,7 @@ enum htp_mhi_channel_id {
     HTP_MHI_CH_OPBATCH_TX     = 4,
     HTP_MHI_CH_OPBATCH_RX     = 5,
     HTP_MHI_CH_P2P_COLLECTIVE = 6,
+    HTP_MHI_CH_COUNT          = 7,
 };
 
 enum htp_link_state {
@@ -66,9 +67,10 @@ struct htp_mhi_transport_stats {
     uint64_t n_sg_descriptors  = 0;
     uint64_t n_opbatch_msgs    = 0;
     uint64_t n_cq_completions  = 0;
-    uint64_t n_rejected_fault  = 0;
-    uint64_t n_rejected_full   = 0;
-    uint64_t n_link_recoveries = 0;
+    uint64_t n_rejected_fault   = 0;
+    uint64_t n_rejected_full    = 0;
+    uint64_t n_rejected_credits = 0;
+    uint64_t n_link_recoveries  = 0;
     uint64_t total_h2d_bytes   = 0;
     uint64_t total_d2h_bytes   = 0;
 };
@@ -102,6 +104,10 @@ public:
     size_t poll_cq(htp_mhi_cq_entry * out, size_t max_entries);
     size_t drain_cq();
 
+    // Per-channel MHI credit window control (isolated backpressure across DMA/OPBATCH/P2P channels).
+    void     set_channel_credit_limit(htp_mhi_channel_id ch, uint32_t limit);
+    uint32_t channel_credits_available(htp_mhi_channel_id ch) const;
+
     // Inject PCIe Advanced Error Reporting (AER) link fault and recover MHI channel rings.
     void inject_aer_fault();
     bool recover_link();
@@ -111,6 +117,8 @@ private:
     htp_ext_loopback_device *    dev_        = nullptr;
     htp_link_state               link_state_ = HTP_LINK_UP;
     uint64_t                     next_seq_   = 1;
+    uint32_t                     ch_limit_[HTP_MHI_CH_COUNT]    = {};
+    uint32_t                     ch_inflight_[HTP_MHI_CH_COUNT] = {};
     std::deque<htp_mhi_cq_entry> cq_;
     htp_mhi_transport_stats      stats_;
 };
@@ -126,13 +134,16 @@ enum htp_p2p_wire_format {
 };
 
 struct htp_p2p_fabric_stats {
-    uint64_t n_p2p_copies         = 0;
-    uint64_t n_allreduce_calls    = 0;
-    uint64_t n_alltoall_calls     = 0;
-    uint64_t n_fault_aborts       = 0;
-    uint64_t logical_bytes        = 0;
-    uint64_t wire_bytes           = 0;
-    double   total_est_latency_us = 0.0;
+    uint64_t n_p2p_copies           = 0;
+    uint64_t n_allreduce_calls      = 0;
+    uint64_t n_tree_allreduce_calls = 0;
+    uint64_t n_alltoall_calls       = 0;
+    uint64_t n_fault_aborts         = 0;
+    uint64_t n_nan_aborts           = 0;
+    uint64_t n_rollbacks            = 0;
+    uint64_t logical_bytes          = 0;
+    uint64_t wire_bytes             = 0;
+    double   total_est_latency_us   = 0.0;
 };
 
 // Multi-device PCIe P2P collective fabric over HTP_MHI_CH_P2P_COLLECTIVE.
@@ -156,9 +167,16 @@ public:
         size_t              n_floats,
         htp_p2p_wire_format wire_fmt);
 
-    // Ring AllReduce (sum) across all ranks with optional F16 / Q8_0 / KV2_TURBO / KV2_QJL wire compression.
-    // Fails closed without mutating device VRAM if any rank has an AER fault or down link.
+    // Ring AllReduce (sum) across all ranks with optional wire compression.
+    // Fails closed on AER fault, non-finite inputs, or partial write failure (with VRAM rollback).
     bool ring_allreduce_sum(
+        const std::vector<uint64_t> & vram_addrs,
+        size_t                        n_floats,
+        htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
+
+    // Binomial-tree AllReduce (sum): 2*ceil(log2(P)) hops for latency-bound decode tensors over PCIe.
+    // Fails closed on AER fault, non-finite inputs, or partial write failure (with VRAM rollback).
+    bool tree_allreduce_sum(
         const std::vector<uint64_t> & vram_addrs,
         size_t                        n_floats,
         htp_p2p_wire_format           wire_fmt = HTP_P2P_WIRE_F32);
