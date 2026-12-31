@@ -345,3 +345,92 @@ public:
 private:
     htp_ext_thermal_rc_params params_;
 };
+
+// Concurrent multi-model (Voice ASR/TTS/VAD + Router + LLM) resident pool & fast context-switch manager
+enum htp_ext_model_priority {
+    HTP_EXT_MODEL_PINNED_REALTIME  = 0, // always resident on SoC HTP0, never evicted by LLM bursts
+    HTP_EXT_MODEL_INTERACTIVE_LLM  = 1, // turn-taking LLM (SoC if headroom permits, else discrete eNPU)
+    HTP_EXT_MODEL_BACKGROUND_ASYNC = 2, // evicted first under VRAM pressure
+};
+
+enum htp_ext_model_tier {
+    HTP_EXT_TIER_UNLOADED = 0,
+    HTP_EXT_TIER_SOC_HTP0 = 1,
+    HTP_EXT_TIER_EXT_NPU  = 2,
+};
+
+struct htp_ext_model_spec {
+    uint32_t               model_id         = 0;
+    htp_ext_model_priority priority         = HTP_EXT_MODEL_INTERACTIVE_LLM;
+    uint64_t               weight_bytes     = 0;
+    uint64_t               kv_reserve_bytes = 0;
+    double                 pcie_dma_gbps    = 24.0;
+    double                 ddr_load_gbps    = 48.0;
+    double                 load_power_w     = 3.5;
+};
+
+struct htp_ext_model_activate_res {
+    bool               ok                 = false;
+    htp_ext_model_tier tier               = HTP_EXT_TIER_UNLOADED;
+    bool               was_hit            = false;
+    uint32_t           evicted_count      = 0;
+    double             switch_latency_ms  = 0.0;
+    double             switch_energy_mj   = 0.0;
+    uint64_t           soc_used_bytes     = 0;
+    uint64_t           enpu_used_bytes    = 0;
+    bool               vmem_cap_respected = true;
+};
+
+struct htp_ext_multimodel_stats {
+    uint64_t n_activations         = 0;
+    uint64_t n_hits                = 0;
+    uint64_t n_cold_loads          = 0;
+    uint64_t n_evictions           = 0;
+    uint64_t n_oom_rejects         = 0;
+    uint64_t n_pinned_protections  = 0;
+    uint64_t peak_soc_bytes        = 0;
+    uint64_t peak_enpu_bytes       = 0;
+    double   total_switch_lat_ms   = 0.0;
+    double   total_switch_energy_mj = 0.0;
+};
+
+class htp_ext_multimodel_resident_mgr {
+public:
+    static constexpr uint64_t SOC_VMEM_HARD_CAP_BYTES = 3865470566ULL; // 3.60 GiB CDSP hard limit
+
+    explicit htp_ext_multimodel_resident_mgr(
+        uint64_t soc_vmem_budget_bytes = SOC_VMEM_HARD_CAP_BYTES,
+        uint64_t enpu_vram_bytes       = 12ULL * 1024 * 1024 * 1024);
+
+    bool register_model(const htp_ext_model_spec & spec);
+    void set_enpu_online(bool online);
+    htp_ext_model_activate_res activate(uint32_t model_id);
+    htp_ext_model_tier model_tier(uint32_t model_id) const;
+
+    uint64_t soc_used_bytes()  const { return soc_used_; }
+    uint64_t enpu_used_bytes() const { return enpu_used_; }
+    bool     enpu_online()     const { return enpu_online_; }
+    const htp_ext_multimodel_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    struct entry {
+        htp_ext_model_spec spec;
+        uint64_t           footprint = 0;
+        htp_ext_model_tier tier      = HTP_EXT_TIER_UNLOADED;
+        uint64_t           last_used = 0;
+    };
+
+    bool evict_one_from_tier(htp_ext_model_tier tier, uint32_t exclude_id);
+    entry * find_entry(uint32_t model_id);
+    const entry * find_entry(uint32_t model_id) const;
+
+    uint64_t                 soc_budget_  = SOC_VMEM_HARD_CAP_BYTES;
+    uint64_t                 enpu_budget_ = 12ULL * 1024 * 1024 * 1024;
+    uint64_t                 soc_used_    = 0;
+    uint64_t                 enpu_used_   = 0;
+    bool                     enpu_online_ = true;
+    uint64_t                 clock_tick_  = 0;
+    std::vector<entry>       models_;
+    htp_ext_multimodel_stats stats_;
+};

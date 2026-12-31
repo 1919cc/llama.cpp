@@ -962,3 +962,228 @@ htp_ext_thermal_sim_result htp_ext_thermal_rc_simulator::simulate(
     res.ok = true;
     return res;
 }
+
+// ---------------------------------------------------------------------------
+// Concurrent Multi-Model (Voice + LLM) Resident Pool & Context-Switch Manager
+// ---------------------------------------------------------------------------
+
+htp_ext_multimodel_resident_mgr::htp_ext_multimodel_resident_mgr(
+        uint64_t soc_vmem_budget_bytes,
+        uint64_t enpu_vram_bytes)
+    : soc_budget_(std::min<uint64_t>(soc_vmem_budget_bytes, SOC_VMEM_HARD_CAP_BYTES)),
+      enpu_budget_(enpu_vram_bytes) {}
+
+htp_ext_multimodel_resident_mgr::entry * htp_ext_multimodel_resident_mgr::find_entry(uint32_t model_id) {
+    for (auto & e : models_) {
+        if (e.spec.model_id == model_id) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+const htp_ext_multimodel_resident_mgr::entry * htp_ext_multimodel_resident_mgr::find_entry(uint32_t model_id) const {
+    for (const auto & e : models_) {
+        if (e.spec.model_id == model_id) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+bool htp_ext_multimodel_resident_mgr::register_model(const htp_ext_model_spec & spec) {
+    if (spec.weight_bytes == 0 ||
+        spec.kv_reserve_bytes > std::numeric_limits<uint64_t>::max() - spec.weight_bytes ||
+        !std::isfinite(spec.pcie_dma_gbps) || spec.pcie_dma_gbps <= 0.0 ||
+        !std::isfinite(spec.ddr_load_gbps) || spec.ddr_load_gbps <= 0.0 ||
+        !std::isfinite(spec.load_power_w)  || spec.load_power_w  <  0.0) {
+        return false;
+    }
+    if (find_entry(spec.model_id) != nullptr) {
+        return false;
+    }
+    entry e{};
+    e.spec      = spec;
+    e.footprint = spec.weight_bytes + spec.kv_reserve_bytes;
+    e.tier      = HTP_EXT_TIER_UNLOADED;
+    models_.push_back(e);
+    return true;
+}
+
+void htp_ext_multimodel_resident_mgr::set_enpu_online(bool online) {
+    enpu_online_ = online;
+    if (!online) {
+        for (auto & e : models_) {
+            if (e.tier == HTP_EXT_TIER_EXT_NPU) {
+                e.tier = HTP_EXT_TIER_UNLOADED;
+            }
+        }
+        enpu_used_ = 0;
+    }
+}
+
+void htp_ext_multimodel_resident_mgr::reset() {
+    for (auto & e : models_) {
+        e.tier      = HTP_EXT_TIER_UNLOADED;
+        e.last_used = 0;
+    }
+    soc_used_   = 0;
+    enpu_used_  = 0;
+    clock_tick_ = 0;
+    stats_      = {};
+}
+
+htp_ext_model_tier htp_ext_multimodel_resident_mgr::model_tier(uint32_t model_id) const {
+    const entry * e = find_entry(model_id);
+    return e ? e->tier : HTP_EXT_TIER_UNLOADED;
+}
+
+bool htp_ext_multimodel_resident_mgr::evict_one_from_tier(htp_ext_model_tier tier, uint32_t exclude_id) {
+    entry * victim = nullptr;
+    for (auto & e : models_) {
+        if (e.tier != tier || e.spec.model_id == exclude_id) {
+            continue;
+        }
+        if (e.spec.priority == HTP_EXT_MODEL_PINNED_REALTIME) {
+            stats_.n_pinned_protections++;
+            continue;
+        }
+        // Evict lowest priority (highest enum value) first, then oldest LRU timestamp
+        if (!victim ||
+            (int) e.spec.priority > (int) victim->spec.priority ||
+            (e.spec.priority == victim->spec.priority && e.last_used < victim->last_used)) {
+            victim = &e;
+        }
+    }
+    if (!victim) {
+        return false;
+    }
+    if (tier == HTP_EXT_TIER_SOC_HTP0) {
+        soc_used_ -= std::min(soc_used_, victim->footprint);
+    } else if (tier == HTP_EXT_TIER_EXT_NPU) {
+        enpu_used_ -= std::min(enpu_used_, victim->footprint);
+    }
+    victim->tier = HTP_EXT_TIER_UNLOADED;
+    stats_.n_evictions++;
+    return true;
+}
+
+htp_ext_model_activate_res htp_ext_multimodel_resident_mgr::activate(uint32_t model_id) {
+    htp_ext_model_activate_res res{};
+    stats_.n_activations++;
+    clock_tick_++;
+
+    entry * e = find_entry(model_id);
+    if (!e) {
+        stats_.n_oom_rejects++;
+        res.soc_used_bytes  = soc_used_;
+        res.enpu_used_bytes = enpu_used_;
+        return res;
+    }
+
+    // Fast path: already resident on an active tier
+    if (e->tier == HTP_EXT_TIER_SOC_HTP0 || (e->tier == HTP_EXT_TIER_EXT_NPU && enpu_online_)) {
+        e->last_used        = clock_tick_;
+        stats_.n_hits++;
+        res.ok              = true;
+        res.tier            = e->tier;
+        res.was_hit         = true;
+        res.soc_used_bytes  = soc_used_;
+        res.enpu_used_bytes = enpu_used_;
+        res.vmem_cap_respected = (soc_used_ <= soc_budget_);
+        return res;
+    }
+
+    auto try_place_soc = [&]() -> bool {
+        if (e->footprint > soc_budget_) {
+            return false;
+        }
+        // Check if non-pinned capacity on SoC can be reclaimed to fit without touching pinned models
+        uint64_t pinned_soc = 0;
+        for (const auto & m : models_) {
+            if (m.tier == HTP_EXT_TIER_SOC_HTP0 && m.spec.priority == HTP_EXT_MODEL_PINNED_REALTIME) {
+                pinned_soc += m.footprint;
+            }
+        }
+        if (pinned_soc + e->footprint > soc_budget_) {
+            if (pinned_soc > 0) {
+                stats_.n_pinned_protections++;
+            }
+            return false;
+        }
+        while (soc_used_ + e->footprint > soc_budget_) {
+            if (!evict_one_from_tier(HTP_EXT_TIER_SOC_HTP0, model_id)) {
+                return false;
+            }
+            res.evicted_count++;
+        }
+        e->tier      = HTP_EXT_TIER_SOC_HTP0;
+        e->last_used = clock_tick_;
+        soc_used_   += e->footprint;
+        if (soc_used_ > stats_.peak_soc_bytes) {
+            stats_.peak_soc_bytes = soc_used_;
+        }
+        const double load_s   = (double) e->spec.weight_bytes / (e->spec.ddr_load_gbps * 1e9);
+        res.switch_latency_ms = load_s * 1e3;
+        res.switch_energy_mj  = load_s * e->spec.load_power_w * 1e3;
+        return true;
+    };
+
+    auto try_place_enpu = [&]() -> bool {
+        if (!enpu_online_ || e->footprint > enpu_budget_) {
+            return false;
+        }
+        while (enpu_used_ + e->footprint > enpu_budget_) {
+            if (!evict_one_from_tier(HTP_EXT_TIER_EXT_NPU, model_id)) {
+                return false;
+            }
+            res.evicted_count++;
+        }
+        e->tier      = HTP_EXT_TIER_EXT_NPU;
+        e->last_used = clock_tick_;
+        enpu_used_  += e->footprint;
+        if (enpu_used_ > stats_.peak_enpu_bytes) {
+            stats_.peak_enpu_bytes = enpu_used_;
+        }
+        const double load_s   = (double) e->spec.weight_bytes / (e->spec.pcie_dma_gbps * 1e9);
+        res.switch_latency_ms = load_s * 1e3;
+        res.switch_energy_mj  = load_s * e->spec.load_power_w * 1e3;
+        return true;
+    };
+
+    bool placed = false;
+    if (e->spec.priority == HTP_EXT_MODEL_PINNED_REALTIME) {
+        placed = try_place_soc();
+    } else if (enpu_online_) {
+        // Place large / background models on discrete eNPU to preserve SoC headroom for pinned voice
+        if (soc_used_ + e->footprint <= soc_budget_ && e->spec.priority == HTP_EXT_MODEL_INTERACTIVE_LLM &&
+            e->footprint <= (1280ULL * 1024 * 1024)) {
+            placed = try_place_soc();
+        }
+        if (!placed) {
+            placed = try_place_enpu();
+        }
+        if (!placed) {
+            placed = try_place_soc();
+        }
+    } else {
+        placed = try_place_soc();
+    }
+
+    res.soc_used_bytes     = soc_used_;
+    res.enpu_used_bytes    = enpu_used_;
+    res.vmem_cap_respected = (soc_used_ <= soc_budget_);
+    if (!placed) {
+        stats_.n_oom_rejects++;
+        res.ok   = false;
+        res.tier = HTP_EXT_TIER_UNLOADED;
+        return res;
+    }
+
+    stats_.n_cold_loads++;
+    stats_.total_switch_lat_ms    += res.switch_latency_ms;
+    stats_.total_switch_energy_mj += res.switch_energy_mj;
+    res.ok   = true;
+    res.tier = e->tier;
+    return res;
+}

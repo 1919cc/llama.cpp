@@ -2399,6 +2399,74 @@ static int test_orion_2node_rc_thermal_trajectory_and_pacing() {
     return 0;
 }
 
+// Suite 38: Concurrent multi-model (Voice ASR/TTS/VAD + Router + LLM) resident pool & AER failover
+static int test_multimodel_voice_llm_resident_mgr_and_failover() {
+    constexpr uint64_t MiB = 1024ULL * 1024ULL;
+    // 3.60 GiB hard SoC cap + 8.0 GiB discrete eNPU VRAM (tight enough to exercise priority eviction)
+    htp_ext_multimodel_resident_mgr mgr(htp_ext_multimodel_resident_mgr::SOC_VMEM_HARD_CAP_BYTES, 8192ULL * MiB);
+
+    // 1. Register concurrent Orion voice pipeline (pinned) + interactive LLMs + background summarizer
+    CHECK(mgr.register_model({ 1, HTP_EXT_MODEL_PINNED_REALTIME,   32 * MiB,   4 * MiB, 24.0, 48.0, 1.5 })); // VAD
+    CHECK(mgr.register_model({ 2, HTP_EXT_MODEL_PINNED_REALTIME,  460 * MiB,  24 * MiB, 24.0, 48.0, 2.0 })); // ASR
+    CHECK(mgr.register_model({ 3, HTP_EXT_MODEL_PINNED_REALTIME,  500 * MiB,  24 * MiB, 24.0, 48.0, 2.0 })); // TTS
+    CHECK(mgr.register_model({ 4, HTP_EXT_MODEL_PINNED_REALTIME,  340 * MiB,  20 * MiB, 24.0, 48.0, 1.8 })); // Router
+    CHECK(mgr.register_model({ 10, HTP_EXT_MODEL_INTERACTIVE_LLM,  900 * MiB, 160 * MiB, 24.0, 48.0, 3.0 })); // Gemma-E2B-Q2
+    CHECK(mgr.register_model({ 11, HTP_EXT_MODEL_INTERACTIVE_LLM, 2300 * MiB, 360 * MiB, 24.0, 48.0, 4.0 })); // Gemma-E4B-Q4
+    CHECK(mgr.register_model({ 12, HTP_EXT_MODEL_INTERACTIVE_LLM, 5000 * MiB, 420 * MiB, 24.0, 48.0, 5.0 })); // Inkling-26B-PTQ1
+    CHECK(mgr.register_model({ 20, HTP_EXT_MODEL_BACKGROUND_ASYNC, 2200 * MiB, 300 * MiB, 24.0, 48.0, 3.5 })); // Bg-4B
+
+    // Reject duplicate ID, zero weight, and uint64 overflow
+    CHECK(!mgr.register_model({ 1, HTP_EXT_MODEL_PINNED_REALTIME, 16 * MiB, 0, 24.0, 48.0, 1.0 }));
+    CHECK(!mgr.register_model({ 99, HTP_EXT_MODEL_INTERACTIVE_LLM, 0, 16 * MiB, 24.0, 48.0, 1.0 }));
+    CHECK(!mgr.register_model({ 99, HTP_EXT_MODEL_INTERACTIVE_LLM, UINT64_MAX - 8, 64, 24.0, 48.0, 1.0 }));
+
+    // 2. Pin entire voice pipeline on SoC HTP0 (~1.37 GiB)
+    for (uint32_t vid : { 1u, 2u, 3u, 4u }) {
+        const auto r = mgr.activate(vid);
+        CHECK(r.ok && r.tier == HTP_EXT_TIER_SOC_HTP0 && !r.was_hit && r.vmem_cap_respected);
+    }
+
+    // 3. Activate E4B-Q4 (2.66 GiB -> eNPU) + Bg-4B (2.50 GiB -> eNPU) -> both co-resident on 8 GiB eNPU
+    const auto r11 = mgr.activate(11u);
+    const auto r20 = mgr.activate(20u);
+    CHECK(r11.ok && r11.tier == HTP_EXT_TIER_EXT_NPU && r11.evicted_count == 0u);
+    CHECK(r20.ok && r20.tier == HTP_EXT_TIER_EXT_NPU && r20.evicted_count == 0u);
+
+    // Hot turn-taking hit on voice ASR and E4B-Q4 must incur 0 ms and 0 mJ
+    const auto hit_asr = mgr.activate(2u);
+    const auto hit_e4b = mgr.activate(11u);
+    CHECK(hit_asr.ok && hit_asr.was_hit && hit_asr.switch_latency_ms == 0.0 && hit_asr.switch_energy_mj == 0.0);
+    CHECK(hit_e4b.ok && hit_e4b.was_hit && hit_e4b.switch_latency_ms == 0.0 && hit_e4b.switch_energy_mj == 0.0);
+
+    // 4. Activating Inkling-26B (5.42 GiB) on 8 GiB eNPU must evict Bg-4B (BACKGROUND) before E4B (INTERACTIVE)
+    const auto r12 = mgr.activate(12u);
+    CHECK(r12.ok && r12.tier == HTP_EXT_TIER_EXT_NPU && r12.evicted_count == 1u);
+    CHECK(mgr.model_tier(20u) == HTP_EXT_TIER_UNLOADED);
+    CHECK(mgr.model_tier(11u) == HTP_EXT_TIER_EXT_NPU);
+    for (uint32_t vid : { 1u, 2u, 3u, 4u }) {
+        CHECK(mgr.model_tier(vid) == HTP_EXT_TIER_SOC_HTP0);
+    }
+
+    // 5. PCIe AER failover (eNPU offline): E2B-Q2 (1.06 GiB) fits on SoC alongside 1.37 GiB pinned voice,
+    //    whereas E4B-Q4 (2.66 GiB) and Inkling-26B (5.42 GiB) fail closed without ever evicting pinned voice!
+    mgr.set_enpu_online(false);
+    CHECK(mgr.enpu_used_bytes() == 0u);
+    const auto r10_soc = mgr.activate(10u);
+    CHECK(r10_soc.ok && r10_soc.tier == HTP_EXT_TIER_SOC_HTP0 && r10_soc.vmem_cap_respected);
+    const auto r11_oom = mgr.activate(11u);
+    const auto r12_oom = mgr.activate(12u);
+    CHECK(!r11_oom.ok && r11_oom.vmem_cap_respected);
+    CHECK(!r12_oom.ok && r12_oom.vmem_cap_respected);
+    CHECK(mgr.stats().peak_soc_bytes <= htp_ext_multimodel_resident_mgr::SOC_VMEM_HARD_CAP_BYTES);
+    CHECK(mgr.stats().n_oom_rejects >= 2u);
+    CHECK(mgr.stats().n_pinned_protections >= 1u);
+    for (uint32_t vid : { 1u, 2u, 3u, 4u }) {
+        CHECK(mgr.model_tier(vid) == HTP_EXT_TIER_SOC_HTP0);
+    }
+
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2437,6 +2505,7 @@ int main() {
     if (test_auto_allreduce_crossover_and_multi_enpu_thermal_balancer() != 0) return 1;
     if (test_aspm_l1_power_gating_and_reduce_scatter_allgather() != 0) return 1;
     if (test_orion_2node_rc_thermal_trajectory_and_pacing() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 37 SUITES PASSED\n");
+    if (test_multimodel_voice_llm_resident_mgr_and_failover() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 38 SUITES PASSED\n");
     return 0;
 }
