@@ -271,59 +271,20 @@ static inline void hvx_norm128_scale4_f16(
     hp[6] = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(hp[6], sh3), wh0)), v_max_f16), v_min_f16);
     hp[7] = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(hp[7], sh3), wh1)), v_max_f16), v_min_f16);
 }
-#endif
-
-static __attribute__((noinline)) void hvx_rms_norm_128_mul_f16_inplace(
+static __attribute__((noinline)) void hvx_rms_norm_128_mul_f16_tail(
         HVX_Vector * restrict       vg,
         const HVX_Vector * restrict vw,
-        uint32_t                    n_heads,
+        uint32_t                    n_rem,
         float                       norm_eps) {
     const HVX_Vector v_inv_128 = hvx_vec_splat_f32(1.0f / 128.0f);
     const HVX_Vector v_eps     = hvx_vec_splat_f32(norm_eps);
-
-#if __HVX_ARCH__ >= 81
     const HVX_Vector wh0       = hvx_vec_f32_to_f16_clamped(vw[0], vw[1]);
     const HVX_Vector wh1       = hvx_vec_f32_to_f16_clamped(vw[2], vw[3]);
     const HVX_Vector v_max_f16 = Q6_Vh_vsplat_R(0x7bff);
     const HVX_Vector v_min_f16 = Q6_Vh_vsplat_R(0xfbff);
 
-    uint32_t h = 0u;
     #pragma clang loop unroll(disable)
-    for (; h + 8u <= n_heads; h += 8u) {
-        HVX_Vector * hp = vg + h * 2u;
-
-        HVX_Vector_x4 sums_a = {
-            .v = {
-                hvx_head128_sumsq_f32(hp + 0u),
-                hvx_head128_sumsq_f32(hp + 2u),
-                hvx_head128_sumsq_f32(hp + 4u),
-                hvx_head128_sumsq_f32(hp + 6u),
-            }
-        };
-        HVX_Vector sum4_a = hvx_vec_reduce_sum_f32x4(sums_a);
-
-        HVX_Vector_x4 sums_b = {
-            .v = {
-                hvx_head128_sumsq_f32(hp + 8u),
-                hvx_head128_sumsq_f32(hp + 10u),
-                hvx_head128_sumsq_f32(hp + 12u),
-                hvx_head128_sumsq_f32(hp + 14u),
-            }
-        };
-        HVX_Vector sum4_b = hvx_vec_reduce_sum_f32x4(sums_b);
-
-        HVX_Vector mean4_a  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum4_a, v_inv_128), v_eps));
-        HVX_Vector mean4_b  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum4_b, v_inv_128), v_eps));
-        HVX_Vector scale4_a = hvx_vec_rsqrt_f32(mean4_a);
-        HVX_Vector scale4_b = hvx_vec_rsqrt_f32(mean4_b);
-
-        HVX_Vector * hp_w = hp;
-        __asm__ volatile("" : "+r"(hp_w));
-        hvx_norm128_scale4_f16(hp_w + 0u, scale4_a, wh0, wh1);
-        hvx_norm128_scale4_f16(hp_w + 8u, scale4_b, wh0, wh1);
-    }
-
-    for (; h < n_heads; ++h) {
+    for (uint32_t h = 0u; h < n_rem; ++h) {
         HVX_Vector *     hp  = vg + h * 2u;
         const HVX_Vector sum = hvx_vec_reduce_sum_f32(hvx_head128_sumsq_f32(hp));
         const HVX_Vector sc  = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum, v_inv_128), v_eps)));
@@ -331,7 +292,64 @@ static __attribute__((noinline)) void hvx_rms_norm_128_mul_f16_inplace(
         hp[0] = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(hp[0], sh), wh0)), v_max_f16), v_min_f16);
         hp[1] = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_vmin_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(hp[1], sh), wh1)), v_max_f16), v_min_f16);
     }
+}
+#endif
+
+static __attribute__((noinline)) void hvx_rms_norm_128_mul_f16_inplace(
+        HVX_Vector * restrict       vg,
+        const HVX_Vector * restrict vw,
+        uint32_t                    n_heads,
+        float                       norm_eps) {
+#if __HVX_ARCH__ >= 81
+    uint32_t h = 0u;
+    if (n_heads >= 8u) {
+        const HVX_Vector v_inv_128 = hvx_vec_splat_f32(1.0f / 128.0f);
+        const HVX_Vector v_eps     = hvx_vec_splat_f32(norm_eps);
+        const HVX_Vector wh0       = hvx_vec_f32_to_f16_clamped(vw[0], vw[1]);
+        const HVX_Vector wh1       = hvx_vec_f32_to_f16_clamped(vw[2], vw[3]);
+
+        #pragma clang loop unroll(disable)
+        for (; h + 8u <= n_heads; h += 8u) {
+            HVX_Vector * hp = vg + h * 2u;
+
+            HVX_Vector_x4 sums_a = {
+                .v = {
+                    hvx_head128_sumsq_f32(hp + 0u),
+                    hvx_head128_sumsq_f32(hp + 2u),
+                    hvx_head128_sumsq_f32(hp + 4u),
+                    hvx_head128_sumsq_f32(hp + 6u),
+                }
+            };
+            HVX_Vector sum4_a = hvx_vec_reduce_sum_f32x4(sums_a);
+
+            HVX_Vector_x4 sums_b = {
+                .v = {
+                    hvx_head128_sumsq_f32(hp + 8u),
+                    hvx_head128_sumsq_f32(hp + 10u),
+                    hvx_head128_sumsq_f32(hp + 12u),
+                    hvx_head128_sumsq_f32(hp + 14u),
+                }
+            };
+            HVX_Vector sum4_b = hvx_vec_reduce_sum_f32x4(sums_b);
+
+            HVX_Vector mean4_a  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum4_a, v_inv_128), v_eps));
+            HVX_Vector mean4_b  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum4_b, v_inv_128), v_eps));
+            HVX_Vector scale4_a = hvx_vec_rsqrt_f32(mean4_a);
+            HVX_Vector scale4_b = hvx_vec_rsqrt_f32(mean4_b);
+
+            HVX_Vector * hp_w = hp;
+            __asm__ volatile("" : "+r"(hp_w));
+            hvx_norm128_scale4_f16(hp_w + 0u, scale4_a, wh0, wh1);
+            hvx_norm128_scale4_f16(hp_w + 8u, scale4_b, wh0, wh1);
+        }
+    }
+
+    if (h < n_heads) {
+        hvx_rms_norm_128_mul_f16_tail(vg + h * 2u, vw, n_heads - h, norm_eps);
+    }
 #else
+    const HVX_Vector v_inv_128 = hvx_vec_splat_f32(1.0f / 128.0f);
+    const HVX_Vector v_eps     = hvx_vec_splat_f32(norm_eps);
     const HVX_Vector w0 = vw[0];
     const HVX_Vector w1 = vw[1];
     const HVX_Vector w2 = vw[2];
