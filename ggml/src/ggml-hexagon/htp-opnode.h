@@ -27,17 +27,19 @@ struct htp_opvec {
         }
     }
 
-    size_t    size()  const { return n; }
-    bool      empty() const { return n == 0; }
-    void      clear()       { n = 0; }
-    T *       begin()       { return data; }
-    T *       end()         { return data + n; }
-    const T * begin() const { return data; }
-    const T * end()   const { return data + n; }
-    T &       back()        { return data[n - 1]; }
-    const T & back()  const { return data[n - 1]; }
-    T &       operator[](size_t i)       { return data[i]; }
-    const T & operator[](size_t i) const { return data[i]; }
+    size_t    size()     const { return n; }
+    size_t    capacity() const { return MAX_N; }
+    bool      empty()    const { return n == 0; }
+    bool      full()     const { return n >= MAX_N; }
+    void      clear()          { n = 0; }
+    T *       begin()          { return data; }
+    T *       end()            { return data + n; }
+    const T * begin()    const { return data; }
+    const T * end()      const { return data + n; }
+    T &       back()           { GGML_ASSERT(n > 0); return data[n - 1]; }
+    const T & back()     const { GGML_ASSERT(n > 0); return data[n - 1]; }
+    T &       operator[](size_t i)       { GGML_ASSERT(i < n); return data[i]; }
+    const T & operator[](size_t i) const { GGML_ASSERT(i < n); return data[i]; }
 
     void push_back(T val) {
         GGML_ASSERT(n < MAX_N);
@@ -46,6 +48,7 @@ struct htp_opvec {
 
     void insert(T * pos, T val) {
         GGML_ASSERT(n < MAX_N);
+        GGML_ASSERT(pos >= data && pos <= data + n);
         for (T * p = data + n; p > pos; --p) {
             *p = *(p - 1);
         }
@@ -83,6 +86,9 @@ struct htp_opnode {
     void init(const ggml_tensor * node) {
         static_assert(sizeof(this->params) == sizeof(this->node->op_params), "params size mismatch");
 
+        this->inputs.clear();
+        this->outputs.clear();
+        this->fused.clear();
         this->node = node;
         if (!node) return;
 
@@ -100,6 +106,7 @@ struct htp_opnode {
             this->inputs.push_back(this->node->src[2]);
         } else if (this->node->op != GGML_OP_FILL) {
             int n_inputs = n_active_src(this->node);
+            GGML_ASSERT((size_t) n_inputs <= HTP_OP_MAX_INPUTS);
             for (int i = 0; i < n_inputs; i++) {
                 this->inputs.push_back(this->node->src[i]);
             }
@@ -117,8 +124,8 @@ struct htp_opnode {
         init(node);
     }
 
-    const ggml_tensor * src0() const { return node->src[0]; }
-    const ggml_tensor * src1() const { return node->src[1]; }
+    const ggml_tensor * src0() const { return node ? node->src[0] : nullptr; }
+    const ggml_tensor * src1() const { return node ? node->src[1] : nullptr; }
     const ggml_tensor * dst()  const { return outputs.empty() ? node : outputs.back(); }
 
     ggml_tensor * add_dummy(const ggml_tensor & t) {

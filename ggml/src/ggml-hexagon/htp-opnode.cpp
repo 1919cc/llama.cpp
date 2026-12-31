@@ -94,6 +94,9 @@ std::string htp_opnode::name() const {
 
     std::string res = ggml_op_desc(node);
     for (const auto * t : fused) {
+        if (!t) {
+            continue;
+        }
         res += "+";
         res += ggml_op_desc(t);
     }
@@ -213,7 +216,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         snprintf(str, max_size, "%s nhvx %u vtcm %u", kparams->col_tile ? "wide-row" : "row-block",
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_MDEV_GROUP && node.node) {
-        snprintf(str, max_size, "idx %d count %d", (int) node.node->op_params[0], (int) node.dst()->ne[1]);
+        const ggml_tensor * dst = node.dst();
+        snprintf(str, max_size, "idx %d count %d", (int) node.node->op_params[0], dst ? (int) dst->ne[1] : 0);
     } else if ((node.opcode == HTP_OP_FENCE || node.opcode == HTP_OP_CPY_FENCE) && node.node) {
         snprintf(str, max_size, "seq 0x%x", (uint32_t) node.node->op_params[0]);
     } else if ((node.opcode == HTP_OP_ALLREDUCE || node.opcode == HTP_OP_ALLREDUCE_ADD) && node.node) {
