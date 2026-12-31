@@ -395,14 +395,121 @@ static int suite_4_benchmark() {
     return check_close("BENCH_Q2_0_FINAL", y_ref, y_fast, 1e-5f);
 }
 
+// Suite 5: Energy-pareto (mJ/op) hybrid arbiter & NaN/null/zero-shape matmul safety
+static int suite_5_mj_arbiter_and_safety() {
+    std::printf("[Suite 5] Orion mJ/op hybrid arbiter & NaN/null/zero-shape reliability guards\n");
+    const htp_arm_soc_profile   sm8975 = htp_arm_profile_sm8975();
+    const htp_arm_power_profile p_quiet = htp_arm_power_sm8975_orion(2.2);
+    const htp_arm_power_profile p_busy  = htp_arm_power_sm8975_orion(0.8);
+
+    // 1. Tiny op (M=256, N=4, K=512): FastRPC wake energy dominates -> ARM i8mm wins on mJ
+    const auto d_tiny = htp_arm_select_hybrid_target_mj(sm8975, p_quiet, 256, 4, 512, 1.75, 1000000000ull, true, false);
+    if (!d_tiny.valid || d_tiny.target != HTP_HYBRID_ARM_I8MM || !(d_tiny.est_arm_mj < d_tiny.est_htp_mj)) {
+        std::printf("FAIL tiny mJ arbiter: valid=%d target=%d arm=%.4fmJ htp=%.4fmJ\n",
+                    (int) d_tiny.valid, (int) d_tiny.target, d_tiny.est_arm_mj, d_tiny.est_htp_mj);
+        return 1;
+    }
+
+    // 2. Decode op (M=4096, N=1, K=2048): HTP HVX beats ARM Oryon-3 by >2x on mJ under 2.2 W and 0.8 W
+    const auto d_dec = htp_arm_select_hybrid_target_mj(sm8975, p_busy, 4096, 1, 2048, 2.0, 1200000000ull, true, false);
+    if (!d_dec.valid || d_dec.target != HTP_HYBRID_HTP_HVX || !(d_dec.est_htp_mj < d_dec.est_arm_mj * 0.55)) {
+        std::printf("FAIL decode mJ arbiter: target=%d arm=%.4fmJ htp=%.4fmJ\n",
+                    (int) d_dec.target, d_dec.est_arm_mj, d_dec.est_htp_mj);
+        return 1;
+    }
+
+    // 3. Medium batch under 0.8 W busy budget (N=16) stays on HVX instead of spiking HMX rail
+    const auto d_med_busy = htp_arm_select_hybrid_target_mj(sm8975, p_busy, 4096, 16, 2048, 2.0, 1200000000ull, true, false);
+    if (!d_med_busy.valid || d_med_busy.target != HTP_HYBRID_HTP_HVX) {
+        std::printf("FAIL busy 0.8W N=16 should keep HTP_HVX (got %d)\n", (int) d_med_busy.target);
+        return 1;
+    }
+
+    // 4. Prefill (M=6144, N=128, K=2048) under quiet screen: HMX wins on both latency and mJ
+    const auto d_pre = htp_arm_select_hybrid_target_mj(sm8975, p_quiet, 6144, 128, 2048, 2.25, 1200000000ull, true, false);
+    if (!d_pre.valid || d_pre.target != HTP_HYBRID_HTP_HMX || !(d_pre.est_htp_mj < d_pre.est_arm_mj * 0.25)) {
+        std::printf("FAIL prefill mJ arbiter: target=%d arm=%.4fmJ htp=%.4fmJ\n",
+                    (int) d_pre.target, d_pre.est_arm_mj, d_pre.est_htp_mj);
+        return 1;
+    }
+
+    // 5. CDSP 3.60 GiB cap overflow forces ARM_I8MM cleanly
+    const auto d_cap = htp_arm_select_hybrid_target_mj(sm8975, p_quiet, 1536, 4, 2304, 1.75, 3865000000ull, false, false);
+    if (!d_cap.valid || !d_cap.forced_by_vmem_cap || d_cap.target != HTP_HYBRID_ARM_I8MM) {
+        std::printf("FAIL vmem cap mJ arbiter\n");
+        return 1;
+    }
+
+    // 6. Fail-closed invalid inputs (M=0, NaN bpw, negative budget)
+    if (htp_arm_select_hybrid_target_mj(sm8975, p_quiet, 0, 4, 512, 1.75, 0, true, false).valid) return 1;
+    if (htp_arm_select_hybrid_target_mj(sm8975, p_quiet, 256, 4, 512, std::nan(""), 0, true, false).valid) return 1;
+    if (htp_arm_select_hybrid_target_mj(sm8975, htp_arm_power_sm8975_orion(-1.0), 256, 4, 512, 1.75, 0, true, false).valid) return 1;
+
+    // 7. Null/zero-shape matmul guards + FP16 NaN/Inf scale quarantine
+    htp_arm_q8_panel empty_panel;
+    htp_arm_i8mm_matmul_ptq1_0(nullptr, empty_panel, nullptr, 0, 0);
+    htp_arm_i8mm_matmul_tq1_0(nullptr, empty_panel, nullptr, 4, 256);
+    htp_arm_i8mm_matmul_tq2_0(nullptr, empty_panel, nullptr, 4, 256);
+    htp_arm_i8mm_matmul_q2_0(nullptr, empty_panel, nullptr, 4, 64);
+    htp_arm_i8mm_matmul_q2_asym(nullptr, empty_panel, nullptr, 4, 64);
+
+    const size_t M = 4, N = 4, K = 128;
+    std::vector<float> act(N * K, 1.0f);
+    std::vector<htp_arm_block_q8_0> x0(N * (K / HTP_ARM_QK_Q8_0));
+    std::vector<htp_arm_block_q8_1> x1(N * (K / HTP_ARM_QK_Q8_1));
+    for (size_t c = 0; c < N; ++c) {
+        htp_arm_quantize_q8_0(act.data() + c * K, x0.data() + c * (K / HTP_ARM_QK_Q8_0), K);
+        htp_arm_quantize_q8_1(act.data() + c * K, x1.data() + c * (K / HTP_ARM_QK_Q8_1), K);
+    }
+    htp_arm_q8_panel p0, p1;
+    p0.pack_q8_0(x0.data(), N, K);
+    p1.pack_q8_1(x1.data(), N, K);
+
+    std::vector<htp_arm_block_ptq1_0> wp(M * (K / HTP_ARM_QK_PTQ1_0));
+    for (auto & blk : wp) {
+        std::memset(&blk, 0, sizeof(blk));
+        blk.d = 0x7e00u; // FP16 qNaN
+    }
+    std::vector<float> yp(M * N, -1.0f);
+    htp_arm_i8mm_matmul_ptq1_0(wp.data(), p0, yp.data(), M, K);
+    for (float v : yp) {
+        if (!std::isfinite(v) || v != 0.0f) {
+            std::printf("FAIL PTQ1_0 NaN scale quarantine: got=%f\n", v);
+            return 1;
+        }
+    }
+
+    std::vector<htp_arm_block_q2_asym> wa(M * (K / HTP_ARM_QK_Q2_0));
+    for (auto & blk : wa) {
+        std::memset(&blk, 0, sizeof(blk));
+        blk.d = 0x7c00u; // FP16 +Inf
+        blk.m = 0xfc00u; // FP16 -Inf
+    }
+    std::vector<float> ya(M * N, -1.0f);
+    htp_arm_i8mm_matmul_q2_asym(wa.data(), p1, ya.data(), M, K);
+    for (float v : ya) {
+        if (!std::isfinite(v) || v != 0.0f) {
+            std::printf("FAIL Q2_ASYM Inf scale quarantine: got=%f\n", v);
+            return 1;
+        }
+    }
+
+    std::printf("  PASS mJ arbiter (tiny->ARM %.3f vs %.3fmJ, dec->HVX %.3f vs %.3fmJ, pre->HMX %.2f vs %.2fmJ) + NaN/Inf quarantine\n",
+                d_tiny.est_arm_mj, d_tiny.est_htp_mj,
+                d_dec.est_htp_mj, d_dec.est_arm_mj,
+                d_pre.est_htp_mj, d_pre.est_arm_mj);
+    return 0;
+}
+
 int main() {
     int fails = 0;
     fails += suite_1_five_format_parity();
     fails += suite_2_adversarial_bounds();
     fails += suite_3_hybrid_roofline();
     fails += suite_4_benchmark();
+    fails += suite_5_mj_arbiter_and_safety();
     if (fails == 0) {
-        std::printf("ALL 4 ARMv8.7 I8MM TERNARY/2-BIT SUITES PASSED\n");
+        std::printf("ALL 5 ARMv8.7 I8MM TERNARY/2-BIT SUITES PASSED\n");
     } else {
         std::printf("FAILED: %d errors\n", fails);
     }

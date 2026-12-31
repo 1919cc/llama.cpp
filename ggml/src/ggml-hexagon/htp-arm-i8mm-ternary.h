@@ -49,6 +49,13 @@ static inline float htp_arm_fp16_to_fp32(uint16_t h) {
     return out;
 }
 
+static inline float htp_arm_fp16_to_fp32_safe(uint16_t h) {
+    if (((h >> 10) & 0x1Fu) == 31u) {
+        return 0.0f;
+    }
+    return htp_arm_fp16_to_fp32(h);
+}
+
 static inline uint16_t htp_arm_fp32_to_fp16(float f) {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
@@ -941,6 +948,7 @@ static inline void htp_arm_i8mm_matmul_ptq1_0(
     float *                      Y,
     size_t M, size_t K
 ) {
+    if (!W || !Y || M == 0 || panel.n_cols == 0 || K < HTP_ARM_QK_PTQ1_0) return;
 #if defined(__ARM_NEON)
     const size_t n_wb = K / HTP_ARM_QK_PTQ1_0;
     htp_arm_dispatch_tiled_gemm<4>(
@@ -948,7 +956,7 @@ static inline void htp_arm_i8mm_matmul_ptq1_0(
         [&](size_t r, size_t wb, int8x16_t * out, float * dw, float * mw) {
             const htp_arm_block_ptq1_0 & blk = W[r * n_wb + wb];
             htp_arm_neon_decode_ptq1_0(blk, out);
-            *dw = htp_arm_fp16_to_fp32(blk.d);
+            *dw = htp_arm_fp16_to_fp32_safe(blk.d);
             *mw = 0.0f;
         },
         Y
@@ -964,6 +972,7 @@ static inline void htp_arm_i8mm_matmul_tq1_0(
     float *                     Y,
     size_t M, size_t K
 ) {
+    if (!W || !Y || M == 0 || panel.n_cols == 0 || K < HTP_ARM_QK_K) return;
 #if defined(__ARM_NEON)
     const size_t n_wb = K / HTP_ARM_QK_K;
     htp_arm_dispatch_tiled_gemm<8>(
@@ -971,7 +980,7 @@ static inline void htp_arm_i8mm_matmul_tq1_0(
         [&](size_t r, size_t wb, int8x16_t * out, float * dw, float * mw) {
             const htp_arm_block_tq1_0 & blk = W[r * n_wb + wb];
             htp_arm_neon_decode_tq1_0(blk, out);
-            *dw = htp_arm_fp16_to_fp32(blk.d);
+            *dw = htp_arm_fp16_to_fp32_safe(blk.d);
             *mw = 0.0f;
         },
         Y
@@ -987,6 +996,7 @@ static inline void htp_arm_i8mm_matmul_tq2_0(
     float *                     Y,
     size_t M, size_t K
 ) {
+    if (!W || !Y || M == 0 || panel.n_cols == 0 || K < HTP_ARM_QK_K) return;
 #if defined(__ARM_NEON)
     const size_t n_wb = K / HTP_ARM_QK_K;
     htp_arm_dispatch_tiled_gemm<8>(
@@ -994,7 +1004,7 @@ static inline void htp_arm_i8mm_matmul_tq2_0(
         [&](size_t r, size_t wb, int8x16_t * out, float * dw, float * mw) {
             const htp_arm_block_tq2_0 & blk = W[r * n_wb + wb];
             htp_arm_neon_decode_tq2_0(blk, out);
-            *dw = htp_arm_fp16_to_fp32(blk.d);
+            *dw = htp_arm_fp16_to_fp32_safe(blk.d);
             *mw = 0.0f;
         },
         Y
@@ -1010,6 +1020,7 @@ static inline void htp_arm_i8mm_matmul_q2_0(
     float *                    Y,
     size_t M, size_t K
 ) {
+    if (!W || !Y || M == 0 || panel.n_cols == 0 || K < HTP_ARM_QK_Q2_0) return;
 #if defined(__ARM_NEON)
     const size_t n_wb = K / HTP_ARM_QK_Q2_0;
     htp_arm_dispatch_tiled_gemm<2>(
@@ -1017,7 +1028,7 @@ static inline void htp_arm_i8mm_matmul_q2_0(
         [&](size_t r, size_t wb, int8x16_t * out, float * dw, float * mw) {
             const htp_arm_block_q2_0 & blk = W[r * n_wb + wb];
             htp_arm_neon_decode_q2_raw(blk.qs, out, true);
-            *dw = htp_arm_fp16_to_fp32(blk.d);
+            *dw = htp_arm_fp16_to_fp32_safe(blk.d);
             *mw = 0.0f;
         },
         Y
@@ -1033,6 +1044,7 @@ static inline void htp_arm_i8mm_matmul_q2_asym(
     float *                       Y,
     size_t M, size_t K
 ) {
+    if (!W || !Y || M == 0 || panel.n_cols == 0 || K < HTP_ARM_QK_Q2_0) return;
 #if defined(__ARM_NEON)
     const size_t n_wb = K / HTP_ARM_QK_Q2_0;
     htp_arm_dispatch_tiled_gemm<2>(
@@ -1040,8 +1052,8 @@ static inline void htp_arm_i8mm_matmul_q2_asym(
         [&](size_t r, size_t wb, int8x16_t * out, float * dw, float * mw) {
             const htp_arm_block_q2_asym & blk = W[r * n_wb + wb];
             htp_arm_neon_decode_q2_raw(blk.qs, out, false);
-            *dw = htp_arm_fp16_to_fp32(blk.d);
-            *mw = htp_arm_fp16_to_fp32(blk.m);
+            *dw = htp_arm_fp16_to_fp32_safe(blk.d);
+            *mw = htp_arm_fp16_to_fp32_safe(blk.m);
         },
         Y
     );
@@ -1117,4 +1129,109 @@ static inline htp_arm_dispatch_decision htp_arm_select_hybrid_target(
         return { N >= 2u ? HTP_HYBRID_ARM_I8MM : HTP_HYBRID_ARM_DOTPROD, est_arm_us, est_htp_us, false };
     }
     return { use_hmx ? HTP_HYBRID_HTP_HMX : HTP_HYBRID_HTP_HVX, est_arm_us, est_htp_us, false };
+}
+
+// Energy-pareto (mJ/op) hybrid ARMv8.7 vs Hexagon HTP arbiter anchored to Orion 3.3 W / 2.2 W / 0.8 W power envelopes.
+struct htp_arm_power_profile {
+    double arm_active_w;     // active Oryon-3/2 multi-core + DDR power during ARM GEMM
+    double htp_hvx_active_w; // active Hexagon HVX + DDR power during memory-bound decode
+    double htp_hmx_active_w; // active Hexagon HMX + DDR power during compute-bound prefill
+    double fastrpc_wake_mj;  // host-to-CDSP wake + queue handoff energy per isolated op
+    double power_budget_w;   // sustained compute rail budget (e.g. 3.3 W screen-off, 2.2 W quiet, 0.8 W busy)
+};
+
+static inline htp_arm_power_profile htp_arm_power_sm8975_orion(double power_budget_w) {
+    // Anchored to SM8975 real-silicon measurements (ARM big-core burst ~6.2 W vs HVX capped ~2.1 W vs HMX ~3.8 W)
+    return { 6.2, 2.1, 3.8, 0.045, power_budget_w };
+}
+
+static inline htp_arm_power_profile htp_arm_power_sm8845(double power_budget_w) {
+    return { 5.4, 2.2, 3.6, 0.055, power_budget_w };
+}
+
+struct htp_arm_mj_dispatch_decision {
+    bool                  valid;
+    htp_arm_hybrid_target target;
+    double                est_arm_us;
+    double                est_htp_us;
+    double                est_arm_mj;
+    double                est_htp_mj;
+    double                est_arm_power_w;
+    double                est_htp_power_w;
+    bool                  forced_by_vmem_cap;
+    bool                  forced_by_power_budget;
+};
+
+static inline htp_arm_mj_dispatch_decision htp_arm_select_hybrid_target_mj(
+    const htp_arm_soc_profile &   soc,
+    const htp_arm_power_profile & pwr,
+    size_t M, size_t N, size_t K,
+    double bpw,
+    uint64_t active_cdsp_vmem_bytes,
+    bool weight_resident_on_htp,
+    bool has_ext_npu
+) {
+    htp_arm_mj_dispatch_decision d{};
+    if (M == 0 || N == 0 || K == 0 ||
+        !std::isfinite(bpw) || bpw <= 0.0 ||
+        !std::isfinite(soc.arm_ddr_gbps) || soc.arm_ddr_gbps <= 0.0 ||
+        !std::isfinite(soc.arm_i8mm_gops) || soc.arm_i8mm_gops <= 0.0 ||
+        !std::isfinite(soc.htp_ddr_gbps) || soc.htp_ddr_gbps <= 0.0 ||
+        !std::isfinite(soc.htp_hvx_gops) || soc.htp_hvx_gops <= 0.0 ||
+        !std::isfinite(soc.htp_hmx_gops) || soc.htp_hmx_gops <= 0.0 ||
+        !std::isfinite(pwr.arm_active_w) || pwr.arm_active_w <= 0.0 ||
+        !std::isfinite(pwr.htp_hvx_active_w) || pwr.htp_hvx_active_w <= 0.0 ||
+        !std::isfinite(pwr.htp_hmx_active_w) || pwr.htp_hmx_active_w <= 0.0 ||
+        !std::isfinite(pwr.fastrpc_wake_mj) || pwr.fastrpc_wake_mj < 0.0 ||
+        !std::isfinite(pwr.power_budget_w) || pwr.power_budget_w <= 0.0) {
+        d.valid = false;
+        return d;
+    }
+
+    const double weight_bytes = (double) M * (double) K * (bpw / 8.0);
+    const double ops          = 2.0 * (double) M * (double) N * (double) K;
+
+    const double arm_mem_us  = (weight_bytes / (soc.arm_ddr_gbps * 1e9)) * 1e6;
+    const double arm_cmp_us  = (ops / (soc.arm_i8mm_gops * 1e9)) * 1e6;
+    const double est_arm_us  = std::max(arm_mem_us, arm_cmp_us) + 1.5;
+
+    // Under tight Orion thermal budgets (< 1.5 W), prefer HVX over HMX for small/medium batches to avoid NSP rail spike
+    const bool use_hmx = (N >= 8u) && !(pwr.power_budget_w < 1.5 && N < 32u);
+    const double htp_mem_us = (weight_bytes / (soc.htp_ddr_gbps * 1e9)) * 1e6;
+    const double htp_cmp_us = (ops / ((use_hmx ? soc.htp_hmx_gops : soc.htp_hvx_gops) * 1e9)) * 1e6;
+    const double est_htp_us = std::max(htp_mem_us, htp_cmp_us) + soc.fastrpc_rtt_us;
+
+    const double htp_w      = use_hmx ? pwr.htp_hmx_active_w : pwr.htp_hvx_active_w;
+    const double est_arm_mj = pwr.arm_active_w * est_arm_us * 1e-3;
+    const double est_htp_mj = htp_w * est_htp_us * 1e-3 + pwr.fastrpc_wake_mj;
+
+    d.valid           = true;
+    d.est_arm_us      = est_arm_us;
+    d.est_htp_us      = est_htp_us;
+    d.est_arm_mj      = est_arm_mj;
+    d.est_htp_mj      = est_htp_mj;
+    d.est_arm_power_w = pwr.arm_active_w;
+    d.est_htp_power_w = htp_w;
+
+    const htp_arm_hybrid_target arm_tgt = (N >= 2u) ? HTP_HYBRID_ARM_I8MM : HTP_HYBRID_ARM_DOTPROD;
+    const htp_arm_hybrid_target htp_tgt = use_hmx ? HTP_HYBRID_HTP_HMX : HTP_HYBRID_HTP_HVX;
+
+    if (!has_ext_npu && !weight_resident_on_htp &&
+        active_cdsp_vmem_bytes + (uint64_t) weight_bytes > soc.cdsp_vmem_cap_b) {
+        d.target             = arm_tgt;
+        d.forced_by_vmem_cap = true;
+        return d;
+    }
+
+    // If ARM active power exceeds budget while HTP stays closer/within budget, enforce HTP unless tiny wake dominates
+    const bool arm_over_budget = (pwr.arm_active_w > pwr.power_budget_w);
+    const bool htp_lower_power = (htp_w < pwr.arm_active_w);
+    if (arm_over_budget && htp_lower_power && est_htp_mj <= est_arm_mj * 1.15) {
+        d.target                 = htp_tgt;
+        d.forced_by_power_budget = (est_arm_us < est_htp_us);
+        return d;
+    }
+
+    d.target = (est_arm_mj < est_htp_mj) ? arm_tgt : htp_tgt;
+    return d;
 }
