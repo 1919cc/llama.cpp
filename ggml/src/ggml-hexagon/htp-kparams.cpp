@@ -363,7 +363,7 @@ static bool htp_kparams_solve_flash_attn(
     const struct ggml_tensor * op,
     struct htp_fa_kernel_params * kparams
 ) {
-    if (opt_fa_select < 1) {
+    if (!sess || !op || !kparams || opt_fa_select < 1) {
         return false;
     }
 
@@ -381,12 +381,17 @@ static bool htp_kparams_solve_flash_attn(
     const struct ggml_tensor * sinks = op->src[4];
     const struct ggml_tensor * dst   = op;
 
+    if (!q || !k || !v) {
+        return false;
+    }
+
     if ((q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_F32) ||
         (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0) ||
         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0 && v->type != GGML_TYPE_Q4_0)) {
         return false;
     }
-    if (mask && mask->type != GGML_TYPE_F16) {
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] <= 0 || mask->ne[3] <= 0 ||
+                 mask->ne[2] > INT32_MAX || mask->ne[3] > INT32_MAX)) {
         return false;
     }
     if (sinks && sinks->type != GGML_TYPE_F32) {
@@ -398,17 +403,32 @@ static bool htp_kparams_solve_flash_attn(
 
     const uint32_t n_hvx     = htp_session_n_hvx(sess);
     const size_t   vtcm_size = htp_session_vtcm_size(sess);
+    if (n_hvx == 0 || vtcm_size == 0) {
+        return false;
+    }
 
-    const uint32_t neq0 = q->ne[0];
-    const uint32_t neq1 = q->ne[1];
-    const uint32_t neq2 = q->ne[2];
-    const uint32_t nek1 = k->ne[1];
-    const uint32_t nev0 = v->ne[0];
+    if (q->ne[0] <= 0 || q->ne[1] <= 0 || q->ne[2] <= 0 || q->ne[3] <= 0 ||
+        k->ne[0] <= 0 || k->ne[1] <= 0 || k->ne[2] <= 0 || k->ne[3] <= 0 ||
+        v->ne[0] <= 0 || v->ne[1] <= 0 || v->ne[2] <= 0 || v->ne[3] <= 0 ||
+        q->ne[0] > INT32_MAX || q->ne[1] > INT32_MAX || q->ne[2] > INT32_MAX || q->ne[3] > INT32_MAX ||
+        k->ne[0] > INT32_MAX || k->ne[1] > INT32_MAX || k->ne[2] > INT32_MAX || k->ne[3] > INT32_MAX ||
+        v->ne[0] > INT32_MAX || v->ne[1] > INT32_MAX || v->ne[2] > INT32_MAX || v->ne[3] > INT32_MAX ||
+        (q->ne[2] % k->ne[2]) != 0 || (q->ne[3] % k->ne[3]) != 0 ||
+        (q->ne[2] % v->ne[2]) != 0 || (q->ne[3] % v->ne[3]) != 0 ||
+        (uint64_t) q->ne[2] * (uint64_t) q->ne[1] > UINT32_MAX) {
+        return false;
+    }
+
+    const uint32_t neq0 = (uint32_t) q->ne[0];
+    const uint32_t neq1 = (uint32_t) q->ne[1];
+    const uint32_t neq2 = (uint32_t) q->ne[2];
+    const uint32_t nek1 = (uint32_t) k->ne[1];
+    const uint32_t nev0 = (uint32_t) v->ne[0];
 
     const uint32_t DK = neq0;
     const uint32_t DV = nev0;
 
-    const uint32_t n_kv_heads = k->ne[2];
+    const uint32_t n_kv_heads = (uint32_t) k->ne[2];
     const uint32_t G          = neq2 / n_kv_heads;
 
     float scale         = 1.0f;
@@ -417,6 +437,9 @@ static bool htp_kparams_solve_flash_attn(
     memcpy(&scale,         &op->op_params[0], sizeof(float));
     memcpy(&max_bias,      &op->op_params[1], sizeof(float));
     memcpy(&logit_softcap, &op->op_params[2], sizeof(float));
+    if (!std::isfinite(scale) || !std::isfinite(max_bias) || !std::isfinite(logit_softcap)) {
+        return false;
+    }
 
     if (logit_softcap != 0.0f) {
         scale /= logit_softcap;
@@ -470,8 +493,8 @@ static bool htp_kparams_solve_flash_attn(
         lp.has_sinks      = (sinks != nullptr);
 
         if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
-            (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
-            const uint32_t n_kv_blocks = (nek1 + lp.Bc - 1) / lp.Bc;
+            lp.Bc > 0 && ((uint64_t) nek1 + lp.Bc - 1u) / lp.Bc <= FA_MAX_KV_BLOCKS) {
+            const uint32_t n_kv_blocks = (uint32_t) (((uint64_t) nek1 + lp.Bc - 1u) / lp.Bc);
             kparams->kernel_type = lp.kernel_type;
             if (logit_softcap == 0.0f) {
                 kparams->scale         = scale * (float) M_LOG2E;
@@ -505,10 +528,11 @@ static bool htp_kparams_solve_flash_attn(
         }
     }
 
-    const uint32_t n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
-    if (n_kv_blocks > FA_MAX_KV_BLOCKS || n_head > 512) {
+    const uint64_t n_kv_blocks_u64 = ((uint64_t) nek1 + 63u) / 64u;
+    if (n_kv_blocks_u64 > FA_MAX_KV_BLOCKS || n_head > 512) {
         return false;
     }
+    const uint32_t n_kv_blocks = (uint32_t) n_kv_blocks_u64;
 
     kparams->kernel_type = HTP_FA_KERNEL_HVX;
     kparams->Br          = 1;
@@ -555,7 +579,7 @@ static bool htp_kparams_solve_gated_delta_net(
     const struct ggml_tensor * dst_cache,
     struct htp_gdn_kernel_params * kparams
 ) {
-    if (opt_gdn_select < 1) {
+    if (!sess || !op || !kparams || opt_gdn_select < 1) {
         return false;
     }
 
@@ -567,6 +591,12 @@ static bool htp_kparams_solve_gated_delta_net(
     const struct ggml_tensor * g     = op->src[3];
     const struct ggml_tensor * beta  = op->src[4];
     const struct ggml_tensor * state = op->src[5];
+    if (!q || !k || !v || !g || !beta || !state) {
+        return false;
+    }
+    if (htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
+        return false;
+    }
     const bool has_ids = op->src[6] != nullptr && op->src[7] == nullptr &&
                          (op->src[6]->type == GGML_TYPE_I32 || op->src[6]->type == GGML_TYPE_I64);
     const struct ggml_tensor * ids     = has_ids ? op->src[6] : nullptr;
@@ -605,7 +635,10 @@ static bool htp_kparams_solve_gated_delta_net(
     const int64_t n_seqs   = v->ne[3];
     const int64_t K        = ggml_get_op_params_i32(op, 0);
 
-    if (S_k <= 0 || S_k > 128 || S_v <= 0 || S_v > 128 || H <= 0 || n_tokens <= 0 || n_seqs <= 0) {
+    if (S_k <= 0 || S_k > 128 || S_v <= 0 || S_v > 128 || H <= 0 || n_tokens <= 0 || n_seqs <= 0 ||
+        K <= 0 || K > INT32_MAX || H > INT32_MAX || n_tokens > INT32_MAX || n_seqs > INT32_MAX ||
+        (uint64_t) H * (uint64_t) n_seqs > INT32_MAX ||
+        (uint64_t) S_k * (uint64_t) S_v * (uint64_t) H * (uint64_t) n_seqs > UINT32_MAX) {
         return false;
     }
     if (k->ne[0] != S_k || q->ne[1] <= 0 || k->ne[1] <= 0 ||
@@ -1216,17 +1249,31 @@ static bool htp_kparams_solve_matmul_impl(
     uint32_t norm_len = 0,
     size_t gate_elem_size = 0
 ) {
+    if (!sess || !src0 || !src1 || !dst || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
-    const int ne00 = src0->ne[0];
-    const int ne01 = src0->ne[1];
-    const int ne02 = src0->ne[2];
-    const int ne03 = src0->ne[3];
+    if (htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
+        return false;
+    }
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+        src1->ne[0] <= 0 || src1->ne[1] <= 0 || src1->ne[2] <= 0 || src1->ne[3] <= 0 ||
+        src0->ne[0] > INT32_MAX || src0->ne[1] > INT32_MAX || src0->ne[2] > INT32_MAX || src0->ne[3] > INT32_MAX ||
+        src1->ne[0] > INT32_MAX || src1->ne[1] > INT32_MAX || src1->ne[2] > INT32_MAX || src1->ne[3] > INT32_MAX ||
+        (uint64_t) src1->ne[2] * (uint64_t) src1->ne[1] > INT32_MAX) {
+        return false;
+    }
 
-    const int ne10 = src1->ne[0];
-    const int ne11 = src1->ne[1];
-    const int ne12 = src1->ne[2];
-    const int ne13 = src1->ne[3];
+    const int ne00 = (int) src0->ne[0];
+    const int ne01 = (int) src0->ne[1];
+    const int ne02 = (int) src0->ne[2];
+    const int ne03 = (int) src0->ne[3];
+
+    const int ne10 = (int) src1->ne[0];
+    const int ne11 = (int) src1->ne[1];
+    const int ne12 = (int) src1->ne[2];
+    const int ne13 = (int) src1->ne[3];
 
     const bool is_tiled     = ggml_hexagon_tensor_will_tile(src0);
     const int  wtype        = is_tiled ? htp_tiled_type(src0->type) : src0->type;
@@ -2438,12 +2485,19 @@ static bool htp_kparams_solve_rope(
     const struct ggml_tensor * op,
     struct htp_rope_kernel_params * kparams
 ) {
+    if (!sess || !op || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * src2 = op->src[2];
     const struct ggml_tensor * dst  = op;
+
+    if (!src0 || !src1 || htp_session_n_hvx(sess) == 0 || htp_session_vtcm_size(sess) == 0) {
+        return false;
+    }
 
     if (!ggml_rope_get_truncate(op)) {
         return false;
@@ -2457,14 +2511,17 @@ static bool htp_kparams_solve_rope(
     if ((!is_f32 && !is_f16) || src1->type != GGML_TYPE_I32) {
         return false;
     }
-    if (src0->ne[0] <= 0) {
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
+        src0->ne[0] > INT32_MAX || src0->ne[1] > INT32_MAX || src0->ne[2] > INT32_MAX ||
+        (uint64_t) dst->ne[2] * (uint64_t) dst->ne[1] > UINT32_MAX) {
         return false;
     }
 
-    const uint32_t src0_nrows = ggml_nrows(src0);
-    if (src0_nrows == 0) {
+    const int64_t src0_nrows_i64 = ggml_nrows(src0);
+    if (src0_nrows_i64 <= 0 || src0_nrows_i64 > UINT32_MAX) {
         return false;
     }
+    const uint32_t src0_nrows = (uint32_t) src0_nrows_i64;
 
     const int32_t * op_params = &op->op_params[0];
     const int n_dims = op_params[1];
@@ -2480,7 +2537,7 @@ static bool htp_kparams_solve_rope(
 
     float freq_base;
     memcpy(&freq_base, op_params + 5, sizeof(float));
-    if (freq_base < 0.0f) {
+    if (!std::isfinite(freq_base) || freq_base < 0.0f || (n_dims > 0 && freq_base == 0.0f)) {
         return false;
     }
 
@@ -2540,14 +2597,21 @@ static bool htp_kparams_solve_rope(
     kparams->theta_scale    = (n_dims > 0) ? std::pow(freq_base, -2.0f / n_dims) : 0.0f;
     kparams->theta_scale_32 = (n_dims > 0) ? std::pow(freq_base, -64.0f / n_dims) : 0.0f;
     {
-        const float inv_2log_fb = 1.0f / (2.0f * std::log(freq_base));
-        const float start       = std::floor(n_dims * std::log(n_ctx_orig / (beta_fast * 2.0f * (float) M_PI)) * inv_2log_fb);
-        const float end         = std::ceil(n_dims * std::log(n_ctx_orig / (beta_slow * 2.0f * (float) M_PI)) * inv_2log_fb);
-        kparams->corr_dims[0]   = std::max(0.0f, start);
-        kparams->corr_dims[1]   = std::min((float) (n_dims - 1), end);
+        // guard log(freq_base) == 0 and non-positive YaRN params to avoid NaN/Inf in corr_dims
+        const float log_fb = (freq_base > 0.0f) ? std::log(freq_base) : 0.0f;
+        if (n_dims > 0 && log_fb != 0.0f && n_ctx_orig > 0 && beta_fast > 0.0f && beta_slow > 0.0f) {
+            const float inv_2log_fb = 1.0f / (2.0f * log_fb);
+            const float start       = std::floor(n_dims * std::log(n_ctx_orig / (beta_fast * 2.0f * (float) M_PI)) * inv_2log_fb);
+            const float end         = std::ceil(n_dims * std::log(n_ctx_orig / (beta_slow * 2.0f * (float) M_PI)) * inv_2log_fb);
+            kparams->corr_dims[0]   = std::max(0.0f, start);
+            kparams->corr_dims[1]   = std::min((float) (n_dims - 1), end);
+        } else {
+            kparams->corr_dims[0]   = 0.0f;
+            kparams->corr_dims[1]   = 0.0f;
+        }
     }
-    kparams->div_ne2_ne1 = init_fastdiv_values(dst->ne[2] * dst->ne[1]);
-    kparams->div_ne1     = init_fastdiv_values(dst->ne[1]);
+    kparams->div_ne2_ne1 = init_fastdiv_values((uint32_t) (dst->ne[2] * dst->ne[1]));
+    kparams->div_ne1     = init_fastdiv_values((uint32_t) dst->ne[1]);
 
     return true;
 }
@@ -2557,14 +2621,29 @@ static bool htp_kparams_solve_sum_rows(
     const struct ggml_tensor * op,
     struct htp_sum_rows_kernel_params * kparams
 ) {
+    if (!sess || !op || !kparams) {
+        return false;
+    }
     memset(kparams, 0, sizeof(*kparams));
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * dst  = op;
+    if (!src0) {
+        return false;
+    }
 
-    const uint32_t ne00         = src0->ne[0];
-    const uint32_t src0_nrows   = ggml_nrows(src0);
-    const uint32_t max_hvx_sess = htp_session_n_hvx(sess);
+    const int64_t ne00_i64       = src0->ne[0];
+    const int64_t src0_nrows_i64 = ggml_nrows(src0);
+    const uint32_t max_hvx_sess  = htp_session_n_hvx(sess);
+    if (ne00_i64 <= 0 || ne00_i64 > INT32_MAX || src0_nrows_i64 <= 0 || src0_nrows_i64 > UINT32_MAX ||
+        src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[1] > INT32_MAX || src0->ne[2] > INT32_MAX ||
+        (uint64_t) src0->ne[1] * (uint64_t) src0->ne[2] > UINT32_MAX ||
+        max_hvx_sess == 0 || htp_session_vtcm_size(sess) == 0) {
+        return false;
+    }
+
+    const uint32_t ne00       = (uint32_t) ne00_i64;
+    const uint32_t src0_nrows = (uint32_t) src0_nrows_i64;
 
     if (op->op == GGML_OP_SUM_ROWS) {
         if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) ||
