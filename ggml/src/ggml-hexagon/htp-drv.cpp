@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -156,12 +158,18 @@ HTPDRV_API int fastrpc_mmap(int domain, int fd, void * addr, int offset, size_t 
     if (!fastrpc_mmap_pfn) {
         return AEE_EUNSUPPORTEDAPI;
     }
+    if (fd < 0 || length == 0) {
+        return AEE_EBADPARM;
+    }
     return fastrpc_mmap_pfn(domain, fd, addr, offset, length, flags);
 }
 
 HTPDRV_API int fastrpc_munmap(int domain, int fd, void * addr, size_t length) {
     if (!fastrpc_munmap_pfn) {
         return AEE_EUNSUPPORTEDAPI;
+    }
+    if (fd < 0 || length == 0) {
+        return AEE_EBADPARM;
     }
     return fastrpc_munmap_pfn(domain, fd, addr, length);
 }
@@ -177,6 +185,9 @@ AEEResult dspqueue_create(int                 domain,
     if (!dspqueue_create_pfn) {
         return AEE_EUNSUPPORTEDAPI;
     }
+    if (!queue) {
+        return AEE_EBADPARM;
+    }
     return dspqueue_create_pfn(domain, flags, req_queue_size, resp_queue_size, packet_callback, error_callback,
                                callback_context, queue);
 }
@@ -185,12 +196,18 @@ AEEResult dspqueue_close(dspqueue_t queue) {
     if (!dspqueue_close_pfn) {
         return AEE_EUNSUPPORTEDAPI;
     }
+    if (!queue) {
+        return AEE_EBADPARM;
+    }
     return dspqueue_close_pfn(queue);
 }
 
 AEEResult dspqueue_export(dspqueue_t queue, uint64_t * queue_id) {
     if (!dspqueue_export_pfn) {
         return AEE_EUNSUPPORTEDAPI;
+    }
+    if (!queue || !queue_id) {
+        return AEE_EBADPARM;
     }
     return dspqueue_export_pfn(queue, queue_id);
 }
@@ -204,6 +221,9 @@ AEEResult dspqueue_write(dspqueue_t               queue,
                          uint32_t                 timeout_us) {
     if (!dspqueue_write_pfn) {
         return AEE_EUNSUPPORTEDAPI;
+    }
+    if (!queue) {
+        return AEE_EBADPARM;
     }
     return dspqueue_write_pfn(queue, flags, num_buffers, buffers, message_length, message, timeout_us);
 }
@@ -221,6 +241,9 @@ AEEResult dspqueue_read(dspqueue_t               queue,
                         uint32_t *               message_length,
                         uint8_t *                message,
                         uint32_t                 timeout_us) {
+    if (!queue) {
+        return AEE_EBADPARM;
+    }
     if (timeout_us == 0 && dspqueue_read_noblock_pfn != nullptr) {
         return dspqueue_read_noblock_pfn(queue, flags, max_buffers, num_buffers, buffers, max_message_length,
                                          message_length, message);
@@ -235,6 +258,9 @@ AEEResult dspqueue_read(dspqueue_t               queue,
 HTPDRV_API int remote_handle64_open(const char * name, remote_handle64 * ph) {
     if (!remote_handle64_open_pfn) {
         return AEE_EUNSUPPORTEDAPI;
+    }
+    if (!name || !ph) {
+        return AEE_EBADPARM;
     }
     return remote_handle64_open_pfn(name, ph);
 }
@@ -394,9 +420,34 @@ static std::string get_driver_path() {
 
 using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;
 
+static void htpdrv_reset_pfns() {
+    rpcmem_alloc_pfn           = nullptr;
+    rpcmem_alloc2_pfn          = nullptr;
+    rpcmem_free_pfn            = nullptr;
+    rpcmem_to_fd_pfn           = nullptr;
+    fastrpc_mmap_pfn           = nullptr;
+    fastrpc_munmap_pfn         = nullptr;
+    dspqueue_create_pfn        = nullptr;
+    dspqueue_close_pfn         = nullptr;
+    dspqueue_export_pfn        = nullptr;
+    dspqueue_write_pfn         = nullptr;
+    dspqueue_read_pfn          = nullptr;
+    dspqueue_read_noblock_pfn  = nullptr;
+    remote_handle64_open_pfn   = nullptr;
+    remote_handle64_invoke_pfn = nullptr;
+    remote_handle64_close_pfn  = nullptr;
+    remote_handle_control_pfn  = nullptr;
+    remote_handle64_control_pfn = nullptr;
+    remote_session_control_pfn = nullptr;
+    remote_system_request_pfn  = nullptr;
+}
+
 int htpdrv_init() {
+    static std::mutex    init_mtx;
     static dl_handle_ptr lib_cdsp_rpc_handle = nullptr;
-    static bool initialized = false;
+    static bool          initialized         = false;
+
+    std::lock_guard<std::mutex> lock(init_mtx);
 #ifdef _WIN32
     std::string drv_path = get_driver_path() + "\\" + "libcdsprpc.dll";
 #else
@@ -420,6 +471,7 @@ int htpdrv_init() {
         pfn = (type) dl_get_sym(drv, #symbol);                              \
         if (!ignore && nullptr == pfn) {                                    \
             GGML_LOG_ERROR("ggml-hex: failed to dlsym %s\n", #symbol);      \
+            htpdrv_reset_pfns();                                            \
             return AEE_EUNABLETOLOAD;                                       \
         }                                                                   \
     } while (0)
@@ -464,6 +516,9 @@ domain * htpdrv_get_domain(int domain_id) {
 }
 
 int htpdrv_get_arch(int domain, int * arch) {
+    if (!arch) {
+        return AEE_EBADPARM;
+    }
     if (!remote_handle_control_pfn) {
         GGML_LOG_ERROR("ggml-hex: remote_handle_control is not supported on this device\n");
         return AEE_EUNSUPPORTEDAPI;
@@ -624,11 +679,15 @@ int htpdrv_set_dsp_search_path(int domain_id, const std::string & path, const ch
         clean_path.pop_back();
     }
 
+    if (clean_path.size() >= (size_t) UINT32_MAX) {
+        return AEE_EBADPARM;
+    }
+
     fastrpc_manage_dsp_lib_path p {};
     p.effec_domain_id = domain_id;
     p.type            = FASTRPC_SET_PATH;
     p.path            = const_cast<char *>(clean_path.c_str());
-    p.pathlen         = clean_path.size() + 1;
+    p.pathlen         = (uint32_t) (clean_path.size() + 1);
 
     int err = remote_session_control(FASTRPC_MANAGE_DSP_LIBRARY_PATH, (void *) &p, sizeof(p));
     if (err != AEE_SUCCESS && domain_id != -1) {
