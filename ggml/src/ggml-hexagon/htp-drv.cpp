@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <climits>
 #include <filesystem>
 #include <set>
 #include <sstream>
@@ -116,31 +117,52 @@ remote_system_request_pfn_t   remote_system_request_pfn   = nullptr;
 //
 
 void * rpcmem_alloc(int heapid, uint32_t flags, int size) {
+    if (!rpcmem_alloc_pfn || size <= 0) {
+        return nullptr;
+    }
     return rpcmem_alloc_pfn(heapid, flags, size);
 }
 
 void * rpcmem_alloc2(int heapid, uint32_t flags, size_t size) {
+    if (size == 0) {
+        return nullptr;
+    }
     if (rpcmem_alloc2_pfn) {
         return rpcmem_alloc2_pfn(heapid, flags, size);
-    } else {
-        GGML_LOG_INFO("ggml-hex: rpcmem_alloc2 not found, falling back to rpcmem_alloc\n");
-        return rpcmem_alloc_pfn(heapid, flags, size);
     }
+    if (!rpcmem_alloc_pfn || size > (size_t) INT_MAX) {
+        GGML_LOG_ERROR("ggml-hex: rpcmem_alloc2 unavailable and size %zu exceeds int32 fallback\n", size);
+        return nullptr;
+    }
+    GGML_LOG_INFO("ggml-hex: rpcmem_alloc2 not found, falling back to rpcmem_alloc\n");
+    return rpcmem_alloc_pfn(heapid, flags, (int) size);
 }
 
 void rpcmem_free(void * po) {
-    return rpcmem_free_pfn(po);
+    if (!rpcmem_free_pfn || !po) {
+        return;
+    }
+    rpcmem_free_pfn(po);
 }
 
 int rpcmem_to_fd(void * po) {
+    if (!rpcmem_to_fd_pfn || !po) {
+        return -1;
+    }
     return rpcmem_to_fd_pfn(po);
 }
 
 HTPDRV_API int fastrpc_mmap(int domain, int fd, void * addr, int offset, size_t length, enum fastrpc_map_flags flags) {
+    if (!fastrpc_mmap_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return fastrpc_mmap_pfn(domain, fd, addr, offset, length, flags);
 }
 
 HTPDRV_API int fastrpc_munmap(int domain, int fd, void * addr, size_t length) {
+    if (!fastrpc_munmap_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return fastrpc_munmap_pfn(domain, fd, addr, length);
 }
 
@@ -152,15 +174,24 @@ AEEResult dspqueue_create(int                 domain,
                           dspqueue_callback_t error_callback,
                           void *              callback_context,
                           dspqueue_t *        queue) {
+    if (!dspqueue_create_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return dspqueue_create_pfn(domain, flags, req_queue_size, resp_queue_size, packet_callback, error_callback,
                                callback_context, queue);
 }
 
 AEEResult dspqueue_close(dspqueue_t queue) {
+    if (!dspqueue_close_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return dspqueue_close_pfn(queue);
 }
 
 AEEResult dspqueue_export(dspqueue_t queue, uint64_t * queue_id) {
+    if (!dspqueue_export_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return dspqueue_export_pfn(queue, queue_id);
 }
 
@@ -171,6 +202,9 @@ AEEResult dspqueue_write(dspqueue_t               queue,
                          uint32_t                 message_length,
                          const uint8_t *          message,
                          uint32_t                 timeout_us) {
+    if (!dspqueue_write_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return dspqueue_write_pfn(queue, flags, num_buffers, buffers, message_length, message, timeout_us);
 }
 
@@ -191,31 +225,52 @@ AEEResult dspqueue_read(dspqueue_t               queue,
         return dspqueue_read_noblock_pfn(queue, flags, max_buffers, num_buffers, buffers, max_message_length,
                                          message_length, message);
     }
+    if (!dspqueue_read_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return dspqueue_read_pfn(queue, flags, max_buffers, num_buffers, buffers, max_message_length, message_length,
                              message, timeout_us);
 }
 
 HTPDRV_API int remote_handle64_open(const char * name, remote_handle64 * ph) {
+    if (!remote_handle64_open_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return remote_handle64_open_pfn(name, ph);
 }
 
 HTPDRV_API int remote_handle64_invoke(remote_handle64 h, uint32_t dwScalars, remote_arg * pra) {
+    if (!remote_handle64_invoke_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return remote_handle64_invoke_pfn(h, dwScalars, pra);
 }
 
 HTPDRV_API int remote_handle64_close(remote_handle64 h) {
+    if (!remote_handle64_close_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return remote_handle64_close_pfn(h);
 }
 
 HTPDRV_API int remote_handle_control(uint32_t req, void * data, uint32_t datalen) {
+    if (!remote_handle_control_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return remote_handle_control_pfn(req, data, datalen);
 }
 
 HTPDRV_API int remote_handle64_control(remote_handle64 h, uint32_t req, void * data, uint32_t datalen) {
+    if (!remote_handle64_control_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return remote_handle64_control_pfn(h, req, data, datalen);
 }
 
 HTPDRV_API int remote_session_control(uint32_t req, void * data, uint32_t datalen) {
+    if (!remote_session_control_pfn) {
+        return AEE_EUNSUPPORTEDAPI;
+    }
     return remote_session_control_pfn(req, data, datalen);
 }
 

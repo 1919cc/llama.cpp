@@ -2222,7 +2222,8 @@ static void ggml_hex_sync_host_uclamp(ggml_hexagon_session * sess, bool waiting_
 }
 
 void ggml_hexagon_session::flush_pending(bool all) {
-    const bool release_uclamp_on_wait = (!this->mem_bound && (this->ema_prefill_us == 0 || this->ema_prefill_us >= 10000));
+    // Release host uclamp boost during prefill DSP waits >= 2 ms to save CPU rail power
+    const bool release_uclamp_on_wait = (!this->mem_bound && (this->ema_prefill_us == 0 || this->ema_prefill_us >= 2000));
     ggml_hex_sync_host_uclamp(this, release_uclamp_on_wait);
     for (auto & sub : this->mdev.sessions) {
         sub->flush_pending(all);
@@ -2255,9 +2256,9 @@ void ggml_hexagon_session::flush_pending(bool all) {
                 const bool do_pred_poll = (size_match && pred_us > 1500 && pred_us < 15000);
                 int64_t poll_end_us = 0;
                 if (do_pred_poll) {
-                    uint64_t margin_us = pred_us / 32;
-                    if (margin_us < 200) margin_us = 200;
-                    if (margin_us > 400) margin_us = 400;
+                    uint64_t margin_us = pred_us / 64;
+                    if (margin_us < 100) margin_us = 100;
+                    if (margin_us > 250) margin_us = 250;
                     const uint64_t sleep_us = pred_us - margin_us;
 #ifndef _WIN32
                     struct timespec req_ts;
@@ -2267,7 +2268,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
 #else
                     std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
 #endif
-                    poll_end_us = ggml_time_us() + (int64_t) (margin_us + 400);
+                    poll_end_us = ggml_time_us() + (int64_t) (margin_us + 150);
                 }
                 for (;;) {
                     const uint32_t timeo = (do_pred_poll && ggml_time_us() < poll_end_us) ? 0 : DSPQUEUE_TIMEOUT;
@@ -2994,16 +2995,40 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
 void ggml_hexagon_session::release() noexcept(true) {
     GGML_LOG_INFO("ggml-hex: releasing session: %s\n", this->name.c_str());
 
+#if defined(__linux__) && defined(SYS_sched_setattr)
+    if (this->host_uclamp_val > 0) {
+        this->host_uclamp_val = 0;
+        ggml_hex_apply_host_uclamp(0);
+    }
+#endif
+
     this->mdev.sessions.clear();
 
     int err;
 
+    if (this->valid_handle) {
+        if (opt_etm) {
+            err = htp_iface_etm(this->handle, 0);
+            if (err != 0) {
+                GGML_LOG_ERROR("ggml-hex: warn : failed to disable ETM tracing: 0x%08x\n", (unsigned) err);
+            }
+        }
+        if (opt_profile) {
+            htp_iface_pmu_conf pmu_conf{};
+            err = htp_iface_profiler(this->handle, 0, &pmu_conf);
+            if (err != 0) {
+                GGML_LOG_ERROR("ggml-hex: warn : failed to disable profiling: 0x%08x\n", (unsigned) err);
+            }
+        }
+    }
+
     if (this->valid_iface) {
-        // Stop dspqueue/opbatch processing
+        // Stop dspqueue/opbatch processing without aborting during destructor/exception cleanup
         err = htp_iface_stop(this->handle);
         if (err != 0) {
-            GGML_ABORT("ggml-hex: htp_iface_stop failed: 0x%08x\n", (unsigned) err);
+            GGML_LOG_ERROR("ggml-hex: htp_iface_stop failed during release: 0x%08x\n", (unsigned) err);
         }
+        this->valid_iface = false;
     }
 
     for (auto & it : this->cpy_fence_slots) {
@@ -3028,30 +3053,17 @@ void ggml_hexagon_session::release() noexcept(true) {
         release_buffer(this->cloned_buffers.begin()->second.get());
     }
 
-    if (opt_etm) {
-        err = htp_iface_etm(this->handle, 0);
-        if (err != 0) {
-            GGML_LOG_ERROR("ggml-hex: warn : failed to disable ETM tracing: 0x%08x\n", (unsigned) err);
-        }
-    }
-
-    if (opt_profile) {
-        htp_iface_pmu_conf pmu_conf{};
-        err = htp_iface_profiler(this->handle, 0, &pmu_conf);
-        if (err != 0) {
-            GGML_LOG_ERROR("ggml-hex: warn : failed to disable profiling: 0x%08x\n", (unsigned) err);
-        }
-    }
-
     if (this->valid_queue) {
         err = dspqueue_close(queue);
         if (err != 0) {
-            GGML_ABORT("ggml-hex: dspqueue_close failed: 0x%08x\n", (unsigned) err);
+            GGML_LOG_ERROR("ggml-hex: dspqueue_close failed during release: 0x%08x\n", (unsigned) err);
         }
+        this->valid_queue = false;
     }
 
     if (this->valid_handle) {
         htp_iface_close(this->handle);
+        this->valid_handle = false;
     }
 }
 
