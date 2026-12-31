@@ -3869,6 +3869,74 @@ static inline void hvx_vec_gelu_pair_f16_f32(HVX_Vector u_lo,
     DEFINE_UNARY_SCALE_BIAS_F32_FN(NAME, VEC_ATTR, VEC_FN)                                                             \
     DEFINE_UNARY_SCALE_BIAS_F16_FN(NAME, PAIR_F16_FN)
 
+static inline HVX_Vector hvx_unary_splat_nosink_f32(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    __asm__("" : "+r"(u));
+    return Q6_V_vsplat_R((int32_t) u);
+}
+
+// Single-loop FP32 scale+bias kernel for complex ops (exp, gelu_erf, softplus): avoids
+// per-vector noinline call overhead and caller-save spills of 4 hoisted constant vectors.
+#define DEFINE_UNARY_SCALE_BIAS_F32_LOOP_FN(NAME, VEC_FN)                                                              \
+    static __attribute__((noinline)) void unary_##NAME##_scale_bias_f32_loop(                                          \
+        HVX_Vector * restrict vdst,                                                                                    \
+        const HVX_Vector * restrict vsrc,                                                                              \
+        uint32_t nvec,                                                                                                 \
+        uint32_t nloe,                                                                                                 \
+        float in_s,                                                                                                    \
+        float in_b,                                                                                                    \
+        float out_s,                                                                                                   \
+        float out_b                                                                                                    \
+    ) {                                                                                                                \
+        _Pragma("clang loop pipeline(disable) unroll(disable)")                                                        \
+        for (uint32_t i = 0; i < nvec; i++) {                                                                          \
+            HVX_Vector u = hvx_vec_add_f32_f32(                                                                        \
+                hvx_vec_mul_f32_f32(vsrc[i], hvx_unary_splat_nosink_f32(in_s)),                                        \
+                hvx_unary_splat_nosink_f32(in_b));                                                                     \
+            HVX_Vector y = VEC_FN(u);                                                                                  \
+            vdst[i] = hvx_vec_add_f32_f32(                                                                             \
+                hvx_vec_mul_f32_f32(y, hvx_unary_splat_nosink_f32(out_s)),                                             \
+                hvx_unary_splat_nosink_f32(out_b));                                                                    \
+        }                                                                                                              \
+        if (nloe) {                                                                                                    \
+            HVX_Vector u = hvx_vec_add_f32_f32(                                                                        \
+                hvx_vec_mul_f32_f32(vsrc[nvec], hvx_unary_splat_nosink_f32(in_s)),                                     \
+                hvx_unary_splat_nosink_f32(in_b));                                                                     \
+            HVX_Vector y = VEC_FN(u);                                                                                  \
+            HVX_Vector out = hvx_vec_add_f32_f32(                                                                      \
+                hvx_vec_mul_f32_f32(y, hvx_unary_splat_nosink_f32(out_s)),                                             \
+                hvx_unary_splat_nosink_f32(out_b));                                                                    \
+            hvx_vec_store_a(&vdst[nvec], nloe * sizeof(float), out);                                                   \
+        }                                                                                                              \
+    }                                                                                                                  \
+    static void NAME##_scale_bias_f32(const void * restrict src,                                                       \
+                                      void * restrict dst,                                                             \
+                                      const uint32_t num_rows,                                                         \
+                                      const uint32_t ne0,                                                              \
+                                      const struct htp_unary_context * uctx) {                                         \
+        const struct htp_unary_kernel_params * kp = uctx->kparams;                                                     \
+        const size_t src0_row_size_aligned = uctx->src0_row_size_aligned;                                              \
+        const size_t dst_row_size_aligned  = uctx->dst_row_size_aligned;                                               \
+        const float in_s  = kp->in_scale;                                                                              \
+        const float in_b  = kp->in_bias;                                                                               \
+        const float out_s = kp->out_scale;                                                                             \
+        const float out_b = kp->out_bias;                                                                              \
+        const uint32_t nvec = ne0 / VLEN_FP32;                                                                         \
+        const uint32_t nloe = ne0 % VLEN_FP32;                                                                         \
+        if (nloe == 0) {                                                                                               \
+            unary_##NAME##_scale_bias_f32_loop((HVX_Vector *) dst, (const HVX_Vector *) src, num_rows * nvec, 0,       \
+                                               in_s, in_b, out_s, out_b);                                              \
+            return;                                                                                                    \
+        }                                                                                                              \
+        for (uint32_t ir = 0; ir < num_rows; ir++) {                                                                   \
+            const HVX_Vector * restrict vsrc =                                                                         \
+                    (const HVX_Vector *) ((const uint8_t *) src + ir * src0_row_size_aligned);                         \
+            HVX_Vector * restrict       vdst = (HVX_Vector *) ((uint8_t *) dst + ir * dst_row_size_aligned);           \
+            unary_##NAME##_scale_bias_f32_loop(vdst, vsrc, nvec, nloe, in_s, in_b, out_s, out_b);                      \
+        }                                                                                                              \
+    }
+
 #define DEFINE_UNARY_SCALE_BIAS_FNS(NAME, F32_ATTR, F16_HELPER_ATTR, VEC_FN)                                           \
     static inline void hvx_vec_##NAME##_pair_f32(HVX_Vector u_lo,                                                      \
                                                  HVX_Vector u_hi,                                                      \
@@ -3877,7 +3945,8 @@ static inline void hvx_vec_gelu_pair_f16_f32(HVX_Vector u_lo,
         *y_lo = VEC_FN(u_lo);                                                                                          \
         *y_hi = VEC_FN(u_hi);                                                                                          \
     }                                                                                                                  \
-    DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, F32_ATTR, VEC_FN, hvx_vec_##NAME##_pair_f32)
+    DEFINE_UNARY_SCALE_BIAS_F32_LOOP_FN(NAME, VEC_FN)                                                                  \
+    DEFINE_UNARY_SCALE_BIAS_F16_FN(NAME, hvx_vec_##NAME##_pair_f32)
 
 DEFINE_UNARY_SCALE_BIAS_FNS(exp,              __attribute__((noinline)), inline, hvx_vec_exp_clamped_f32)
 DEFINE_UNARY_SCALE_BIAS_FNS_EX(sigmoid,       inline,                    hvx_vec_sigmoid_f32,           hvx_vec_sigmoid_pair_f16_f32)
