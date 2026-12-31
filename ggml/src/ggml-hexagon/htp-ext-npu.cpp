@@ -317,6 +317,8 @@ size_t htp_ext_compressed_nbytes(size_t n_elems, htp_ext_comp_mode mode) {
             const size_t n_blocks = (n_elems + 63u) / 64u;
             return n_blocks * 26u;
         }
+        case HTP_EXT_COMP_KV_SPLITZIP:
+            return htp_ext_kv_splitzip_max_bytes(n_elems);
         case HTP_EXT_COMP_NONE:
         default:
             return n_elems * sizeof(float);
@@ -521,6 +523,14 @@ size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode
             return needed;
         }
 
+        case HTP_EXT_COMP_KV_SPLITZIP: {
+            std::vector<uint16_t> f16(n_elems);
+            for (size_t i = 0; i < n_elems; ++i) {
+                f16[i] = ggml_fp32_to_fp16(src[i]);
+            }
+            return htp_ext_kv_splitzip_encode_u16(f16.data(), n_elems, false, dst, dst_cap);
+        }
+
         default:
             return 0;
     }
@@ -528,7 +538,7 @@ size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode
 
 bool htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elems, htp_ext_comp_mode mode, float * dst) {
     const size_t needed = htp_ext_compressed_nbytes(n_elems, mode);
-    if (!src || !dst || src_bytes < needed) {
+    if (!src || !dst || (mode != HTP_EXT_COMP_KV_SPLITZIP && src_bytes < needed)) {
         return false;
     }
 
@@ -648,9 +658,30 @@ bool htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elem
             return true;
         }
 
+        case HTP_EXT_COMP_KV_SPLITZIP: {
+            std::vector<uint16_t> f16(n_elems);
+            bool is_bf16 = false;
+            if (!htp_ext_kv_splitzip_decode_u16(src, src_bytes, f16.data(), n_elems, &is_bf16)) {
+                return false;
+            }
+            for (size_t i = 0; i < n_elems; ++i) {
+                dst[i] = is_bf16 ? htp_ext_kv_detail::bf16_bits_to_f32(f16[i])
+                                 : ggml_fp16_to_fp32(f16[i]);
+            }
+            return true;
+        }
+
         default:
             return false;
     }
+}
+
+size_t htp_ext_kv_splitzip_compress_u16(const uint16_t * src, size_t n_elems, bool is_bf16, uint8_t * dst, size_t dst_cap) {
+    return htp_ext_kv_splitzip_encode_u16(src, n_elems, is_bf16, dst, dst_cap);
+}
+
+bool htp_ext_kv_splitzip_decompress_u16(const uint8_t * src, size_t src_bytes, uint16_t * dst, size_t n_elems, bool * is_bf16_out) {
+    return htp_ext_kv_splitzip_decode_u16(src, src_bytes, dst, n_elems, is_bf16_out);
 }
 
 bool htp_ext_kv_qjl_dot_f32(
@@ -879,8 +910,9 @@ static double comp_ratio(htp_ext_comp_mode mode) {
         case HTP_EXT_COMP_Q8_0:      return 34.0 / 128.0;
         case HTP_EXT_COMP_KV2_TURBO: return (double) sizeof(htp_ext_kv_block_2bit) / 128.0;
         case HTP_EXT_COMP_KV2_QJL:   return (double) sizeof(htp_ext_kv_block_2bit_qjl) / 128.0;
-        case HTP_EXT_COMP_W158A4:    return 20.0 / 128.0;
-        case HTP_EXT_COMP_KV2_KITTY: return 26.0 / 256.0;
+        case HTP_EXT_COMP_W158A4:      return 20.0 / 128.0;
+        case HTP_EXT_COMP_KV2_KITTY:   return 26.0 / 256.0;
+        case HTP_EXT_COMP_KV_SPLITZIP: return 0.5 / 1.14; // lossless FP16 SplitZip (~2.28x vs F32)
         case HTP_EXT_COMP_NONE:
         default:                     return 1.0;
     }
@@ -2260,8 +2292,9 @@ double htp_ext_conserve_scheduler::comp_ratio_for(htp_ext_comp_mode mode) {
         case HTP_EXT_COMP_Q8_0:      return 3.76;
         case HTP_EXT_COMP_KV2_TURBO: return 12.8;
         case HTP_EXT_COMP_KV2_QJL:   return 8.0;
-        case HTP_EXT_COMP_W158A4:    return 6.4;
-        case HTP_EXT_COMP_KV2_KITTY: return 256.0 / 26.0;
+        case HTP_EXT_COMP_W158A4:      return 6.4;
+        case HTP_EXT_COMP_KV2_KITTY:   return 256.0 / 26.0;
+        case HTP_EXT_COMP_KV_SPLITZIP: return 2.28;
     }
     return 1.0;
 }

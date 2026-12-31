@@ -28,7 +28,8 @@ enum htp_ext_comp_mode {
     HTP_EXT_COMP_KV2_TURBO = 3, // FWHT32 + 2-bit Lloyd-Max (10 B / 32 elems, 12.8x vs F32 / 6.4x vs F16)
     HTP_EXT_COMP_KV2_QJL   = 4, // FWHT32 + 2-bit + 1-bit Fast-QJL sketch (16 B / 32 elems, 8.0x vs F32 / 4.0x vs F16)
     HTP_EXT_COMP_W158A4    = 5, // BitPrefill FWHT32 + asymmetric group-32 INT4 (20 B / 32 elems, 6.4x vs F32 / 3.2x vs F16)
-    HTP_EXT_COMP_KV2_KITTY = 6, // Kitty dynamic top-2 FP16 outlier boost + asymmetric 2-bit bulk (26 B / 64 elems, 9.85x vs F32)
+    HTP_EXT_COMP_KV2_KITTY   = 6, // Kitty dynamic top-2 FP16 outlier boost + asymmetric 2-bit bulk (26 B / 64 elems, 9.85x vs F32)
+    HTP_EXT_COMP_KV_SPLITZIP = 7, // SplitZip lossless exponent-split FP16/BF16 wire codec (0 bit diffs vs F16/BF16, ~2.28-2.86x vs F32)
 };
 
 enum htp_ext_mem_flags {
@@ -62,7 +63,7 @@ struct htp_ext_npu_caps {
     bool               supports_p2p_dma    = false;
     uint32_t           peer_p2p_mask       = 0;
     uint32_t           max_opbatch_ops     = 2048;
-    uint32_t           link_comp_mask      = (1u << HTP_EXT_COMP_NONE) | (1u << HTP_EXT_COMP_F16) | (1u << HTP_EXT_COMP_Q8_0) | (1u << HTP_EXT_COMP_KV2_TURBO) | (1u << HTP_EXT_COMP_KV2_QJL) | (1u << HTP_EXT_COMP_W158A4) | (1u << HTP_EXT_COMP_KV2_KITTY);
+    uint32_t           link_comp_mask      = (1u << HTP_EXT_COMP_NONE) | (1u << HTP_EXT_COMP_F16) | (1u << HTP_EXT_COMP_Q8_0) | (1u << HTP_EXT_COMP_KV2_TURBO) | (1u << HTP_EXT_COMP_KV2_QJL) | (1u << HTP_EXT_COMP_W158A4) | (1u << HTP_EXT_COMP_KV2_KITTY) | (1u << HTP_EXT_COMP_KV_SPLITZIP);
     std::string        name;
 };
 
@@ -177,6 +178,8 @@ size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode
 bool   htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elems, htp_ext_comp_mode mode, float * dst);
 bool   htp_ext_kv_qjl_dot_f32(const float * q, const uint8_t * wire_k, size_t wire_bytes, size_t n_elems, uint32_t seed_base, float * out_dot);
 bool   htp_ext_kv_kitty_dot_f32(const float * q, const uint8_t * wire_k, size_t wire_bytes, size_t n_elems, float * out_dot);
+size_t htp_ext_kv_splitzip_compress_u16(const uint16_t * src, size_t n_elems, bool is_bf16, uint8_t * dst, size_t dst_cap);
+bool   htp_ext_kv_splitzip_decompress_u16(const uint8_t * src, size_t src_bytes, uint16_t * dst, size_t n_elems, bool * is_bf16_out = nullptr);
 
 htp_ext_split_plan htp_ext_plan_split(
     const htp_ext_npu_caps & local_caps,

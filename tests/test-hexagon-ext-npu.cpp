@@ -2745,6 +2745,98 @@ static int test_orion_thermal_capacity_broker_and_priority_preemption() {
     return 0;
 }
 
+static int test_live_splitzip_lossless_kv_wire_and_p2p_fabric() {
+    // 1. Direct HTP_EXT_COMP_KV_SPLITZIP F32->FP16 lossless round-trip parity vs HTP_EXT_COMP_F16
+    const size_t N = 16384; // 64 KiB F32 / 32 KiB FP16
+    std::vector<float> src(N);
+    std::vector<uint16_t> bf16_src(N);
+    for (size_t i = 0; i < N; ++i) {
+        // Realistic skewed KV activations concentrated around 0.1..0.8 with occasional 10x outliers
+        const float base = 0.25f * std::sin((float) i * 0.031f) + 0.12f * std::cos((float) i * 0.073f);
+        src[i] = ((i % 193u) == 0u) ? (base * 12.0f) : base;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &src[i], 4);
+        bf16_src[i] = (uint16_t) (bits >> 16);
+    }
+
+    std::vector<uint8_t> wire_f16(htp_ext_compressed_nbytes(N, HTP_EXT_COMP_F16));
+    std::vector<uint8_t> wire_sz(htp_ext_compressed_nbytes(N, HTP_EXT_COMP_KV_SPLITZIP));
+    const size_t sz_f16 = htp_ext_compress_f32(src.data(), N, HTP_EXT_COMP_F16, wire_f16.data(), wire_f16.size());
+    const size_t sz_spz = htp_ext_compress_f32(src.data(), N, HTP_EXT_COMP_KV_SPLITZIP, wire_sz.data(), wire_sz.size());
+    CHECK(sz_f16 == N * 2u);
+    CHECK(sz_spz > 0 && sz_spz < sz_f16); // strictly smaller than raw FP16
+    const double fp16_gain = (double) sz_f16 / (double) sz_spz;
+    CHECK(fp16_gain > 1.12);
+
+    std::vector<float> dec_f16(N, 0.0f), dec_spz(N, 0.0f);
+    CHECK(htp_ext_decompress_f32(wire_f16.data(), sz_f16, N, HTP_EXT_COMP_F16, dec_f16.data()));
+    CHECK(htp_ext_decompress_f32(wire_sz.data(),  sz_spz, N, HTP_EXT_COMP_KV_SPLITZIP, dec_spz.data()));
+    // Must be 100% bit-identical to FP16 reference (zero additional quantization loss!)
+    CHECK(std::memcmp(dec_f16.data(), dec_spz.data(), N * sizeof(float)) == 0);
+
+    // 2. Native BF16 lossless SplitZip API (0 bit diffs, >1.40x lossless compression)
+    std::vector<uint8_t> wire_bf16(htp_ext_compressed_nbytes(N, HTP_EXT_COMP_KV_SPLITZIP));
+    const size_t sz_bf16 = htp_ext_kv_splitzip_compress_u16(bf16_src.data(), N, true, wire_bf16.data(), wire_bf16.size());
+    CHECK(sz_bf16 > 0 && (double) (N * 2u) / (double) sz_bf16 > 1.40);
+    std::vector<uint16_t> dec_bf16(N, 0);
+    bool is_bf16 = false;
+    CHECK(htp_ext_kv_splitzip_decompress_u16(wire_bf16.data(), sz_bf16, dec_bf16.data(), N, &is_bf16));
+    CHECK(is_bf16 && std::memcmp(bf16_src.data(), dec_bf16.data(), N * 2u) == 0);
+
+    // 3. Fail-closed CRC & truncation rejection on live wire API
+    CHECK(!htp_ext_decompress_f32(wire_sz.data(), sz_spz - 1, N, HTP_EXT_COMP_KV_SPLITZIP, dec_spz.data()));
+    wire_sz[sz_spz / 2] ^= 0x20u;
+    CHECK(!htp_ext_decompress_f32(wire_sz.data(), sz_spz, N, HTP_EXT_COMP_KV_SPLITZIP, dec_spz.data()));
+
+    // 4. Live MHI P2P fabric: p2p_copy_f32_compressed + auto_allreduce_sum + alltoall_f32 using HTP_P2P_WIRE_KV_SPLITZIP
+    auto eps = htp_transport_enumerate("dragonwing:4");
+    CHECK(eps.size() == 4u);
+    std::vector<std::unique_ptr<htp_ext_loopback_device>> devs;
+    std::vector<std::unique_ptr<htp_mhi_transport_session>> sessions;
+    std::vector<htp_mhi_transport_session *> sess_ptrs;
+    for (size_t r = 0; r < 4; ++r) {
+        CHECK((eps[r].caps.link_comp_mask & (1u << HTP_EXT_COMP_KV_SPLITZIP)) != 0u);
+        devs.emplace_back(new htp_ext_loopback_device(eps[r].caps));
+        sessions.emplace_back(new htp_mhi_transport_session(eps[r], devs.back().get()));
+        sess_ptrs.push_back(sessions.back().get());
+    }
+    htp_mhi_p2p_fabric fabric(sess_ptrs);
+
+    const uint64_t a0 = devs[0]->alloc_device(N * sizeof(float), 128);
+    const uint64_t a1 = devs[1]->alloc_device(N * sizeof(float), 128);
+    CHECK(a0 != 0 && a1 != 0);
+    const uint64_t t_in = devs[0]->submit_h2d_raw(a0, src.data(), N * sizeof(float));
+    CHECK(t_in > 0 && devs[0]->wait_ticket(t_in));
+    CHECK(fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_KV_SPLITZIP));
+    CHECK(fabric.stats().wire_bytes == sz_spz); // exact real compressed wire bytes recorded!
+
+    std::vector<float> got_p2p(N, 0.0f);
+    const uint64_t t_out = devs[1]->submit_d2h_raw(got_p2p.data(), a1, N * sizeof(float));
+    CHECK(t_out > 0 && devs[1]->wait_ticket(t_out));
+    CHECK(std::memcmp(got_p2p.data(), dec_f16.data(), N * sizeof(float)) == 0);
+
+    // 4-rank auto_allreduce_sum over HTP_P2P_WIRE_KV_SPLITZIP + AER fault fail-closed check
+    const size_t AR_N = 1024;
+    std::vector<uint64_t> ar_addrs(4);
+    for (size_t r = 0; r < 4; ++r) {
+        ar_addrs[r] = devs[r]->alloc_device(AR_N * sizeof(float), 128);
+        const uint64_t t = devs[r]->submit_h2d_raw(ar_addrs[r], src.data(), AR_N * sizeof(float));
+        CHECK(t > 0 && devs[r]->wait_ticket(t));
+    }
+    CHECK(fabric.auto_allreduce_sum(ar_addrs, AR_N, HTP_P2P_WIRE_KV_SPLITZIP));
+    std::vector<float> got_ar(AR_N, 0.0f);
+    const uint64_t t_ar = devs[0]->submit_d2h_raw(got_ar.data(), ar_addrs[0], AR_N * sizeof(float));
+    CHECK(t_ar > 0 && devs[0]->wait_ticket(t_ar));
+    for (size_t i = 0; i < AR_N; ++i) {
+        CHECK(std::fabs(got_ar[i] - 4.0f * dec_f16[i]) < 5e-3f);
+    }
+    // AER link fault on rank 1 must fail closed without mutating dst VRAM
+    sessions[1]->inject_aer_fault();
+    CHECK(!fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_KV_SPLITZIP));
+    CHECK(sessions[1]->recover_link());
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -2787,6 +2879,7 @@ int main() {
     if (test_spec_disagg_soc_draft_enpu_verify_controller() != 0) return 1;
     if (test_pcie_link_speed_width_mj_governor_and_aer_degrade() != 0) return 1;
     if (test_orion_thermal_capacity_broker_and_priority_preemption() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 41 SUITES PASSED\n");
+    if (test_live_splitzip_lossless_kv_wire_and_p2p_fabric() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 42 SUITES PASSED\n");
     return 0;
 }

@@ -264,19 +264,26 @@ static htp_ext_comp_mode p2p_to_ext_comp(htp_p2p_wire_format fmt) {
         case HTP_P2P_WIRE_Q8_0:      return HTP_EXT_COMP_Q8_0;
         case HTP_P2P_WIRE_KV2_TURBO: return HTP_EXT_COMP_KV2_TURBO;
         case HTP_P2P_WIRE_KV2_QJL:   return HTP_EXT_COMP_KV2_QJL;
-        case HTP_P2P_WIRE_W158A4:    return HTP_EXT_COMP_W158A4;
-        case HTP_P2P_WIRE_KV2_KITTY: return HTP_EXT_COMP_KV2_KITTY;
+        case HTP_P2P_WIRE_W158A4:      return HTP_EXT_COMP_W158A4;
+        case HTP_P2P_WIRE_KV2_KITTY:   return HTP_EXT_COMP_KV2_KITTY;
+        case HTP_P2P_WIRE_KV_SPLITZIP: return HTP_EXT_COMP_KV_SPLITZIP;
         case HTP_P2P_WIRE_F32:
-        default:                     return HTP_EXT_COMP_NONE;
+        default:                       return HTP_EXT_COMP_NONE;
     }
 }
 
 static size_t p2p_wire_bytes_for_floats(size_t n_floats, htp_p2p_wire_format fmt) {
+    if (fmt == HTP_P2P_WIRE_KV_SPLITZIP) {
+        return (size_t) ((double) (n_floats * sizeof(uint16_t)) / 1.14) + 16u;
+    }
     return htp_ext_compressed_nbytes(n_floats, p2p_to_ext_comp(fmt));
 }
 
-static bool p2p_wire_roundtrip(std::vector<float> & buf, htp_p2p_wire_format fmt) {
+static bool p2p_wire_roundtrip(std::vector<float> & buf, htp_p2p_wire_format fmt, size_t * out_wire_bytes = nullptr) {
     if (fmt == HTP_P2P_WIRE_F32 || buf.empty()) {
+        if (out_wire_bytes) {
+            *out_wire_bytes = buf.size() * sizeof(float);
+        }
         return true;
     }
     const htp_ext_comp_mode mode = p2p_to_ext_comp(fmt);
@@ -285,6 +292,9 @@ static bool p2p_wire_roundtrip(std::vector<float> & buf, htp_p2p_wire_format fmt
     const size_t written = htp_ext_compress_f32(buf.data(), buf.size(), mode, wire.data(), wire.size());
     if (written == 0) {
         return false;
+    }
+    if (out_wire_bytes) {
+        *out_wire_bytes = written;
     }
     return htp_ext_decompress_f32(wire.data(), written, buf.size(), mode, buf.data());
 }
@@ -396,7 +406,8 @@ bool htp_mhi_p2p_fabric::p2p_copy_f32_compressed(
         stats_.n_fault_aborts++;
         return false;
     }
-    if (!p2p_wire_roundtrip(tmp, wire_fmt)) {
+    size_t wire_n = 0;
+    if (!p2p_wire_roundtrip(tmp, wire_fmt, &wire_n)) {
         stats_.n_fault_aborts++;
         return false;
     }
@@ -406,7 +417,6 @@ bool htp_mhi_p2p_fabric::p2p_copy_f32_compressed(
         return false;
     }
 
-    const size_t wire_n = p2p_wire_bytes_for_floats(n_floats, wire_fmt);
     const double bw     = std::max(1.0, std::min(src_s->endpoint().caps.link_bw_gbps, dst_s->endpoint().caps.link_bw_gbps));
     const double rtt    = std::max(src_s->endpoint().caps.link_rtt_us, dst_s->endpoint().caps.link_rtt_us);
     const double us     = rtt + ((double) wire_n / (bw * 1e9)) * 1e6;
