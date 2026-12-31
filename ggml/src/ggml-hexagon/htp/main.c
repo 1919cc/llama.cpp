@@ -515,16 +515,36 @@ static inline uint8_t htp_mode_lpm_level(uint32_t power_mode, bool use_mb) {
         return HAP_DCVS_LPM_ENABLE_ALL;
     }
     if (power_mode == HTP_POWER_MODE_POWER_SAVER || power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
-        power_mode == HTP_POWER_MODE_CAPPED || (power_mode == HTP_POWER_MODE_ADAPTIVE && use_mb)) {
+        power_mode == HTP_POWER_MODE_CAPPED ||
+        (use_mb && (power_mode == HTP_POWER_MODE_ADAPTIVE || power_mode == HTP_POWER_MODE_BALANCED ||
+                    power_mode == HTP_POWER_MODE_LOW_BALANCED))) {
         return HAP_DCVS_LPM_LEVEL2;
     }
     return htp_power_profiles[power_mode].sleep_disable;
+}
+
+static inline uint32_t htp_mode_core_perf(uint32_t power_mode, bool use_mb) {
+    const bool low_core =
+        (use_mb && power_mode != HTP_POWER_MODE_BURST && power_mode != HTP_POWER_MODE_HIGH_PERFORMANCE) ||
+        power_mode == HTP_POWER_MODE_LOW_POWER_SAVER ||
+        power_mode == HTP_POWER_MODE_CAPPED_LOW;
+    return low_core ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
+}
+
+static inline uint32_t htp_mode_bus_perf(uint32_t power_mode, bool use_mb) {
+    const bool low_bus =
+        power_mode == HTP_POWER_MODE_LOW_POWER_SAVER ||
+        power_mode == HTP_POWER_MODE_CAPPED_LOW ||
+        (use_mb && power_mode == HTP_POWER_MODE_POWER_SAVER);
+    return low_bus ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
 }
 
 // Vote for the clocks of the power mode, and power on HVX and HMX
 static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     const struct htp_power_profile * pwr = &htp_power_profiles[power_mode];
     const uint8_t  sleep_dis = htp_mode_lpm_level(power_mode, false);
+    const uint32_t core_perf = htp_mode_core_perf(power_mode, false);
+    const uint32_t bus_perf  = htp_mode_bus_perf(power_mode, false);
     const uint32_t hmx_perf  = (pwr->hmx_target_corner == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
 
     HAP_power_request_t request;
@@ -547,6 +567,12 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
 #if (__HEXAGON_ARCH__ >= 79)
     HAP_set_dcvs_v3_protected_bus_corners(&request, pwr->protected_bus);
     HAP_set_ddr_perf_mode(&request, pwr->ddr_perf);
+    if (bus_perf != HAP_DCVS_CLK_PERF_HIGH) {
+        HAP_set_dcvs_v3_bus_perf_mode(&request, (HAP_dcvs_clk_perf_mode_t) bus_perf);
+    }
+    if (core_perf != HAP_DCVS_CLK_PERF_HIGH) {
+        HAP_set_dcvs_v3_core_perf_mode(&request, (HAP_dcvs_clk_perf_mode_t) core_perf);
+    }
 #endif
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to set the clocks : 0x%08x", (unsigned) err);
@@ -594,8 +620,8 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     ctx->clk_hmx_max   = pwr->hmx_max_corner;
     ctx->clk_hmx_tgt   = pwr->hmx_target_corner;
     ctx->clk_hmx_perf  = hmx_perf;
-    ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_HIGH;
-    ctx->clk_core_perf = HAP_DCVS_CLK_PERF_HIGH;
+    ctx->clk_bus_perf  = bus_perf;
+    ctx->clk_core_perf = core_perf;
     ctx->clk_prot_bus  = pwr->protected_bus;
     ctx->clk_ddr_perf  = pwr->ddr_perf;
     ctx->clk_sleep_dis = sleep_dis;
@@ -668,6 +694,9 @@ static void power_down(struct htp_context * ctx) {
     }
     ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_HIGH;
     ctx->clk_core_perf = HAP_DCVS_CLK_PERF_HIGH;
+    ctx->clk_prot_bus  = 0;
+    ctx->clk_ddr_perf  = 0;
+    ctx->clk_sleep_dis = HAP_DCVS_LPM_ENABLE_ALL;
     ctx->clk_valid     = false;
 }
 
@@ -723,12 +752,8 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
     uint8_t  prot_bus = use_cap ? htp_prefill_cap_clocks.protected_bus : (use_mb ? mbc->protected_bus : pwr->protected_bus);
     uint8_t  ddr_perf = use_cap ? htp_prefill_cap_clocks.ddr_perf      : (use_mb ? mbc->ddr_perf      : pwr->ddr_perf);
     uint8_t  hmx_gate = (use_mb || (no_hmx && low_power_mode)) ? mbc->hmx_gate : 0;
-    uint32_t bus_perf = HAP_DCVS_CLK_PERF_HIGH;
-    const bool low_core_perf =
-        (use_mb && ctx->power_mode != HTP_POWER_MODE_BURST && ctx->power_mode != HTP_POWER_MODE_HIGH_PERFORMANCE) ||
-        ctx->power_mode == HTP_POWER_MODE_LOW_POWER_SAVER ||
-        ctx->power_mode == HTP_POWER_MODE_CAPPED_LOW;
-    uint32_t core_perf = low_core_perf ? HAP_DCVS_CLK_PERF_LOW : HAP_DCVS_CLK_PERF_HIGH;
+    uint32_t bus_perf  = htp_mode_bus_perf(ctx->power_mode, use_mb);
+    uint32_t core_perf = htp_mode_core_perf(ctx->power_mode, use_mb);
     uint8_t  sleep_dis = htp_mode_lpm_level(ctx->power_mode, use_mb);
 
     if (has_ovr) {
