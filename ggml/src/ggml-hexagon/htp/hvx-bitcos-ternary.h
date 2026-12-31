@@ -254,7 +254,103 @@ static inline void hvx_bitcos_gemv_128x1_i32_scalar(
     }
 }
 
+// Portable scalar T-SAR zero-LUT BITCOS GEMV (M=128, N=1): synthesizes 2 tiny
+// subset-sum LUTs per 8-col group on stack instead of precomputing K/4 x 128B LUTs.
+static inline void hvx_bitcos_tsar_gemv_128x1_i32_scalar(
+        int32_t * __restrict__ out,
+        const uint8_t * __restrict__ tiles,
+        const int8_t * __restrict__ act,
+        uint32_t n_groups) {
+    memset(out, 0, HVX_BITCOS_M * sizeof(int32_t));
+    int16_t lut2[2u * HVX_BITCOS_LUT_HALFWORDS];
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        hvx_bitcos_build_luts_for_act(lut2, act + (size_t) g * HVX_BITCOS_GROUP_K, HVX_BITCOS_GROUP_K);
+        const uint8_t * p  = tiles + (size_t) g * HVX_BITCOS_TILE_BYTES;
+        const uint8_t * n  = p + HVX_BITCOS_M;
+        const int16_t * l0 = lut2;
+        const int16_t * l1 = lut2 + HVX_BITCOS_LUT_HALFWORDS;
+        for (uint32_t r = 0; r < HVX_BITCOS_M; ++r) {
+            const uint8_t pm = p[r], nm = n[r];
+            const int32_t d0 = (int32_t) l0[2u * (pm & 0x0Fu)] - (int32_t) l0[2u * (nm & 0x0Fu)];
+            const int32_t d1 = (int32_t) l1[2u * (pm >> 4)]    - (int32_t) l1[2u * (nm >> 4)];
+            out[r] += d0 + d1;
+        }
+    }
+}
+
+// Portable scalar T-SAR zero-LUT BITCOS GEMM (M=128, N=4 batched verify).
+static inline void hvx_bitcos_tsar_gemv_128x4_i32_scalar(
+        int32_t * __restrict__ out4,
+        const uint8_t * __restrict__ tiles,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t n_groups) {
+    hvx_bitcos_tsar_gemv_128x1_i32_scalar(out4 + 0u * HVX_BITCOS_M, tiles, act0, n_groups);
+    hvx_bitcos_tsar_gemv_128x1_i32_scalar(out4 + 1u * HVX_BITCOS_M, tiles, act1, n_groups);
+    hvx_bitcos_tsar_gemv_128x1_i32_scalar(out4 + 2u * HVX_BITCOS_M, tiles, act2, n_groups);
+    hvx_bitcos_tsar_gemv_128x1_i32_scalar(out4 + 3u * HVX_BITCOS_M, tiles, act3, n_groups);
+}
+
 #ifdef __HVX_ARCH__
+
+// T-SAR in-register HVX 4-bit subset-sum basis at even halfwords 2*c (c=0..15).
+// Entry 2*c holds ((c >> bit) & 1), enabling 4-op LUT synthesis via Q6_Vh_vmpyi_VhRb.
+static const int16_t hvx_bitcos_tsar_b0[HVX_BITCOS_LUT_HALFWORDS] __attribute__((aligned(128))) = {
+    0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+    0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+static const int16_t hvx_bitcos_tsar_b1[HVX_BITCOS_LUT_HALFWORDS] __attribute__((aligned(128))) = {
+    0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+    0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+static const int16_t hvx_bitcos_tsar_b2[HVX_BITCOS_LUT_HALFWORDS] __attribute__((aligned(128))) = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+static const int16_t hvx_bitcos_tsar_b3[HVX_BITCOS_LUT_HALFWORDS] __attribute__((aligned(128))) = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+static inline HVX_Vector hvx_bitcos_build_lut_vec_hvx(
+        HVX_Vector b0, HVX_Vector b1, HVX_Vector b2, HVX_Vector b3,
+        int8_t a0, int8_t a1, int8_t a2, int8_t a3) {
+    HVX_Vector lut = Q6_Vh_vmpyi_VhRb(b0, Q6_R_vsplatb_R((int32_t) a0));
+    lut = Q6_Vh_vmpyiacc_VhVhRb(lut, b1, Q6_R_vsplatb_R((int32_t) a1));
+    lut = Q6_Vh_vmpyiacc_VhVhRb(lut, b2, Q6_R_vsplatb_R((int32_t) a2));
+    lut = Q6_Vh_vmpyiacc_VhVhRb(lut, b3, Q6_R_vsplatb_R((int32_t) a3));
+    return lut;
+}
+
+// SIMD HVX BITCOS activation LUT builder (bit-exact with hvx_bitcos_build_luts_for_act).
+static inline void hvx_bitcos_build_luts_for_act_hvx(
+        HVX_Vector * __restrict__ dst_luts,
+        const int8_t * __restrict__ act,
+        uint32_t k_cols) {
+    const HVX_Vector b0 = *(const HVX_Vector *) hvx_bitcos_tsar_b0;
+    const HVX_Vector b1 = *(const HVX_Vector *) hvx_bitcos_tsar_b1;
+    const HVX_Vector b2 = *(const HVX_Vector *) hvx_bitcos_tsar_b2;
+    const HVX_Vector b3 = *(const HVX_Vector *) hvx_bitcos_tsar_b3;
+    const uint32_t n_nibbles = k_cols / 4u;
+    for (uint32_t j = 0; j < n_nibbles; ++j) {
+        const uint32_t kb = j * 4u;
+        dst_luts[j] = hvx_bitcos_build_lut_vec_hvx(
+            b0, b1, b2, b3, act[kb + 0u], act[kb + 1u], act[kb + 2u], act[kb + 3u]);
+    }
+}
 
 // Native HVX single-pass vlut16 multiply-free BITCOS GEMV (M=128, N=1 decode).
 // Widens every 16 groups (K=128, max |acc| = 16256 < 32767) into linear int32.
@@ -389,6 +485,152 @@ static inline void hvx_bitcos_gemv_128x4_i32(
     vo[4]  = o10; vo[5]  = o11; vo[6]  = o12; vo[7]  = o13;
     vo[8]  = o20; vo[9]  = o21; vo[10] = o22; vo[11] = o23;
     vo[12] = o30; vo[13] = o31; vo[14] = o32; vo[15] = o33;
+}
+
+// T-SAR zero-LUT-memory BITCOS HVX GEMV (M=128, N=1 decode): synthesizes
+// subset-sum LUTs in registers per 8-col group, eliminating K/4 x 128B LUT VTCM traffic.
+static inline void hvx_bitcos_tsar_gemv_128x1_i32(
+        int32_t * __restrict__ out,
+        const HVX_Vector * __restrict__ tiles,
+        const int8_t * __restrict__ act,
+        uint32_t n_groups) {
+    HVX_Vector o0 = Q6_V_vzero();
+    HVX_Vector o1 = Q6_V_vzero();
+    HVX_Vector o2 = Q6_V_vzero();
+    HVX_Vector o3 = Q6_V_vzero();
+    const HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector b0   = *(const HVX_Vector *) hvx_bitcos_tsar_b0;
+    const HVX_Vector b1   = *(const HVX_Vector *) hvx_bitcos_tsar_b1;
+    const HVX_Vector b2   = *(const HVX_Vector *) hvx_bitcos_tsar_b2;
+    const HVX_Vector b3   = *(const HVX_Vector *) hvx_bitcos_tsar_b3;
+
+    for (uint32_t g0 = 0; g0 < n_groups; g0 += HVX_BITCOS_GROUPS_PER_QK) {
+        const uint32_t g1 = (g0 + HVX_BITCOS_GROUPS_PER_QK < n_groups)
+            ? (g0 + HVX_BITCOS_GROUPS_PER_QK)
+            : n_groups;
+        HVX_Vector acc_e = Q6_V_vzero();
+        HVX_Vector acc_o = Q6_V_vzero();
+
+        for (uint32_t g = g0; g < g1; ++g) {
+            const uint32_t kb    = g * HVX_BITCOS_GROUP_K;
+            const HVX_Vector v_pos = tiles[2u * g + 0u];
+            const HVX_Vector v_neg = tiles[2u * g + 1u];
+
+            const HVX_Vector l0 = hvx_bitcos_build_lut_vec_hvx(
+                b0, b1, b2, b3, act[kb + 0u], act[kb + 1u], act[kb + 2u], act[kb + 3u]);
+            const HVX_Vector l1 = hvx_bitcos_build_lut_vec_hvx(
+                b0, b1, b2, b3, act[kb + 4u], act[kb + 5u], act[kb + 6u], act[kb + 7u]);
+
+            const HVX_Vector p0 = Q6_V_vand_VV(v_pos, v_0f);
+            const HVX_Vector n0 = Q6_V_vand_VV(v_neg, v_0f);
+            const HVX_Vector p1 = Q6_Vub_vlsr_VubR(v_pos, 4);
+            const HVX_Vector n1 = Q6_Vub_vlsr_VubR(v_neg, 4);
+
+            HVX_VectorPair wp0 = Q6_Wh_vlut16_VbVhR(p0, l0, 0);
+            HVX_VectorPair wn0 = Q6_Wh_vlut16_VbVhR(n0, l0, 0);
+            acc_e = Q6_Vh_vadd_VhVh(acc_e, Q6_Vh_vsub_VhVh(Q6_V_lo_W(wp0), Q6_V_lo_W(wn0)));
+            acc_o = Q6_Vh_vadd_VhVh(acc_o, Q6_Vh_vsub_VhVh(Q6_V_hi_W(wp0), Q6_V_hi_W(wn0)));
+
+            HVX_VectorPair wp1 = Q6_Wh_vlut16_VbVhR(p1, l1, 0);
+            HVX_VectorPair wn1 = Q6_Wh_vlut16_VbVhR(n1, l1, 0);
+            acc_e = Q6_Vh_vadd_VhVh(acc_e, Q6_Vh_vsub_VhVh(Q6_V_lo_W(wp1), Q6_V_lo_W(wn1)));
+            acc_o = Q6_Vh_vadd_VhVh(acc_o, Q6_Vh_vsub_VhVh(Q6_V_hi_W(wp1), Q6_V_hi_W(wn1)));
+        }
+
+        HVX_VectorPair lin = Q6_W_vshuff_VVR(acc_o, acc_e, -2);
+        HVX_VectorPair w01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(lin));
+        HVX_VectorPair w23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(lin));
+        o0 = Q6_Vw_vadd_VwVw(o0, Q6_V_lo_W(w01));
+        o1 = Q6_Vw_vadd_VwVw(o1, Q6_V_hi_W(w01));
+        o2 = Q6_Vw_vadd_VwVw(o2, Q6_V_lo_W(w23));
+        o3 = Q6_Vw_vadd_VwVw(o3, Q6_V_hi_W(w23));
+    }
+
+    HVX_Vector * vo = (HVX_Vector *) out;
+    vo[0] = o0;
+    vo[1] = o1;
+    vo[2] = o2;
+    vo[3] = o3;
+}
+
+// T-SAR zero-LUT-memory BITCOS HVX GEMM (M=128, N=4 speculative/MTP verify).
+// Accumulates widened int32 outputs into out4 once per K=128 block to avoid HVX spills.
+static inline void hvx_bitcos_tsar_gemv_128x4_i32(
+        int32_t * __restrict__ out4,
+        const HVX_Vector * __restrict__ tiles,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t n_groups) {
+    HVX_Vector * vo = (HVX_Vector *) out4;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    for (uint32_t k = 0; k < 16u; ++k) {
+        vo[k] = v_zero;
+    }
+
+    const HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector b0   = *(const HVX_Vector *) hvx_bitcos_tsar_b0;
+    const HVX_Vector b1   = *(const HVX_Vector *) hvx_bitcos_tsar_b1;
+    const HVX_Vector b2   = *(const HVX_Vector *) hvx_bitcos_tsar_b2;
+    const HVX_Vector b3   = *(const HVX_Vector *) hvx_bitcos_tsar_b3;
+
+    for (uint32_t g0 = 0; g0 < n_groups; g0 += HVX_BITCOS_GROUPS_PER_QK) {
+        const uint32_t g1 = (g0 + HVX_BITCOS_GROUPS_PER_QK < n_groups)
+            ? (g0 + HVX_BITCOS_GROUPS_PER_QK)
+            : n_groups;
+        HVX_Vector a0e = Q6_V_vzero(), a0o = Q6_V_vzero();
+        HVX_Vector a1e = Q6_V_vzero(), a1o = Q6_V_vzero();
+        HVX_Vector a2e = Q6_V_vzero(), a2o = Q6_V_vzero();
+        HVX_Vector a3e = Q6_V_vzero(), a3o = Q6_V_vzero();
+
+        for (uint32_t g = g0; g < g1; ++g) {
+            const uint32_t kb = g * HVX_BITCOS_GROUP_K;
+            const HVX_Vector v_pos = tiles[2u * g + 0u];
+            const HVX_Vector v_neg = tiles[2u * g + 1u];
+            const HVX_Vector p0 = Q6_V_vand_VV(v_pos, v_0f);
+            const HVX_Vector n0 = Q6_V_vand_VV(v_neg, v_0f);
+            const HVX_Vector p1 = Q6_Vub_vlsr_VubR(v_pos, 4);
+            const HVX_Vector n1 = Q6_Vub_vlsr_VubR(v_neg, 4);
+
+            #define HVX_BITCOS_TSAR_STEP(ACT, AE, AO) do { \
+                const HVX_Vector L0 = hvx_bitcos_build_lut_vec_hvx( \
+                    b0, b1, b2, b3, (ACT)[kb + 0u], (ACT)[kb + 1u], (ACT)[kb + 2u], (ACT)[kb + 3u]); \
+                HVX_VectorPair wp0 = Q6_Wh_vlut16_VbVhR(p0, L0, 0); \
+                HVX_VectorPair wn0 = Q6_Wh_vlut16_VbVhR(n0, L0, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_Vh_vsub_VhVh(Q6_V_lo_W(wp0), Q6_V_lo_W(wn0))); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_Vh_vsub_VhVh(Q6_V_hi_W(wp0), Q6_V_hi_W(wn0))); \
+                const HVX_Vector L1 = hvx_bitcos_build_lut_vec_hvx( \
+                    b0, b1, b2, b3, (ACT)[kb + 4u], (ACT)[kb + 5u], (ACT)[kb + 6u], (ACT)[kb + 7u]); \
+                HVX_VectorPair wp1 = Q6_Wh_vlut16_VbVhR(p1, L1, 0); \
+                HVX_VectorPair wn1 = Q6_Wh_vlut16_VbVhR(n1, L1, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_Vh_vsub_VhVh(Q6_V_lo_W(wp1), Q6_V_lo_W(wn1))); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_Vh_vsub_VhVh(Q6_V_hi_W(wp1), Q6_V_hi_W(wn1))); \
+            } while (0)
+
+            HVX_BITCOS_TSAR_STEP(act0, a0e, a0o);
+            HVX_BITCOS_TSAR_STEP(act1, a1e, a1o);
+            HVX_BITCOS_TSAR_STEP(act2, a2e, a2o);
+            HVX_BITCOS_TSAR_STEP(act3, a3e, a3o);
+            #undef HVX_BITCOS_TSAR_STEP
+        }
+
+        #define HVX_BITCOS_TSAR_WIDEN(AE, AO, BASE) do { \
+            HVX_VectorPair lin = Q6_W_vshuff_VVR((AO), (AE), -2); \
+            HVX_VectorPair w01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(lin)); \
+            HVX_VectorPair w23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(lin)); \
+            vo[(BASE) + 0u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 0u], Q6_V_lo_W(w01)); \
+            vo[(BASE) + 1u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 1u], Q6_V_hi_W(w01)); \
+            vo[(BASE) + 2u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 2u], Q6_V_lo_W(w23)); \
+            vo[(BASE) + 3u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 3u], Q6_V_hi_W(w23)); \
+        } while (0)
+
+        HVX_BITCOS_TSAR_WIDEN(a0e, a0o, 0u);
+        HVX_BITCOS_TSAR_WIDEN(a1e, a1o, 4u);
+        HVX_BITCOS_TSAR_WIDEN(a2e, a2o, 8u);
+        HVX_BITCOS_TSAR_WIDEN(a3e, a3o, 12u);
+        #undef HVX_BITCOS_TSAR_WIDEN
+    }
 }
 
 #endif /* __HVX_ARCH__ */

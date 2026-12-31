@@ -190,12 +190,73 @@ static int suite4_lut_build_throughput() {
     return (luts[30] == static_cast<int16_t>(act[0] + act[1] + act[2] + act[3])) ? 0 : 1;
 }
 
+static int suite5_tsar_zero_lut_gemv_and_batched() {
+    const uint32_t valid_rows = 121;
+    const uint32_t k_cols     = 1536;
+    const uint32_t valid_k    = 1531;
+    const uint32_t n_groups   = k_cols / HVX_BITCOS_GROUP_K;
+
+    std::vector<int8_t> w(valid_rows * k_cols, 0);
+    std::vector<int8_t> act0(k_cols), act1(k_cols), act2(k_cols), act3(k_cols);
+    uint32_t rng = 0x55AA1234u;
+    for (uint32_t r = 0; r < valid_rows; ++r) {
+        for (uint32_t k = 0; k < valid_k; ++k) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t v = (rng >> 20) % 3u;
+            w[r * k_cols + k] = (r == 5) ? 0 : static_cast<int8_t>(static_cast<int32_t>(v) - 1);
+        }
+    }
+    int8_t * acts[4] = { act0.data(), act1.data(), act2.data(), act3.data() };
+    for (int c = 0; c < 4; ++c) {
+        for (uint32_t k = 0; k < k_cols; ++k) {
+            rng = rng * 1664525u + 1013904223u;
+            acts[c][k] = static_cast<int8_t>(static_cast<int32_t>((rng >> 24) % 255u) - 127);
+        }
+    }
+
+    std::vector<uint8_t> tiles(n_groups * HVX_BITCOS_TILE_BYTES, 0);
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const uint32_t k0 = g * HVX_BITCOS_GROUP_K;
+        const uint32_t vk = (k0 < valid_k) ? ((valid_k - k0 < 8u) ? (valid_k - k0) : 8u) : 0u;
+        hvx_bitcos_pack_tile128x8(tiles.data() + g * HVX_BITCOS_TILE_BYTES, w.data() + k0, k_cols, valid_rows, vk);
+    }
+
+    int32_t out1[HVX_BITCOS_M] = {};
+    int32_t out4[4u * HVX_BITCOS_M] = {};
+    hvx_bitcos_tsar_gemv_128x1_i32_scalar(out1, tiles.data(), act0.data(), n_groups);
+    hvx_bitcos_tsar_gemv_128x4_i32_scalar(out4, tiles.data(), act0.data(), act1.data(), act2.data(), act3.data(), n_groups);
+
+    int32_t max_diff = 0;
+    for (int c = 0; c < 4; ++c) {
+        for (uint32_t r = 0; r < HVX_BITCOS_M; ++r) {
+            int32_t ref = 0;
+            if (r < valid_rows) {
+                for (uint32_t k = 0; k < valid_k; ++k) {
+                    ref += static_cast<int32_t>(w[r * k_cols + k]) * static_cast<int32_t>(acts[c][k]);
+                }
+            }
+            const int32_t d4 = std::abs(out4[c * HVX_BITCOS_M + r] - ref);
+            if (d4 > max_diff) max_diff = d4;
+            if (c == 0) {
+                const int32_t d1 = std::abs(out1[r] - ref);
+                if (d1 > max_diff) max_diff = d1;
+            }
+        }
+    }
+    if (out1[5] != 0 || out4[5] != 0) max_diff += 1;
+
+    std::printf("[Suite 5] T-SAR Zero-LUT 128x1 & 128x4 GEMV (K=%u/%u): max_diff=%d zero_row=%d\n",
+        valid_k, k_cols, max_diff, out1[5]);
+    return (max_diff == 0) ? 0 : 1;
+}
+
 int main() {
     int fails = 0;
     fails += suite1_compact_stream_bpw_and_roundtrip();
     fails += suite2_exact_gemv_and_tail_padding();
     fails += suite3_worst_case_overflow_and_allzero();
     fails += suite4_lut_build_throughput();
-    std::printf("HVX_BITCOS_TERNARY_SUITES_PASSED=%d/4 FAILS=%d\n", 4 - fails, fails);
+    fails += suite5_tsar_zero_lut_gemv_and_batched();
+    std::printf("HVX_BITCOS_TERNARY_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
     return fails ? 1 : 0;
 }
