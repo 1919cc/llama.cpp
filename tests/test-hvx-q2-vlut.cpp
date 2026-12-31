@@ -294,6 +294,80 @@ static int test_tsar_zero_lut_equivalence() {
     return 0;
 }
 
+static int test_tsar_zero_lut_batched_128x4() {
+    const uint32_t ks[2] = { 259u, 1536u };
+    uint32_t rng = 0x76543210u;
+
+    for (uint32_t ki = 0; ki < 2; ++ki) {
+        const uint32_t K = ks[ki];
+        std::vector<int8_t> acts[4];
+        for (int c = 0; c < 4; ++c) {
+            acts[c].resize(K);
+            for (uint32_t k = 0; k < K; ++k) {
+                rng = rng * 1664525u + 1013904223u;
+                acts[c][k] = (k == 0 && c == 0) ? (int8_t) -128 : (int8_t)((int32_t)((rng >> 24) % 255u) - 127);
+            }
+        }
+
+        // Q1_0 128x4
+        {
+            const uint32_t nb = hvx_q1_0_n_bytes_for_k(K);
+            std::vector<uint8_t> pk((size_t) nb * HVX_Q2_VLUT_TILE_ROWS);
+            for (size_t i = 0; i < pk.size(); ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                pk[i] = (uint8_t) (rng >> 24);
+            }
+            std::vector<int32_t> o_ref(4u * HVX_Q2_VLUT_TILE_ROWS, 0), o_tsar(4u * HVX_Q2_VLUT_TILE_ROWS, 0);
+            for (int c = 0; c < 4; ++c) {
+                std::vector<int16_t> lut((size_t) hvx_q1_0_n_nibbles_for_k(K) * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+                hvx_q1_0_build_lut(lut.data(), acts[c].data(), K);
+                hvx_vlut16_nibble_gemv_128x1_scalar(o_ref.data() + (size_t) c * HVX_Q2_VLUT_TILE_ROWS, pk.data(), lut.data(), nb);
+            }
+            hvx_q1_0_tsar_gemv_128x4_scalar(o_tsar.data(), pk.data(), acts[0].data(), acts[1].data(), acts[2].data(), acts[3].data(), K);
+            if (std::memcmp(o_ref.data(), o_tsar.data(), o_ref.size() * sizeof(int32_t)) != 0) {
+                std::printf("FAIL suite6: Q1_0 128x4 mismatch K=%u\n", K);
+                return 1;
+            }
+        }
+
+        // Q2_0 & Q2_K 128x4
+        {
+            const uint32_t nb = hvx_q2_n_bytes_for_k(K);
+            std::vector<uint8_t> pk((size_t) nb * HVX_Q2_VLUT_TILE_ROWS);
+            for (size_t i = 0; i < pk.size(); ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                pk[i] = (uint8_t) (rng >> 24);
+            }
+            std::vector<int32_t> o_ref(4u * HVX_Q2_VLUT_TILE_ROWS, 0), o_tsar(4u * HVX_Q2_VLUT_TILE_ROWS, 0);
+            for (int c = 0; c < 4; ++c) {
+                std::vector<int16_t> lut((size_t) hvx_q2_n_nibbles_for_k(K) * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+                hvx_q2_0_sym_build_lut(lut.data(), acts[c].data(), K);
+                hvx_vlut16_nibble_gemv_128x1_scalar(o_ref.data() + (size_t) c * HVX_Q2_VLUT_TILE_ROWS, pk.data(), lut.data(), nb);
+            }
+            hvx_q2_0_tsar_gemv_128x4_scalar(o_tsar.data(), pk.data(), acts[0].data(), acts[1].data(), acts[2].data(), acts[3].data(), K);
+            if (std::memcmp(o_ref.data(), o_tsar.data(), o_ref.size() * sizeof(int32_t)) != 0) {
+                std::printf("FAIL suite6: Q2_0 128x4 mismatch K=%u\n", K);
+                return 1;
+            }
+
+            int32_t ref_sums[4] = {}, tsar_sums[4] = {};
+            for (int c = 0; c < 4; ++c) {
+                std::vector<int16_t> lut((size_t) hvx_q2_n_nibbles_for_k(K) * HVX_Q2_VLUT_LUT_I16_STRIDE, 0);
+                ref_sums[c] = hvx_q2_k_u2_build_lut(lut.data(), acts[c].data(), K);
+                hvx_vlut16_nibble_gemv_128x1_scalar(o_ref.data() + (size_t) c * HVX_Q2_VLUT_TILE_ROWS, pk.data(), lut.data(), nb);
+            }
+            hvx_q2_k_tsar_gemv_128x4_scalar(o_tsar.data(), tsar_sums, pk.data(), acts[0].data(), acts[1].data(), acts[2].data(), acts[3].data(), K);
+            if (std::memcmp(ref_sums, tsar_sums, sizeof(ref_sums)) != 0 ||
+                std::memcmp(o_ref.data(), o_tsar.data(), o_ref.size() * sizeof(int32_t)) != 0) {
+                std::printf("FAIL suite6: Q2_K 128x4 mismatch K=%u\n", K);
+                return 1;
+            }
+        }
+    }
+    std::printf("PASS suite6: T-SAR zero-LUT batched 128x4 Q1_0 / Q2_0 / Q2_K exactness (K=259,1536)\n");
+    return 0;
+}
+
 int main() {
     int fails = 0;
     fails += test_q1_0_pack_and_gemv();
@@ -301,6 +375,7 @@ int main() {
     fails += test_q2_k_asymmetric_dequant();
     fails += test_worst_case_int16_overflow_guard();
     fails += test_tsar_zero_lut_equivalence();
-    std::printf("HVX_Q2_VLUT_SUITES_PASSED=%d/5 FAILS=%d\n", 5 - fails, fails);
+    fails += test_tsar_zero_lut_batched_128x4();
+    std::printf("HVX_Q2_VLUT_SUITES_PASSED=%d/6 FAILS=%d\n", 6 - fails, fails);
     return fails ? 1 : 0;
 }

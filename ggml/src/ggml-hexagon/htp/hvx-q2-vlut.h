@@ -377,6 +377,55 @@ static inline int32_t hvx_q2_k_tsar_gemv_128x1_scalar(
     return act_sum;
 }
 
+static inline void hvx_q1_0_tsar_gemv_128x4_scalar(
+        int32_t * __restrict__ out4,
+        const uint8_t * __restrict__ pk,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t k_cols) {
+    hvx_q1_0_tsar_gemv_128x1_scalar(out4 + 0u * HVX_Q2_VLUT_TILE_ROWS, pk, act0, k_cols);
+    hvx_q1_0_tsar_gemv_128x1_scalar(out4 + 1u * HVX_Q2_VLUT_TILE_ROWS, pk, act1, k_cols);
+    hvx_q1_0_tsar_gemv_128x1_scalar(out4 + 2u * HVX_Q2_VLUT_TILE_ROWS, pk, act2, k_cols);
+    hvx_q1_0_tsar_gemv_128x1_scalar(out4 + 3u * HVX_Q2_VLUT_TILE_ROWS, pk, act3, k_cols);
+}
+
+static inline void hvx_q2_0_tsar_gemv_128x4_scalar(
+        int32_t * __restrict__ out4,
+        const uint8_t * __restrict__ pk,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t k_cols) {
+    hvx_q2_0_tsar_gemv_128x1_scalar(out4 + 0u * HVX_Q2_VLUT_TILE_ROWS, pk, act0, k_cols);
+    hvx_q2_0_tsar_gemv_128x1_scalar(out4 + 1u * HVX_Q2_VLUT_TILE_ROWS, pk, act1, k_cols);
+    hvx_q2_0_tsar_gemv_128x1_scalar(out4 + 2u * HVX_Q2_VLUT_TILE_ROWS, pk, act2, k_cols);
+    hvx_q2_0_tsar_gemv_128x1_scalar(out4 + 3u * HVX_Q2_VLUT_TILE_ROWS, pk, act3, k_cols);
+}
+
+static inline void hvx_q2_k_tsar_gemv_128x4_scalar(
+        int32_t * __restrict__ out4,
+        int32_t * __restrict__ act_sums4,
+        const uint8_t * __restrict__ pk,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t k_cols) {
+    const int32_t s0 = hvx_q2_k_tsar_gemv_128x1_scalar(out4 + 0u * HVX_Q2_VLUT_TILE_ROWS, pk, act0, k_cols);
+    const int32_t s1 = hvx_q2_k_tsar_gemv_128x1_scalar(out4 + 1u * HVX_Q2_VLUT_TILE_ROWS, pk, act1, k_cols);
+    const int32_t s2 = hvx_q2_k_tsar_gemv_128x1_scalar(out4 + 2u * HVX_Q2_VLUT_TILE_ROWS, pk, act2, k_cols);
+    const int32_t s3 = hvx_q2_k_tsar_gemv_128x1_scalar(out4 + 3u * HVX_Q2_VLUT_TILE_ROWS, pk, act3, k_cols);
+    if (act_sums4 != NULL) {
+        act_sums4[0] = s0;
+        act_sums4[1] = s1;
+        act_sums4[2] = s2;
+        act_sums4[3] = s3;
+    }
+}
+
 #ifdef __HEXAGON_ARCH__
 
 // T-SAR in-register HVX basis tables at even halfwords 2*c (c=0..15) for single-pass
@@ -809,6 +858,260 @@ static inline void hvx_vlut16_nibble_gemv_128x4(
     vo[ 4] = o10; vo[ 5] = o11; vo[ 6] = o12; vo[ 7] = o13;
     vo[ 8] = o20; vo[ 9] = o21; vo[10] = o22; vo[11] = o23;
     vo[12] = o30; vo[13] = o31; vo[14] = o32; vo[15] = o33;
+}
+
+// T-SAR zero-LUT-memory batched 128x4 HVX GEMM for Q1_0 (1.000 bpw, MTP/speculative n=4).
+// Accumulates widened int32 outputs directly into out4 per chunk to minimize HVX register pressure.
+static inline void hvx_q1_0_tsar_gemv_128x4(
+        int32_t * __restrict__ out4,
+        const HVX_Vector * __restrict__ pk,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t k_cols) {
+    HVX_Vector * vo = (HVX_Vector *) out4;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    for (uint32_t k = 0; k < 16u; ++k) {
+        vo[k] = v_zero;
+    }
+
+    const HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector b0   = *(const HVX_Vector *) hvx_q1_0_tsar_b0;
+    const HVX_Vector b1   = *(const HVX_Vector *) hvx_q1_0_tsar_b1;
+    const HVX_Vector b2   = *(const HVX_Vector *) hvx_q1_0_tsar_b2;
+    const HVX_Vector b3   = *(const HVX_Vector *) hvx_q1_0_tsar_b3;
+    const uint32_t n_bytes    = hvx_q1_0_n_bytes_for_k(k_cols);
+    const uint32_t full_bytes = k_cols >> 3;
+
+    for (uint32_t g0 = 0; g0 < n_bytes; g0 += HVX_Q2_VLUT_ACC_CHUNK_BYTES) {
+        const uint32_t g1 = (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES < n_bytes)
+            ? (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES) : n_bytes;
+        HVX_Vector a0e = Q6_V_vzero(), a0o = Q6_V_vzero();
+        HVX_Vector a1e = Q6_V_vzero(), a1o = Q6_V_vzero();
+        HVX_Vector a2e = Q6_V_vzero(), a2o = Q6_V_vzero();
+        HVX_Vector a3e = Q6_V_vzero(), a3o = Q6_V_vzero();
+
+        for (uint32_t g = g0; g < g1; ++g) {
+            const HVX_Vector v  = pk[g];
+            const HVX_Vector c0 = Q6_V_vand_VV(v, v_0f);
+            const HVX_Vector c1 = Q6_Vub_vlsr_VubR(v, 4);
+            const uint32_t kb   = g << 3;
+
+            #define HVX_Q1_TSAR4_STEP(ACT, AE, AO) do { \
+                HVX_Vector l0, l1; \
+                if (g < full_bytes) { \
+                    l0 = hvx_q1_0_build_lut_vec_hvx(b0, b1, b2, b3, (ACT)[kb + 0u], (ACT)[kb + 1u], (ACT)[kb + 2u], (ACT)[kb + 3u]); \
+                    l1 = hvx_q1_0_build_lut_vec_hvx(b0, b1, b2, b3, (ACT)[kb + 4u], (ACT)[kb + 5u], (ACT)[kb + 6u], (ACT)[kb + 7u]); \
+                } else { \
+                    l0 = hvx_q1_0_build_lut_vec_hvx(b0, b1, b2, b3, \
+                        (kb + 0u < k_cols) ? (ACT)[kb + 0u] : 0, (kb + 1u < k_cols) ? (ACT)[kb + 1u] : 0, \
+                        (kb + 2u < k_cols) ? (ACT)[kb + 2u] : 0, (kb + 3u < k_cols) ? (ACT)[kb + 3u] : 0); \
+                    l1 = hvx_q1_0_build_lut_vec_hvx(b0, b1, b2, b3, \
+                        (kb + 4u < k_cols) ? (ACT)[kb + 4u] : 0, (kb + 5u < k_cols) ? (ACT)[kb + 5u] : 0, \
+                        (kb + 6u < k_cols) ? (ACT)[kb + 6u] : 0, (kb + 7u < k_cols) ? (ACT)[kb + 7u] : 0); \
+                } \
+                HVX_VectorPair p0 = Q6_Wh_vlut16_VbVhR(c0, l0, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_V_lo_W(p0)); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_V_hi_W(p0)); \
+                HVX_VectorPair p1 = Q6_Wh_vlut16_VbVhR(c1, l1, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_V_lo_W(p1)); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_V_hi_W(p1)); \
+            } while (0)
+
+            HVX_Q1_TSAR4_STEP(act0, a0e, a0o);
+            HVX_Q1_TSAR4_STEP(act1, a1e, a1o);
+            HVX_Q1_TSAR4_STEP(act2, a2e, a2o);
+            HVX_Q1_TSAR4_STEP(act3, a3e, a3o);
+            #undef HVX_Q1_TSAR4_STEP
+        }
+
+        #define HVX_Q2_TSAR4_WIDEN(AE, AO, BASE) do { \
+            HVX_VectorPair lin = Q6_W_vshuff_VVR((AO), (AE), -2); \
+            HVX_VectorPair w01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(lin)); \
+            HVX_VectorPair w23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(lin)); \
+            vo[(BASE) + 0u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 0u], Q6_V_lo_W(w01)); \
+            vo[(BASE) + 1u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 1u], Q6_V_hi_W(w01)); \
+            vo[(BASE) + 2u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 2u], Q6_V_lo_W(w23)); \
+            vo[(BASE) + 3u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 3u], Q6_V_hi_W(w23)); \
+        } while (0)
+
+        HVX_Q2_TSAR4_WIDEN(a0e, a0o, 0u);
+        HVX_Q2_TSAR4_WIDEN(a1e, a1o, 4u);
+        HVX_Q2_TSAR4_WIDEN(a2e, a2o, 8u);
+        HVX_Q2_TSAR4_WIDEN(a3e, a3o, 12u);
+        #undef HVX_Q2_TSAR4_WIDEN
+    }
+}
+
+// T-SAR zero-LUT-memory batched 128x4 HVX GEMM for symmetric Q2_0 (2.000 bpw, 2-op LUT synthesis).
+static inline void hvx_q2_0_tsar_gemv_128x4(
+        int32_t * __restrict__ out4,
+        const HVX_Vector * __restrict__ pk,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t k_cols) {
+    HVX_Vector * vo = (HVX_Vector *) out4;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    for (uint32_t k = 0; k < 16u; ++k) {
+        vo[k] = v_zero;
+    }
+
+    const HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector b0   = *(const HVX_Vector *) hvx_q2_0_sym_tsar_b0;
+    const HVX_Vector b1   = *(const HVX_Vector *) hvx_q2_0_sym_tsar_b1;
+    const uint32_t n_bytes    = hvx_q2_n_bytes_for_k(k_cols);
+    const uint32_t full_bytes = k_cols >> 2;
+
+    for (uint32_t g0 = 0; g0 < n_bytes; g0 += HVX_Q2_VLUT_ACC_CHUNK_BYTES) {
+        const uint32_t g1 = (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES < n_bytes)
+            ? (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES) : n_bytes;
+        HVX_Vector a0e = Q6_V_vzero(), a0o = Q6_V_vzero();
+        HVX_Vector a1e = Q6_V_vzero(), a1o = Q6_V_vzero();
+        HVX_Vector a2e = Q6_V_vzero(), a2o = Q6_V_vzero();
+        HVX_Vector a3e = Q6_V_vzero(), a3o = Q6_V_vzero();
+
+        for (uint32_t g = g0; g < g1; ++g) {
+            const HVX_Vector v  = pk[g];
+            const HVX_Vector c0 = Q6_V_vand_VV(v, v_0f);
+            const HVX_Vector c1 = Q6_Vub_vlsr_VubR(v, 4);
+            const uint32_t kb   = g << 2;
+
+            #define HVX_Q2S_TSAR4_STEP(ACT, AE, AO) do { \
+                HVX_Vector l0, l1; \
+                if (g < full_bytes) { \
+                    l0 = hvx_q2_build_lut_vec_hvx(b0, b1, (ACT)[kb + 0u], (ACT)[kb + 1u]); \
+                    l1 = hvx_q2_build_lut_vec_hvx(b0, b1, (ACT)[kb + 2u], (ACT)[kb + 3u]); \
+                } else { \
+                    l0 = hvx_q2_build_lut_vec_hvx(b0, b1, \
+                        (kb + 0u < k_cols) ? (ACT)[kb + 0u] : 0, (kb + 1u < k_cols) ? (ACT)[kb + 1u] : 0); \
+                    l1 = hvx_q2_build_lut_vec_hvx(b0, b1, \
+                        (kb + 2u < k_cols) ? (ACT)[kb + 2u] : 0, (kb + 3u < k_cols) ? (ACT)[kb + 3u] : 0); \
+                } \
+                HVX_VectorPair p0 = Q6_Wh_vlut16_VbVhR(c0, l0, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_V_lo_W(p0)); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_V_hi_W(p0)); \
+                HVX_VectorPair p1 = Q6_Wh_vlut16_VbVhR(c1, l1, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_V_lo_W(p1)); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_V_hi_W(p1)); \
+            } while (0)
+
+            HVX_Q2S_TSAR4_STEP(act0, a0e, a0o);
+            HVX_Q2S_TSAR4_STEP(act1, a1e, a1o);
+            HVX_Q2S_TSAR4_STEP(act2, a2e, a2o);
+            HVX_Q2S_TSAR4_STEP(act3, a3e, a3o);
+            #undef HVX_Q2S_TSAR4_STEP
+        }
+
+        #define HVX_Q2_TSAR4_WIDEN(AE, AO, BASE) do { \
+            HVX_VectorPair lin = Q6_W_vshuff_VVR((AO), (AE), -2); \
+            HVX_VectorPair w01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(lin)); \
+            HVX_VectorPair w23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(lin)); \
+            vo[(BASE) + 0u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 0u], Q6_V_lo_W(w01)); \
+            vo[(BASE) + 1u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 1u], Q6_V_hi_W(w01)); \
+            vo[(BASE) + 2u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 2u], Q6_V_lo_W(w23)); \
+            vo[(BASE) + 3u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 3u], Q6_V_hi_W(w23)); \
+        } while (0)
+
+        HVX_Q2_TSAR4_WIDEN(a0e, a0o, 0u);
+        HVX_Q2_TSAR4_WIDEN(a1e, a1o, 4u);
+        HVX_Q2_TSAR4_WIDEN(a2e, a2o, 8u);
+        HVX_Q2_TSAR4_WIDEN(a3e, a3o, 12u);
+        #undef HVX_Q2_TSAR4_WIDEN
+    }
+}
+
+// T-SAR zero-LUT-memory batched 128x4 HVX GEMM for unsigned Q2_K (2.000 bpw, 2-op LUT synthesis).
+// Also populates act_sums4[0..3] for asymmetric -m * sum(x) correction.
+static inline void hvx_q2_k_tsar_gemv_128x4(
+        int32_t * __restrict__ out4,
+        int32_t * __restrict__ act_sums4,
+        const HVX_Vector * __restrict__ pk,
+        const int8_t * __restrict__ act0,
+        const int8_t * __restrict__ act1,
+        const int8_t * __restrict__ act2,
+        const int8_t * __restrict__ act3,
+        uint32_t k_cols) {
+    HVX_Vector * vo = (HVX_Vector *) out4;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    for (uint32_t k = 0; k < 16u; ++k) {
+        vo[k] = v_zero;
+    }
+
+    const HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector b0   = *(const HVX_Vector *) hvx_q2_k_u2_tsar_b0;
+    const HVX_Vector b1   = *(const HVX_Vector *) hvx_q2_k_u2_tsar_b1;
+    const uint32_t n_bytes    = hvx_q2_n_bytes_for_k(k_cols);
+    const uint32_t full_bytes = k_cols >> 2;
+    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+
+    for (uint32_t g0 = 0; g0 < n_bytes; g0 += HVX_Q2_VLUT_ACC_CHUNK_BYTES) {
+        const uint32_t g1 = (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES < n_bytes)
+            ? (g0 + HVX_Q2_VLUT_ACC_CHUNK_BYTES) : n_bytes;
+        HVX_Vector a0e = Q6_V_vzero(), a0o = Q6_V_vzero();
+        HVX_Vector a1e = Q6_V_vzero(), a1o = Q6_V_vzero();
+        HVX_Vector a2e = Q6_V_vzero(), a2o = Q6_V_vzero();
+        HVX_Vector a3e = Q6_V_vzero(), a3o = Q6_V_vzero();
+
+        for (uint32_t g = g0; g < g1; ++g) {
+            const HVX_Vector v  = pk[g];
+            const HVX_Vector c0 = Q6_V_vand_VV(v, v_0f);
+            const HVX_Vector c1 = Q6_Vub_vlsr_VubR(v, 4);
+            const uint32_t kb   = g << 2;
+
+            #define HVX_Q2K_TSAR4_STEP(ACT, AE, AO, SUM) do { \
+                int8_t t0, t1, t2, t3; \
+                if (g < full_bytes) { \
+                    t0 = (ACT)[kb + 0u]; t1 = (ACT)[kb + 1u]; \
+                    t2 = (ACT)[kb + 2u]; t3 = (ACT)[kb + 3u]; \
+                } else { \
+                    t0 = (kb + 0u < k_cols) ? (ACT)[kb + 0u] : 0; \
+                    t1 = (kb + 1u < k_cols) ? (ACT)[kb + 1u] : 0; \
+                    t2 = (kb + 2u < k_cols) ? (ACT)[kb + 2u] : 0; \
+                    t3 = (kb + 3u < k_cols) ? (ACT)[kb + 3u] : 0; \
+                } \
+                (SUM) += (int32_t) t0 + (int32_t) t1 + (int32_t) t2 + (int32_t) t3; \
+                HVX_Vector l0 = hvx_q2_build_lut_vec_hvx(b0, b1, t0, t1); \
+                HVX_Vector l1 = hvx_q2_build_lut_vec_hvx(b0, b1, t2, t3); \
+                HVX_VectorPair p0 = Q6_Wh_vlut16_VbVhR(c0, l0, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_V_lo_W(p0)); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_V_hi_W(p0)); \
+                HVX_VectorPair p1 = Q6_Wh_vlut16_VbVhR(c1, l1, 0); \
+                (AE) = Q6_Vh_vadd_VhVh((AE), Q6_V_lo_W(p1)); \
+                (AO) = Q6_Vh_vadd_VhVh((AO), Q6_V_hi_W(p1)); \
+            } while (0)
+
+            HVX_Q2K_TSAR4_STEP(act0, a0e, a0o, s0);
+            HVX_Q2K_TSAR4_STEP(act1, a1e, a1o, s1);
+            HVX_Q2K_TSAR4_STEP(act2, a2e, a2o, s2);
+            HVX_Q2K_TSAR4_STEP(act3, a3e, a3o, s3);
+            #undef HVX_Q2K_TSAR4_STEP
+        }
+
+        #define HVX_Q2_TSAR4_WIDEN(AE, AO, BASE) do { \
+            HVX_VectorPair lin = Q6_W_vshuff_VVR((AO), (AE), -2); \
+            HVX_VectorPair w01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(lin)); \
+            HVX_VectorPair w23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(lin)); \
+            vo[(BASE) + 0u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 0u], Q6_V_lo_W(w01)); \
+            vo[(BASE) + 1u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 1u], Q6_V_hi_W(w01)); \
+            vo[(BASE) + 2u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 2u], Q6_V_lo_W(w23)); \
+            vo[(BASE) + 3u] = Q6_Vw_vadd_VwVw(vo[(BASE) + 3u], Q6_V_hi_W(w23)); \
+        } while (0)
+
+        HVX_Q2_TSAR4_WIDEN(a0e, a0o, 0u);
+        HVX_Q2_TSAR4_WIDEN(a1e, a1o, 4u);
+        HVX_Q2_TSAR4_WIDEN(a2e, a2o, 8u);
+        HVX_Q2_TSAR4_WIDEN(a3e, a3o, 12u);
+        #undef HVX_Q2_TSAR4_WIDEN
+    }
+    if (act_sums4 != NULL) {
+        act_sums4[0] = s0;
+        act_sums4[1] = s1;
+        act_sums4[2] = s2;
+        act_sums4[3] = s3;
+    }
 }
 
 #endif /* __HEXAGON_ARCH__ */
