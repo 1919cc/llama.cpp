@@ -312,6 +312,11 @@ size_t htp_ext_compressed_nbytes(size_t n_elems, htp_ext_comp_mode mode) {
             const size_t n_blocks = (n_elems + 31u) / 32u;
             return n_blocks * 20u;
         }
+        case HTP_EXT_COMP_KV2_KITTY: {
+            // 26 bytes per 64-element block: 2B d + 2B m + 2B outlier idx + 4B FP16 outliers + 16B 2-bit bulk
+            const size_t n_blocks = (n_elems + 63u) / 64u;
+            return n_blocks * 26u;
+        }
         case HTP_EXT_COMP_NONE:
         default:
             return n_elems * sizeof(float);
@@ -438,6 +443,84 @@ size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode
             return needed;
         }
 
+        case HTP_EXT_COMP_KV2_KITTY: {
+            // Kitty (arXiv:2511.18643): dynamic top-2 FP16 outlier boost + asymmetric 2-bit bulk
+            const size_t n_blocks = (n_elems + 63u) / 64u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 64u;
+                const size_t cnt  = (std::min)(size_t(64u), n_elems - base);
+                float vals[64] = {};
+                for (size_t j = 0; j < cnt; ++j) {
+                    const float v = src[base + j];
+                    vals[j] = std::isfinite(v) ? v : 0.0f;
+                }
+
+                // Select top-2 outlier channels by magnitude within active elements
+                uint8_t idx0 = 0xffu;
+                uint8_t idx1 = 0xffu;
+                float   abs0 = -1.0f;
+                float   abs1 = -1.0f;
+                for (size_t j = 0; j < cnt; ++j) {
+                    const float a = std::fabs(vals[j]);
+                    if (a > abs0) {
+                        abs1 = abs0;
+                        idx1 = idx0;
+                        abs0 = a;
+                        idx0 = (uint8_t) j;
+                    } else if (a > abs1) {
+                        abs1 = a;
+                        idx1 = (uint8_t) j;
+                    }
+                }
+
+                // Compute bulk [vmin, vmax] excluding the boosted outlier channels
+                float vmin = 0.0f;
+                float vmax = 0.0f;
+                bool  have_bulk = false;
+                for (size_t j = 0; j < cnt; ++j) {
+                    if ((uint8_t) j == idx0 || (uint8_t) j == idx1) {
+                        continue;
+                    }
+                    if (!have_bulk) {
+                        vmin = vmax = vals[j];
+                        have_bulk = true;
+                    } else {
+                        if (vals[j] < vmin) vmin = vals[j];
+                        if (vals[j] > vmax) vmax = vals[j];
+                    }
+                }
+
+                const float    raw_d   = have_bulk ? ((vmax - vmin) / 3.0f) : 0.0f;
+                const uint16_t d_f16   = ggml_fp32_to_fp16(raw_d);
+                const uint16_t m_f16   = ggml_fp32_to_fp16(vmin);
+                const float    d       = ggml_fp16_to_fp32(d_f16);
+                const float    m       = ggml_fp16_to_fp32(m_f16);
+                const float    inv_d   = d > 0.0f ? (1.0f / d) : 0.0f;
+                const uint16_t v0_f16  = idx0 < 64u ? ggml_fp32_to_fp16(vals[idx0]) : 0u;
+                const uint16_t v1_f16  = idx1 < 64u ? ggml_fp32_to_fp16(vals[idx1]) : 0u;
+
+                uint8_t * blk = dst + b * 26u;
+                std::memcpy(blk + 0u, &d_f16,  sizeof(uint16_t));
+                std::memcpy(blk + 2u, &m_f16,  sizeof(uint16_t));
+                blk[4] = idx0;
+                blk[5] = idx1;
+                std::memcpy(blk + 6u, &v0_f16, sizeof(uint16_t));
+                std::memcpy(blk + 8u, &v1_f16, sizeof(uint16_t));
+
+                uint8_t * qs = blk + 10u;
+                std::memset(qs, 0, 16u);
+                for (size_t j = 0; j < cnt; ++j) {
+                    if ((uint8_t) j == idx0 || (uint8_t) j == idx1) {
+                        continue;
+                    }
+                    long q = std::lround((vals[j] - m) * inv_d);
+                    if (q < 0) q = 0; else if (q > 3) q = 3;
+                    qs[j >> 2] |= (uint8_t) ((q & 3) << ((j & 3u) * 2u));
+                }
+            }
+            return needed;
+        }
+
         default:
             return 0;
     }
@@ -534,6 +617,37 @@ bool htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elem
             return true;
         }
 
+        case HTP_EXT_COMP_KV2_KITTY: {
+            const size_t n_blocks = (n_elems + 63u) / 64u;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t base = b * 64u;
+                const size_t cnt  = (std::min)(size_t(64u), n_elems - base);
+                const uint8_t * blk = src + b * 26u;
+                uint16_t d_f16 = 0, m_f16 = 0, v0_f16 = 0, v1_f16 = 0;
+                std::memcpy(&d_f16,  blk + 0u, sizeof(uint16_t));
+                std::memcpy(&m_f16,  blk + 2u, sizeof(uint16_t));
+                const uint8_t idx0 = blk[4];
+                const uint8_t idx1 = blk[5];
+                std::memcpy(&v0_f16, blk + 6u, sizeof(uint16_t));
+                std::memcpy(&v1_f16, blk + 8u, sizeof(uint16_t));
+
+                const float d = ggml_fp16_to_fp32(d_f16);
+                const float m = ggml_fp16_to_fp32(m_f16);
+                const uint8_t * qs = blk + 10u;
+                for (size_t j = 0; j < cnt; ++j) {
+                    const uint8_t q = (uint8_t) ((qs[j >> 2] >> ((j & 3u) * 2u)) & 3u);
+                    dst[base + j] = m + (float) q * d;
+                }
+                if (idx0 < cnt) {
+                    dst[base + idx0] = ggml_fp16_to_fp32(v0_f16);
+                }
+                if (idx1 < cnt && idx1 != idx0) {
+                    dst[base + idx1] = ggml_fp16_to_fp32(v1_f16);
+                }
+            }
+            return true;
+        }
+
         default:
             return false;
     }
@@ -560,6 +674,57 @@ bool htp_ext_kv_qjl_dot_f32(
         htp_ext_kv_block_2bit_qjl blk;
         std::memcpy(&blk, wire_k + b * sizeof(blk), sizeof(blk));
         total += (double) htp_ext_kv_dot_2bit_qjl_block(q_blk, &blk, seed_base ^ (uint32_t) b);
+    }
+    *out_dot = (float) total;
+    return true;
+}
+
+bool htp_ext_kv_kitty_dot_f32(
+    const float * q,
+    const uint8_t * wire_k,
+    size_t wire_bytes,
+    size_t n_elems,
+    float * out_dot) {
+    const size_t needed = htp_ext_compressed_nbytes(n_elems, HTP_EXT_COMP_KV2_KITTY);
+    if (!q || !wire_k || !out_dot || wire_bytes < needed) {
+        return false;
+    }
+    const size_t n_blocks = (n_elems + 63u) / 64u;
+    double total = 0.0;
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const size_t base = b * 64u;
+        const size_t cnt  = (std::min)(size_t(64u), n_elems - base);
+        const uint8_t * blk = wire_k + b * 26u;
+        uint16_t d_f16 = 0, m_f16 = 0, v0_f16 = 0, v1_f16 = 0;
+        std::memcpy(&d_f16,  blk + 0u, sizeof(uint16_t));
+        std::memcpy(&m_f16,  blk + 2u, sizeof(uint16_t));
+        const uint8_t idx0 = blk[4];
+        const uint8_t idx1 = blk[5];
+        std::memcpy(&v0_f16, blk + 6u, sizeof(uint16_t));
+        std::memcpy(&v1_f16, blk + 8u, sizeof(uint16_t));
+
+        const double d = (double) ggml_fp16_to_fp32(d_f16);
+        const double m = (double) ggml_fp16_to_fp32(m_f16);
+        const uint8_t * qs = blk + 10u;
+
+        double q_sum  = 0.0;
+        double qk_sum = 0.0;
+        for (size_t j = 0; j < cnt; ++j) {
+            if ((uint8_t) j == idx0 || (uint8_t) j == idx1) {
+                continue;
+            }
+            const double qj = (double) q[base + j];
+            const uint8_t code = (uint8_t) ((qs[j >> 2] >> ((j & 3u) * 2u)) & 3u);
+            q_sum  += qj;
+            qk_sum += qj * (double) code;
+        }
+        total += m * q_sum + d * qk_sum;
+        if (idx0 < cnt) {
+            total += (double) q[base + idx0] * (double) ggml_fp16_to_fp32(v0_f16);
+        }
+        if (idx1 < cnt && idx1 != idx0) {
+            total += (double) q[base + idx1] * (double) ggml_fp16_to_fp32(v1_f16);
+        }
     }
     *out_dot = (float) total;
     return true;
@@ -715,6 +880,7 @@ static double comp_ratio(htp_ext_comp_mode mode) {
         case HTP_EXT_COMP_KV2_TURBO: return (double) sizeof(htp_ext_kv_block_2bit) / 128.0;
         case HTP_EXT_COMP_KV2_QJL:   return (double) sizeof(htp_ext_kv_block_2bit_qjl) / 128.0;
         case HTP_EXT_COMP_W158A4:    return 20.0 / 128.0;
+        case HTP_EXT_COMP_KV2_KITTY: return 26.0 / 256.0;
         case HTP_EXT_COMP_NONE:
         default:                     return 1.0;
     }
@@ -2095,6 +2261,7 @@ double htp_ext_conserve_scheduler::comp_ratio_for(htp_ext_comp_mode mode) {
         case HTP_EXT_COMP_KV2_TURBO: return 12.8;
         case HTP_EXT_COMP_KV2_QJL:   return 8.0;
         case HTP_EXT_COMP_W158A4:    return 6.4;
+        case HTP_EXT_COMP_KV2_KITTY: return 256.0 / 26.0;
     }
     return 1.0;
 }
@@ -2799,4 +2966,140 @@ bool htp_ext_moepic_splitter::split_swiglu_ffn_f32(
         y_total_out[m] = y_soc_out[m] + y_ext_out[m];
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// PDScope Unified SoC/eNPU Pool & Tideway PCIe MoE Seesaw Arbiter
+// ---------------------------------------------------------------------------
+
+htp_ext_pdscope_arbiter::htp_ext_pdscope_arbiter(const htp_ext_pdscope_config & cfg)
+    : cfg_(cfg) {
+    eff_budget_bytes_ = (std::min)(cfg_.soc_vmem_budget_bytes, (uint64_t) UINT64_C(3865470566));
+    if (cfg_.decode_bw_reserve < 0.25) cfg_.decode_bw_reserve = 0.25;
+    if (cfg_.decode_bw_reserve > 0.95) cfg_.decode_bw_reserve = 0.95;
+    if (cfg_.pcie_bw_gbps <= 0.0)      cfg_.pcie_bw_gbps      = 14.0;
+    reset();
+}
+
+void htp_ext_pdscope_arbiter::reset() {
+    stats_ = htp_ext_pdscope_stats {};
+    stats_.effective_budget_bytes = eff_budget_bytes_;
+
+    const uint64_t min_kv = (std::min)(cfg_.min_kv_pool_bytes, eff_budget_bytes_ / 2u);
+    kv_pool_bytes_  = min_kv;
+    moe_pool_bytes_ = eff_budget_bytes_ - kv_pool_bytes_;
+}
+
+void htp_ext_pdscope_arbiter::rebalance_pool(
+        uint64_t              demand_kv_bytes,
+        uint64_t              demand_moe_bytes,
+        htp_ext_pdscope_phase phase) {
+    const uint64_t min_kv  = (std::min)(cfg_.min_kv_pool_bytes,  eff_budget_bytes_ / 2u);
+    const uint64_t min_moe = (std::min)(cfg_.min_moe_pool_bytes, eff_budget_bytes_ - min_kv);
+    const uint64_t max_kv  = eff_budget_bytes_ - min_moe;
+
+    uint64_t target_kv = min_kv;
+    if (phase == HTP_EXT_PDSCOPE_PREFILL) {
+        // Prefill bursts prioritize KV admission while keeping a minimum hot MoE anchor.
+        target_kv = (std::min)(max_kv, (std::max)(min_kv, demand_kv_bytes));
+    } else if (phase == HTP_EXT_PDSCOPE_DECODE) {
+        // Decode prioritizes pinning hot MoE experts while reserving exact active KV footprint.
+        const uint64_t kv_needed  = (std::max)(min_kv, demand_kv_bytes);
+        const uint64_t moe_needed = (std::max)(min_moe, demand_moe_bytes);
+        if (kv_needed + moe_needed <= eff_budget_bytes_) {
+            target_kv = kv_needed;
+        } else {
+            const uint64_t moe_cap = (std::min)(moe_needed, eff_budget_bytes_ - min_kv);
+            target_kv = eff_budget_bytes_ - moe_cap;
+        }
+    } else {
+        // Mixed phase splits proportionally by demand within [min_kv, max_kv].
+        const uint64_t total_demand = demand_kv_bytes + demand_moe_bytes;
+        if (total_demand == 0) {
+            target_kv = min_kv;
+        } else {
+            const double kv_share = (double) demand_kv_bytes / (double) total_demand;
+            target_kv = (uint64_t) ((double) eff_budget_bytes_ * kv_share);
+            if (target_kv < min_kv) target_kv = min_kv;
+            if (target_kv > max_kv) target_kv = max_kv;
+        }
+    }
+
+    const uint64_t target_moe = eff_budget_bytes_ - target_kv;
+    if (target_kv != kv_pool_bytes_ || target_moe != moe_pool_bytes_) {
+        kv_pool_bytes_  = target_kv;
+        moe_pool_bytes_ = target_moe;
+        stats_.n_rebalances++;
+    }
+}
+
+htp_ext_pdscope_step_result htp_ext_pdscope_arbiter::schedule_step(
+        htp_ext_pdscope_phase phase,
+        uint64_t              demand_kv_bytes,
+        uint64_t              demand_moe_bytes,
+        uint64_t              decode_miss_bytes,
+        uint64_t              prefill_xfer_bytes,
+        uint64_t              predicted_prefetch_bytes) {
+    rebalance_pool(demand_kv_bytes, demand_moe_bytes, phase);
+
+    htp_ext_pdscope_step_result res;
+    res.phase          = phase;
+    res.kv_pool_bytes  = kv_pool_bytes_;
+    res.moe_pool_bytes = moe_pool_bytes_;
+
+    res.kv_admitted_bytes   = (std::min)(demand_kv_bytes, kv_pool_bytes_);
+    res.moe_resident_bytes  = (std::min)(demand_moe_bytes, moe_pool_bytes_);
+    res.moe_offloaded_bytes = demand_moe_bytes > res.moe_resident_bytes ? (demand_moe_bytes - res.moe_resident_bytes) : 0u;
+
+    const uint64_t soc_used = res.kv_admitted_bytes + res.moe_resident_bytes;
+    res.vmem_cap_respected  = (soc_used <= eff_budget_bytes_);
+    if (demand_kv_bytes + demand_moe_bytes > eff_budget_bytes_) {
+        stats_.n_vmem_oom_prevented++;
+    }
+    if (soc_used > stats_.peak_soc_used_bytes) {
+        stats_.peak_soc_used_bytes = soc_used;
+    }
+
+    // PDScope PCIe bus seesaw arbitration: protect decode bandwidth during mixed/prefill concurrency
+    if (phase == HTP_EXT_PDSCOPE_MIXED && prefill_xfer_bytes > 0) {
+        res.decode_bw_gbps  = cfg_.pcie_bw_gbps * cfg_.decode_bw_reserve;
+        res.prefill_bw_gbps = cfg_.pcie_bw_gbps * (1.0 - cfg_.decode_bw_reserve);
+    } else if (phase == HTP_EXT_PDSCOPE_PREFILL) {
+        res.decode_bw_gbps  = cfg_.pcie_bw_gbps * cfg_.decode_bw_reserve;
+        res.prefill_bw_gbps = cfg_.pcie_bw_gbps;
+    } else {
+        res.decode_bw_gbps  = cfg_.pcie_bw_gbps;
+        res.prefill_bw_gbps = 0.0;
+    }
+
+    // Tideway cross-layer predictive prefetch hides overlap-bounded bytes behind layer_compute_us
+    const uint64_t max_overlap_bytes = (uint64_t) (res.decode_bw_gbps * 1e3 * cfg_.layer_compute_us);
+    const uint64_t hidden_bytes      = (std::min)(decode_miss_bytes, (std::min)(predicted_prefetch_bytes, max_overlap_bytes));
+    const uint64_t exposed_bytes     = decode_miss_bytes - hidden_bytes;
+
+    res.prefetch_hidden_us = hidden_bytes > 0 ? ((double) hidden_bytes / (res.decode_bw_gbps * 1e3)) : 0.0;
+    res.decode_tpot_us     = exposed_bytes > 0
+        ? (cfg_.pcie_rtt_us + (double) exposed_bytes / (res.decode_bw_gbps * 1e3))
+        : 0.0;
+
+    // Unisolated baseline: decode shares a single FIFO PCIe queue behind prefill_xfer_bytes without Tideway overlap
+    const uint64_t unisolated_bytes = decode_miss_bytes + (phase == HTP_EXT_PDSCOPE_MIXED ? prefill_xfer_bytes : 0u);
+    res.unisolated_tpot_us = unisolated_bytes > 0
+        ? (cfg_.pcie_rtt_us + (double) unisolated_bytes / (cfg_.pcie_bw_gbps * 1e3))
+        : 0.0;
+
+    // Energy saved (mJ): SoC-resident experts avoided PCIe/DDR round-trips (nJ/B -> mJ = 1e-6)
+    res.step_energy_saved_mj = (double) res.moe_resident_bytes * cfg_.pcie_nj_per_byte * 1e-6;
+
+    stats_.n_steps++;
+    stats_.total_prefetch_hit_bytes += hidden_bytes;
+    stats_.total_cold_miss_bytes    += exposed_bytes;
+    stats_.total_energy_saved_mj    += res.step_energy_saved_mj;
+    if (res.decode_tpot_us > stats_.max_decode_tpot_us) {
+        stats_.max_decode_tpot_us = res.decode_tpot_us;
+    }
+    if (res.unisolated_tpot_us > stats_.max_unisolated_tpot_us) {
+        stats_.max_unisolated_tpot_us = res.unisolated_tpot_us;
+    }
+    return res;
 }

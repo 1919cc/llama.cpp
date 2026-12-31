@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #define CHECK(cond)                                                                      \
@@ -1576,6 +1577,168 @@ static int test_bitprefill_w158a4_prefill_codec_and_loopback() {
     return 0;
 }
 
+static int test_kitty_kv2_dynamic_outlier_boost_codec() {
+    // 1. Exact Kitty wire sizing (26 B / 64 elems = 3.25 bpw, 9.85x vs F32) including tail
+    CHECK(htp_ext_compressed_nbytes(64, HTP_EXT_COMP_KV2_KITTY) == 26u);
+    CHECK(htp_ext_compressed_nbytes(70, HTP_EXT_COMP_KV2_KITTY) == 52u);
+    CHECK(htp_ext_compressed_nbytes(1024, HTP_EXT_COMP_KV2_KITTY) == 416u);
+
+    // 2. Heavy-tailed KV tensor with 2 massive outlier channels per 64-elem block (e.g. RoPE / sink channels):
+    // Kitty must beat uniform 2-bit MSE by > 10x and achieve cosine >= 0.996 + accurate direct Q.K dot.
+    constexpr size_t N = 1024;
+    std::vector<float> k(N), q(N), k_kitty(N, 0.0f), k_uniform(N, 0.0f);
+    for (size_t i = 0; i < N; ++i) {
+        float kv = std::sin(0.23f * (float) i) * 0.45f + std::cos(0.11f * (float) i) * 0.25f;
+        if ((i % 64u) == 5u)  kv = 14.5f;
+        if ((i % 64u) == 41u) kv = -12.75f;
+        k[i] = kv;
+        q[i] = std::cos(0.19f * (float) i) * 0.7f + ((i % 64u == 5u) ? 2.5f : 0.0f);
+    }
+
+    std::vector<uint8_t> wire_kitty(htp_ext_compressed_nbytes(N, HTP_EXT_COMP_KV2_KITTY));
+    const size_t w_kitty = htp_ext_compress_f32(k.data(), N, HTP_EXT_COMP_KV2_KITTY, wire_kitty.data(), wire_kitty.size());
+    CHECK(w_kitty == 416u);
+    CHECK(htp_ext_decompress_f32(wire_kitty.data(), w_kitty, N, HTP_EXT_COMP_KV2_KITTY, k_kitty.data()));
+
+    // Reference naive uniform 2-bit per 64-element block without outlier boost
+    for (size_t b = 0; b < N / 64u; ++b) {
+        float mn = k[b * 64u], mx = k[b * 64u];
+        for (size_t j = 1; j < 64u; ++j) {
+            if (k[b * 64u + j] < mn) mn = k[b * 64u + j];
+            if (k[b * 64u + j] > mx) mx = k[b * 64u + j];
+        }
+        const float d = (mx - mn) / 3.0f;
+        for (size_t j = 0; j < 64u; ++j) {
+            long c = d > 0.0f ? std::lround((k[b * 64u + j] - mn) / d) : 0;
+            if (c < 0) c = 0; else if (c > 3) c = 3;
+            k_uniform[b * 64u + j] = mn + (float) c * d;
+        }
+    }
+
+    double mse_kitty = 0.0, mse_unif = 0.0, dot_ref = 0.0, dot_k = 0.0, ns = 0.0, nd = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        const double ek = (double) k[i] - (double) k_kitty[i];
+        const double eu = (double) k[i] - (double) k_uniform[i];
+        mse_kitty += ek * ek;
+        mse_unif  += eu * eu;
+        dot_ref   += (double) q[i] * (double) k[i];
+        dot_k     += (double) k[i] * (double) k_kitty[i];
+        ns        += (double) k[i] * (double) k[i];
+        nd        += (double) k_kitty[i] * (double) k_kitty[i];
+    }
+    CHECK(mse_kitty * 20.0 < mse_unif);
+    CHECK((dot_k / (std::sqrt(ns) * std::sqrt(nd))) >= 0.996);
+
+    // Direct compressed Q.K dot product must match decompressed dot product tightly
+    float direct_dot = 0.0f;
+    CHECK(htp_ext_kv_kitty_dot_f32(q.data(), wire_kitty.data(), w_kitty, N, &direct_dot));
+    double decomp_dot = 0.0;
+    for (size_t i = 0; i < N; ++i) decomp_dot += (double) q[i] * (double) k_kitty[i];
+    CHECK(std::fabs((double) direct_dot - decomp_dot) < 1e-3);
+    CHECK(std::fabs((double) direct_dot - dot_ref) / (std::fabs(dot_ref) + 1e-6) < 0.03);
+
+    // 3. Edge-case reliability: all-zero, NaN/Inf sanitization, non-multiple tail (n = 70), corrupted idx bounds
+    std::vector<float> edge(70, 0.0f);
+    edge[3]  = std::numeric_limits<float>::quiet_NaN();
+    edge[17] = std::numeric_limits<float>::infinity();
+    edge[69] = -4.25f;
+    std::vector<uint8_t> edge_wire(htp_ext_compressed_nbytes(70, HTP_EXT_COMP_KV2_KITTY));
+    CHECK(htp_ext_compress_f32(edge.data(), 70, HTP_EXT_COMP_KV2_KITTY, edge_wire.data(), edge_wire.size()) == 52u);
+    std::vector<float> edge_out(70, -1.0f);
+    CHECK(htp_ext_decompress_f32(edge_wire.data(), 52u, 70, HTP_EXT_COMP_KV2_KITTY, edge_out.data()));
+    for (float v : edge_out) CHECK(std::isfinite(v));
+    CHECK(std::fabs(edge_out[69] - (-4.25f)) < 0.02f);
+
+    // Corrupt wire outlier index (>63) must never OOB
+    edge_wire[4] = 200u;
+    edge_wire[5] = 201u;
+    CHECK(htp_ext_decompress_f32(edge_wire.data(), 52u, 70, HTP_EXT_COMP_KV2_KITTY, edge_out.data()));
+
+    // 4. P2P fabric compressed KV2_KITTY transfer + AER fail-closed
+    const auto caps0 = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 0, true);
+    const auto caps1 = htp_ext_npu_make_profile_caps(HTP_EXT_PROFILE_DRAGONWING_PCIE_M2, 1, true);
+    CHECK((caps0.link_comp_mask & (1u << HTP_EXT_COMP_KV2_KITTY)) != 0u);
+    htp_ext_loopback_device dev0(caps0, 4 * 1024 * 1024, 4, 64 * 1024);
+    htp_ext_loopback_device dev1(caps1, 4 * 1024 * 1024, 4, 64 * 1024);
+    const uint64_t a0 = dev0.alloc_device(N * sizeof(float), 128, HTP_EXT_MEM_KV_CACHE);
+    const uint64_t a1 = dev1.alloc_device(N * sizeof(float), 128, HTP_EXT_MEM_KV_CACHE);
+    CHECK(a0 != 0 && a1 != 0);
+    const uint64_t th = dev0.submit_h2d_f32(a0, k.data(), N, HTP_EXT_COMP_KV2_KITTY);
+    CHECK(th != 0 && dev0.wait_ticket(th));
+    CHECK(dev0.stats().h2d_wire_bytes == 416u);
+
+    htp_transport_endpoint ep0, ep1;
+    ep0.endpoint_id = 0; ep0.caps = caps0;
+    ep1.endpoint_id = 1; ep1.caps = caps1;
+    htp_mhi_transport_session s0(ep0, &dev0);
+    htp_mhi_transport_session s1(ep1, &dev1);
+    htp_mhi_p2p_fabric fabric({ &s0, &s1 });
+    CHECK(fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_KV2_KITTY));
+    CHECK(fabric.stats().wire_bytes == 416u);
+    s1.inject_aer_fault();
+    CHECK(!fabric.p2p_copy_f32_compressed(0, a0, 1, a1, N, HTP_P2P_WIRE_KV2_KITTY));
+    CHECK(fabric.stats().n_fault_aborts == 1u);
+    return 0;
+}
+
+static int test_pdscope_tideway_unified_pool_and_seesaw_arbiter() {
+    htp_ext_pdscope_config cfg;
+    cfg.soc_vmem_budget_bytes = 8ULL * 1024 * 1024 * 1024; // intentionally over-request to verify 3.60 GiB hard cap
+    cfg.min_kv_pool_bytes     = 256ULL * 1024 * 1024;
+    cfg.min_moe_pool_bytes    = 512ULL * 1024 * 1024;
+    cfg.pcie_bw_gbps          = 14.0;
+    cfg.pcie_rtt_us           = 10.0;
+    cfg.decode_bw_reserve     = 0.75;
+    cfg.layer_compute_us      = 120.0;
+
+    htp_ext_pdscope_arbiter arb(cfg);
+    CHECK(arb.stats().effective_budget_bytes == 3865470566ULL);
+
+    // 1. Prefill burst: high KV demand expands kv_pool while strictly enforcing <= 3.60 GiB total
+    const auto r_pre = arb.schedule_step(
+        HTP_EXT_PDSCOPE_PREFILL,
+        2500ULL * 1024 * 1024, // 2.5 GiB KV
+        3000ULL * 1024 * 1024, // 3.0 GiB MoE demand (exceeds 3.60 GiB combined -> must offload!)
+        0u,
+        16ULL * 1024 * 1024,
+        0u);
+    CHECK(r_pre.vmem_cap_respected);
+    CHECK(r_pre.kv_pool_bytes + r_pre.moe_pool_bytes == 3865470566ULL);
+    CHECK(r_pre.kv_admitted_bytes + r_pre.moe_resident_bytes <= 3865470566ULL);
+    CHECK(r_pre.kv_admitted_bytes == 2500ULL * 1024 * 1024);
+    CHECK(r_pre.moe_offloaded_bytes > 0u);
+
+    // 2. Decode phase: KV shrinks -> pool dynamically rebalances to pin more MoE experts in SoC
+    const auto r_dec = arb.schedule_step(
+        HTP_EXT_PDSCOPE_DECODE,
+        512ULL * 1024 * 1024,
+        3000ULL * 1024 * 1024,
+        1024ULL * 1024,  // 1 MiB decode miss
+        0u,
+        1024ULL * 1024); // Tideway predicts full 1 MiB within overlap window
+    CHECK(r_dec.vmem_cap_respected);
+    CHECK(r_dec.moe_pool_bytes > r_pre.moe_pool_bytes);
+    CHECK(r_dec.moe_resident_bytes == 3000ULL * 1024 * 1024);
+    CHECK(r_dec.decode_tpot_us == 0.0); // 100% hidden behind layer_compute_us!
+    CHECK(r_dec.prefetch_hidden_us > 50.0);
+
+    // 3. Mixed prefill+decode seesaw stress: heavy 32 MiB prefill transfer must NOT starve decode TPOT
+    const auto r_mix = arb.schedule_step(
+        HTP_EXT_PDSCOPE_MIXED,
+        1536ULL * 1024 * 1024,
+        2800ULL * 1024 * 1024,
+        2ULL * 1024 * 1024,  // 2 MiB decode miss
+        32ULL * 1024 * 1024, // 32 MiB concurrent prefill transfer
+        1ULL * 1024 * 1024); // 1 MiB prefetched by Tideway
+    CHECK(r_mix.vmem_cap_respected);
+    CHECK(r_mix.decode_bw_gbps >= 14.0 * 0.74);
+    CHECK(r_mix.decode_tpot_us < r_mix.unisolated_tpot_us * 0.15); // > 85% P99 TPOT reduction vs unisolated seesaw!
+    CHECK(arb.stats().n_vmem_oom_prevented >= 2u);
+    CHECK(arb.stats().peak_soc_used_bytes <= 3865470566ULL);
+    CHECK(arb.stats().total_energy_saved_mj > 0.0);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -1605,6 +1768,8 @@ int main() {
     if (test_exfold_budgeted_moe_expert_folding() != 0) return 1;
     if (test_moepic_vertical_split_and_duoserve_dual_phase() != 0) return 1;
     if (test_bitprefill_w158a4_prefill_codec_and_loopback() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 28 SUITES PASSED\n");
+    if (test_kitty_kv2_dynamic_outlier_boost_codec() != 0) return 1;
+    if (test_pdscope_tideway_unified_pool_and_seesaw_arbiter() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 30 SUITES PASSED\n");
     return 0;
 }

@@ -187,6 +187,7 @@ static htp_ext_comp_mode p2p_to_ext_comp(htp_p2p_wire_format fmt) {
         case HTP_P2P_WIRE_KV2_TURBO: return HTP_EXT_COMP_KV2_TURBO;
         case HTP_P2P_WIRE_KV2_QJL:   return HTP_EXT_COMP_KV2_QJL;
         case HTP_P2P_WIRE_W158A4:    return HTP_EXT_COMP_W158A4;
+        case HTP_P2P_WIRE_KV2_KITTY: return HTP_EXT_COMP_KV2_KITTY;
         case HTP_P2P_WIRE_F32:
         default:                     return HTP_EXT_COMP_NONE;
     }

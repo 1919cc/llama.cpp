@@ -28,6 +28,7 @@ enum htp_ext_comp_mode {
     HTP_EXT_COMP_KV2_TURBO = 3, // FWHT32 + 2-bit Lloyd-Max (10 B / 32 elems, 12.8x vs F32 / 6.4x vs F16)
     HTP_EXT_COMP_KV2_QJL   = 4, // FWHT32 + 2-bit + 1-bit Fast-QJL sketch (16 B / 32 elems, 8.0x vs F32 / 4.0x vs F16)
     HTP_EXT_COMP_W158A4    = 5, // BitPrefill FWHT32 + asymmetric group-32 INT4 (20 B / 32 elems, 6.4x vs F32 / 3.2x vs F16)
+    HTP_EXT_COMP_KV2_KITTY = 6, // Kitty dynamic top-2 FP16 outlier boost + asymmetric 2-bit bulk (26 B / 64 elems, 9.85x vs F32)
 };
 
 enum htp_ext_mem_flags {
@@ -61,7 +62,7 @@ struct htp_ext_npu_caps {
     bool               supports_p2p_dma    = false;
     uint32_t           peer_p2p_mask       = 0;
     uint32_t           max_opbatch_ops     = 2048;
-    uint32_t           link_comp_mask      = (1u << HTP_EXT_COMP_NONE) | (1u << HTP_EXT_COMP_F16) | (1u << HTP_EXT_COMP_Q8_0) | (1u << HTP_EXT_COMP_KV2_TURBO) | (1u << HTP_EXT_COMP_KV2_QJL) | (1u << HTP_EXT_COMP_W158A4);
+    uint32_t           link_comp_mask      = (1u << HTP_EXT_COMP_NONE) | (1u << HTP_EXT_COMP_F16) | (1u << HTP_EXT_COMP_Q8_0) | (1u << HTP_EXT_COMP_KV2_TURBO) | (1u << HTP_EXT_COMP_KV2_QJL) | (1u << HTP_EXT_COMP_W158A4) | (1u << HTP_EXT_COMP_KV2_KITTY);
     std::string        name;
 };
 
@@ -175,6 +176,7 @@ size_t htp_ext_compressed_nbytes(size_t n_elems, htp_ext_comp_mode mode);
 size_t htp_ext_compress_f32(const float * src, size_t n_elems, htp_ext_comp_mode mode, uint8_t * dst, size_t dst_cap);
 bool   htp_ext_decompress_f32(const uint8_t * src, size_t src_bytes, size_t n_elems, htp_ext_comp_mode mode, float * dst);
 bool   htp_ext_kv_qjl_dot_f32(const float * q, const uint8_t * wire_k, size_t wire_bytes, size_t n_elems, uint32_t seed_base, float * out_dot);
+bool   htp_ext_kv_kitty_dot_f32(const float * q, const uint8_t * wire_k, size_t wire_bytes, size_t n_elems, float * out_dot);
 
 htp_ext_split_plan htp_ext_plan_split(
     const htp_ext_npu_caps & local_caps,
@@ -959,4 +961,82 @@ private:
     std::vector<uint32_t>    naive_lru_experts_;
     uint32_t                 naive_expert_cap_      = 0;
     htp_ext_moepic_stats     stats_;
+};
+
+// PDScope (arXiv:2610.39216) + Tideway (arXiv:2611.14848): unified SoC <= 3.60 GiB
+// KV/MoE pool dynamic re-partitioner, decode-priority PCIe bus seesaw arbiter, and
+// cross-layer predictive expert prefetch tracker.
+enum htp_ext_pdscope_phase {
+    HTP_EXT_PDSCOPE_DECODE  = 0,
+    HTP_EXT_PDSCOPE_PREFILL = 1,
+    HTP_EXT_PDSCOPE_MIXED   = 2,
+};
+
+struct htp_ext_pdscope_config {
+    uint64_t soc_vmem_budget_bytes = 3865470566ULL; // <= 3.60 GiB safe cap (< 3.8 GB CDSP)
+    uint64_t min_kv_pool_bytes     = 256ULL * 1024 * 1024;
+    uint64_t min_moe_pool_bytes    = 512ULL * 1024 * 1024;
+    double   pcie_bw_gbps          = 14.0;          // effective PCIe Gen5 x4 BW
+    double   pcie_rtt_us           = 10.0;          // PCIe/MHI dispatch RTT
+    double   decode_bw_reserve     = 0.75;          // minimum PCIe BW fraction reserved for decode
+    double   pcie_nj_per_byte      = 0.18;          // bus + DRAM transfer energy (~180 pJ/B)
+    double   layer_compute_us      = 120.0;         // available overlap window for Tideway prefetch
+};
+
+struct htp_ext_pdscope_step_result {
+    htp_ext_pdscope_phase phase               = HTP_EXT_PDSCOPE_DECODE;
+    uint64_t              kv_pool_bytes       = 0;
+    uint64_t              moe_pool_bytes      = 0;
+    uint64_t              kv_admitted_bytes   = 0;
+    uint64_t              moe_resident_bytes  = 0;
+    uint64_t              moe_offloaded_bytes = 0;
+    double                decode_bw_gbps      = 0.0;
+    double                prefill_bw_gbps     = 0.0;
+    double                decode_tpot_us      = 0.0;
+    double                unisolated_tpot_us  = 0.0;
+    double                prefetch_hidden_us  = 0.0;
+    double                step_energy_saved_mj = 0.0;
+    bool                  vmem_cap_respected  = true;
+};
+
+struct htp_ext_pdscope_stats {
+    uint64_t n_steps                  = 0;
+    uint64_t n_rebalances             = 0;
+    uint64_t n_vmem_oom_prevented     = 0;
+    uint64_t total_prefetch_hit_bytes = 0;
+    uint64_t total_cold_miss_bytes    = 0;
+    uint64_t peak_soc_used_bytes      = 0;
+    uint64_t effective_budget_bytes   = 0;
+    double   max_decode_tpot_us       = 0.0;
+    double   max_unisolated_tpot_us   = 0.0;
+    double   total_energy_saved_mj    = 0.0;
+};
+
+class htp_ext_pdscope_arbiter {
+public:
+    explicit htp_ext_pdscope_arbiter(const htp_ext_pdscope_config & cfg);
+
+    // Dynamically re-partition the unified SoC <= 3.60 GiB pool between KV and MoE weights.
+    void rebalance_pool(uint64_t demand_kv_bytes, uint64_t demand_moe_bytes, htp_ext_pdscope_phase phase);
+
+    // Arbitrate one inference step with decode-priority PCIe bus isolation and Tideway prefetch overlap.
+    htp_ext_pdscope_step_result schedule_step(
+        htp_ext_pdscope_phase phase,
+        uint64_t              demand_kv_bytes,
+        uint64_t              demand_moe_bytes,
+        uint64_t              decode_miss_bytes,
+        uint64_t              prefill_xfer_bytes,
+        uint64_t              predicted_prefetch_bytes);
+
+    uint64_t kv_pool_bytes()  const { return kv_pool_bytes_; }
+    uint64_t moe_pool_bytes() const { return moe_pool_bytes_; }
+    const htp_ext_pdscope_stats & stats() const { return stats_; }
+    void reset();
+
+private:
+    htp_ext_pdscope_config cfg_;
+    uint64_t               eff_budget_bytes_ = 0;
+    uint64_t               kv_pool_bytes_    = 0;
+    uint64_t               moe_pool_bytes_   = 0;
+    htp_ext_pdscope_stats  stats_;
 };
