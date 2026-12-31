@@ -439,6 +439,70 @@ static bool test_suite_7_nan_inf_and_overflow_sanitization(void) {
     return true;
 }
 
+static bool test_suite_8_dispatch_null_and_oob_guards(void) {
+    // 1. Null-pointer and zero-length fail-closed guards must never crash under ASan/UBSan
+    htp_gdn_lq_compute_col_scale(nullptr, nullptr);
+    htp_gdn_lq_quant_state(nullptr, nullptr, HTP_GDN_LQ_MAX_COMP);
+    htp_gdn_lq_dequant_state(nullptr, nullptr);
+    htp_gdn_lq_matvec_pair(nullptr, nullptr, nullptr, nullptr, nullptr);
+    htp_gdn_lq_step_f32_scalar(nullptr, nullptr, nullptr, nullptr, 0.9f, 0.2f, nullptr);
+    htp_gdn_lq_window_init(nullptr, nullptr, 0u);
+    htp_gdn_lq_window_step(nullptr, nullptr, nullptr, nullptr, nullptr, 0.9f, 0.2f, 8u, nullptr);
+    htp_gdn2_step_f32(nullptr, nullptr, nullptr, nullptr, 0.9f, nullptr, nullptr, nullptr);
+    htp_gdn2_window_step(nullptr, nullptr, nullptr, nullptr, nullptr, 0.9f, nullptr, nullptr, 8u, nullptr);
+    if (htp_gdn_deltas_drift_f32(nullptr, nullptr, 128u) != 0.0f) {
+        return false;
+    }
+
+    // 2. Unified dispatch quant/dequant/matvec exact parity with scalar + corrupted n_comp clamp
+    alignas(128) float state[HTP_GDN_LQ_SK * HTP_GDN_LQ_SV];
+    alignas(128) float recon_a[HTP_GDN_LQ_SK * HTP_GDN_LQ_SV];
+    alignas(128) float recon_b[HTP_GDN_LQ_SK * HTP_GDN_LQ_SV];
+    for (uint32_t r = 0; r < HTP_GDN_LQ_SK; ++r) {
+        for (uint32_t c = 0; c < HTP_GDN_LQ_SV; ++c) {
+            state[(size_t) r * HTP_GDN_LQ_SV + c] = rand_sym() * ((r % 13u == 0u) ? 5.0f : 0.4f);
+        }
+    }
+    state[5u * HTP_GDN_LQ_SV + 9u]   = 41.0f;
+    state[72u * HTP_GDN_LQ_SV + 44u] = -33.0f;
+
+    htp_gdn_lq_state_t st_disp, st_ref;
+    std::memset(&st_disp, 0, sizeof(st_disp));
+    std::memset(&st_ref, 0, sizeof(st_ref));
+    htp_gdn_lq_quant_state(state, &st_disp, HTP_GDN_LQ_MAX_COMP);
+    htp_gdn_lq_quant_state_scalar(state, &st_ref, HTP_GDN_LQ_MAX_COMP);
+    htp_gdn_lq_dequant_state(&st_disp, recon_a);
+    htp_gdn_lq_dequant_state_scalar(&st_ref, recon_b);
+    const double cos_d = cosine_sim(recon_a, recon_b, HTP_GDN_LQ_SK * HTP_GDN_LQ_SV);
+
+    // Corrupted n_comp > HTP_GDN_LQ_MAX_COMP must clamp safely without OOB read
+    st_disp.n_comp = 9999u;
+    htp_gdn_lq_dequant_state(&st_disp, recon_a);
+    alignas(128) float k[HTP_GDN_LQ_SK], q[HTP_GDN_LQ_SK], mem_a[HTP_GDN_LQ_SV], out_a[HTP_GDN_LQ_SV];
+    for (uint32_t i = 0; i < HTP_GDN_LQ_SK; ++i) {
+        k[i] = 0.05f;
+        q[i] = -0.05f;
+    }
+    htp_gdn_lq_matvec_pair(&st_disp, k, q, mem_a, out_a);
+    bool finite_ok = true;
+    for (uint32_t i = 0; i < HTP_GDN_LQ_SV; ++i) {
+        if (!std::isfinite(mem_a[i]) || !std::isfinite(out_a[i])) {
+            finite_ok = false;
+        }
+    }
+
+    // Zero window_len fallback in window_step
+    htp_gdn_lq_window_t win;
+    std::memset(&win, 0, sizeof(win));
+    htp_gdn_lq_state_t ckpt;
+    std::memset(&ckpt, 0, sizeof(ckpt));
+    htp_gdn_lq_window_step(&win, &ckpt, q, k, mem_a, 0.95f, 0.25f, 8u, out_a);
+    const bool win_ok = (win.window_len == HTP_GDN_LQ_DEFAULT_WIN && win.step_in_window == 1u);
+
+    std::printf("  [Suite 8] dispatch parity cos=%.6f + null/n_comp-OOB/zero-window guards OK\n", cos_d);
+    return (cos_d >= 0.999999 && finite_ok && win_ok);
+}
+
 int main(void) {
     std::printf("=== HVX-GDN-LeapQuant Unit & Recurrence Verification ===\n");
     const bool s1 = test_suite_1_footprint_and_outliers();
@@ -448,11 +512,12 @@ int main(void) {
     const bool s5 = test_suite_5_deltas_state_drift();
     const bool s6 = test_suite_6_gdn2_decoupled_gates_and_ftz();
     const bool s7 = test_suite_7_nan_inf_and_overflow_sanitization();
-    if (s1 && s2 && s3 && s4 && s5 && s6 && s7) {
-        std::printf("ALL 7 HVX-GDN-LEAPQUANT SUITES PASSED\n");
+    const bool s8 = test_suite_8_dispatch_null_and_oob_guards();
+    if (s1 && s2 && s3 && s4 && s5 && s6 && s7 && s8) {
+        std::printf("ALL 8 HVX-GDN-LEAPQUANT SUITES PASSED\n");
         return 0;
     }
-    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d s5=%d s6=%d s7=%d\n",
-                (int) s1, (int) s2, (int) s3, (int) s4, (int) s5, (int) s6, (int) s7);
+    std::printf("FAIL: s1=%d s2=%d s3=%d s4=%d s5=%d s6=%d s7=%d s8=%d\n",
+                (int) s1, (int) s2, (int) s3, (int) s4, (int) s5, (int) s6, (int) s7, (int) s8);
     return 1;
 }
