@@ -4022,3 +4022,425 @@ htp_ext_ws_step_result htp_ext_weight_stream_prefetch_mgr::execute_token_pass() 
     stats_.total_energy_mj += res.est_total_mj;
     return res;
 }
+
+// -----------------------------------------------------------------------------
+// Phase 30: Elastic Multi-Session VRAM/CDSP Partition Rebalancer
+// -----------------------------------------------------------------------------
+
+bool htp_ext_elastic_vram_rebalancer::valid_cfg(const htp_ext_er_config & c) const {
+    return c.n_enpus >= 1u && c.n_enpus <= 4u &&
+           c.soc_vmem_cap_bytes > 0u &&
+           c.enpu_vram_bytes_each > 0u &&
+           std::isfinite(c.pcie_bw_gbps) && c.pcie_bw_gbps > 0.0 &&
+           std::isfinite(c.pcie_link_power_w) && c.pcie_link_power_w >= 0.0 &&
+           std::isfinite(c.soc_power_budget_w) && c.soc_power_budget_w > 0.0 &&
+           std::isfinite(c.soc_busy_floor_w) && c.soc_busy_floor_w > 0.0 &&
+           std::isfinite(c.skin_limit_c) && c.skin_limit_c >= 25.0 && c.skin_limit_c <= 65.0 &&
+           std::isfinite(c.rebalance_overhead_ms) && c.rebalance_overhead_ms >= 0.0;
+}
+
+bool htp_ext_elastic_vram_rebalancer::valid_cls(htp_ext_er_session_class cls) const {
+    return (uint32_t) cls < (uint32_t) HTP_EXT_ER_CLASS_COUNT;
+}
+
+bool htp_ext_elastic_vram_rebalancer::valid_tier(htp_ext_er_kv_tier tier) const {
+    return (uint32_t) tier < (uint32_t) HTP_EXT_ER_KV_TIER_COUNT;
+}
+
+uint64_t htp_ext_elastic_vram_rebalancer::kv_bytes_for_tier(uint64_t kv_fp16_bytes, htp_ext_er_kv_tier tier) {
+    if (kv_fp16_bytes == 0u) return 0u;
+    switch (tier) {
+        case HTP_EXT_ER_KV_FP16:       return kv_fp16_bytes;
+        case HTP_EXT_ER_KV_SPLITZIP:   return (kv_fp16_bytes / 4ULL) * 3ULL + ((kv_fp16_bytes % 4ULL) * 3ULL + 3ULL) / 4ULL;
+        case HTP_EXT_ER_KV_QJL_2BIT:   return (kv_fp16_bytes + 3ULL) / 4ULL;
+        case HTP_EXT_ER_KV_TURBO_2BIT: return (kv_fp16_bytes / 32ULL) * 5ULL + ((kv_fp16_bytes % 32ULL) * 5ULL + 31ULL) / 32ULL;
+        case HTP_EXT_ER_KV_TIER_COUNT: break;
+    }
+    return kv_fp16_bytes;
+}
+
+htp_ext_elastic_vram_rebalancer::htp_ext_elastic_vram_rebalancer(const htp_ext_er_config & cfg) {
+    cfg_ = valid_cfg(cfg) ? cfg : htp_ext_er_config{};
+    if (cfg_.soc_vmem_cap_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_vmem_cap_bytes = SOC_HARD_CEILING_BYTES;
+    }
+    enpu_online_.assign(cfg_.n_enpus, true);
+}
+
+void htp_ext_elastic_vram_rebalancer::reset() {
+    enpu_online_.assign(cfg_.n_enpus, true);
+    sessions_.clear();
+    skin_temp_c_ = 34.0;
+    aer_pending_ = false;
+    stats_       = htp_ext_er_stats{};
+}
+
+uint64_t htp_ext_elastic_vram_rebalancer::session_footprint(const session_entry & s) const {
+    const uint64_t kv_b = kv_bytes_for_tier(s.desc.kv_fp16_bytes, s.desc.kv_tier);
+    if (kv_b > UINT64_MAX - s.desc.weight_bytes) {
+        return UINT64_MAX;
+    }
+    return s.desc.weight_bytes + kv_b;
+}
+
+uint64_t htp_ext_elastic_vram_rebalancer::node_cap(int32_t node_id) const {
+    if (node_id == NODE_SOC) {
+        return std::min(cfg_.soc_vmem_cap_bytes, SOC_HARD_CEILING_BYTES);
+    }
+    if (node_id >= 0 && (size_t) node_id < enpu_online_.size() && enpu_online_[(size_t) node_id]) {
+        return cfg_.enpu_vram_bytes_each;
+    }
+    return 0u;
+}
+
+uint32_t htp_ext_elastic_vram_rebalancer::healthy_enpu_count() const {
+    uint32_t cnt = 0u;
+    for (bool ok : enpu_online_) {
+        if (ok) cnt++;
+    }
+    return cnt;
+}
+
+uint64_t htp_ext_elastic_vram_rebalancer::node_used_bytes(int32_t node_id) const {
+    uint64_t sum = 0u;
+    for (const auto & s : sessions_) {
+        if (s.active && s.node_id == node_id) {
+            const uint64_t fp = session_footprint(s);
+            sum = (fp > UINT64_MAX - sum) ? UINT64_MAX : (sum + fp);
+        }
+    }
+    return sum;
+}
+
+int32_t htp_ext_elastic_vram_rebalancer::find_best_enpu(uint64_t needed_bytes, int32_t exclude_node) const {
+    int32_t  best      = NODE_UNPLACED;
+    uint64_t best_free = 0u;
+    for (uint32_t i = 0u; i < enpu_online_.size(); ++i) {
+        const int32_t nid = (int32_t) i;
+        if (!enpu_online_[i] || nid == exclude_node) continue;
+        const uint64_t cap  = cfg_.enpu_vram_bytes_each;
+        const uint64_t used = node_used_bytes(nid);
+        if (used <= cap && needed_bytes <= cap - used) {
+            const uint64_t avail = cap - used;
+            if (best == NODE_UNPLACED || avail > best_free) {
+                best      = nid;
+                best_free = avail;
+            }
+        }
+    }
+    return best;
+}
+
+htp_ext_elastic_vram_rebalancer::session_entry * htp_ext_elastic_vram_rebalancer::find_session(uint32_t session_id) {
+    for (auto & s : sessions_) {
+        if (s.desc.session_id == session_id) return &s;
+    }
+    return nullptr;
+}
+
+const htp_ext_elastic_vram_rebalancer::session_entry * htp_ext_elastic_vram_rebalancer::find_session(uint32_t session_id) const {
+    for (const auto & s : sessions_) {
+        if (s.desc.session_id == session_id) return &s;
+    }
+    return nullptr;
+}
+
+int32_t htp_ext_elastic_vram_rebalancer::session_node(uint32_t session_id) const {
+    const auto * s = find_session(session_id);
+    return (s && s->active) ? s->node_id : NODE_UNPLACED;
+}
+
+htp_ext_er_kv_tier htp_ext_elastic_vram_rebalancer::session_kv_tier(uint32_t session_id) const {
+    const auto * s = find_session(session_id);
+    return s ? s->desc.kv_tier : HTP_EXT_ER_KV_FP16;
+}
+
+bool htp_ext_elastic_vram_rebalancer::session_active(uint32_t session_id) const {
+    const auto * s = find_session(session_id);
+    return s != nullptr && s->active;
+}
+
+bool htp_ext_elastic_vram_rebalancer::set_device_state(double skin_temp_c, double soc_power_budget_w) {
+    if (!std::isfinite(skin_temp_c) || skin_temp_c < -20.0 || skin_temp_c > 120.0 ||
+        !std::isfinite(soc_power_budget_w) || soc_power_budget_w <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    skin_temp_c_            = skin_temp_c;
+    cfg_.soc_power_budget_w = soc_power_budget_w;
+    return true;
+}
+
+bool htp_ext_elastic_vram_rebalancer::set_enpu_health(uint32_t enpu_idx, bool online) {
+    if (enpu_idx >= enpu_online_.size()) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    if (enpu_online_[enpu_idx] && !online) {
+        enpu_online_[enpu_idx] = false;
+        const int32_t lost_nid = (int32_t) enpu_idx;
+        for (auto & s : sessions_) {
+            if (s.active && s.node_id == lost_nid) {
+                s.node_id   = NODE_UNPLACED;
+                s.displaced = true;
+                aer_pending_ = true;
+            }
+        }
+    } else {
+        enpu_online_[enpu_idx] = online;
+    }
+    return true;
+}
+
+bool htp_ext_elastic_vram_rebalancer::admit_session(const htp_ext_er_session_desc & desc) {
+    if (desc.session_id == 0u || !valid_cls(desc.cls) || !valid_tier(desc.kv_tier) ||
+        !valid_tier(desc.max_kv_tier) || (uint32_t) desc.kv_tier > (uint32_t) desc.max_kv_tier ||
+        (desc.weight_bytes == 0u && desc.kv_fp16_bytes == 0u)) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    if (find_session(desc.session_id) != nullptr) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+
+    session_entry e;
+    e.desc = desc;
+    if (e.desc.cls == HTP_EXT_ER_VOICE_RT) {
+        e.desc.pin_no_evict = true;
+        e.desc.prefer_soc   = true;
+    }
+
+    const uint64_t fp = session_footprint(e);
+    const bool hot_or_busy = (skin_temp_c_ >= cfg_.skin_limit_c - 2.0) ||
+                             (cfg_.soc_power_budget_w <= cfg_.soc_busy_floor_w);
+
+    // Choose initial node: Voice RT always targets SoC; others target eNPU when hot/busy or not prefer_soc
+    int32_t target = NODE_UNPLACED;
+    if (e.desc.cls == HTP_EXT_ER_VOICE_RT || (e.desc.prefer_soc && !hot_or_busy)) {
+        const uint64_t soc_cap  = node_cap(NODE_SOC);
+        const uint64_t soc_used = node_used_bytes(NODE_SOC);
+        if (soc_used <= soc_cap && fp <= soc_cap - soc_used) {
+            target = NODE_SOC;
+        }
+    }
+    if (target == NODE_UNPLACED) {
+        target = find_best_enpu(fp, NODE_UNPLACED);
+    }
+    if (target == NODE_UNPLACED) {
+        const uint64_t soc_cap  = node_cap(NODE_SOC);
+        const uint64_t soc_used = node_used_bytes(NODE_SOC);
+        if (soc_used <= soc_cap && fp <= soc_cap - soc_used) {
+            target = NODE_SOC;
+        }
+    }
+    if (target == NODE_UNPLACED) {
+        // Admit displaced onto preferred target so rebalance() can step down KV tiers or evict low-priority slack
+        target = (e.desc.cls == HTP_EXT_ER_VOICE_RT || healthy_enpu_count() == 0u) ? NODE_SOC : find_best_enpu(0u, NODE_UNPLACED);
+        if (target == NODE_UNPLACED) {
+            target = NODE_SOC;
+        }
+    }
+
+    e.node_id = target;
+    e.active  = true;
+    sessions_.push_back(e);
+
+    const uint64_t soc_now = node_used_bytes(NODE_SOC);
+    if (soc_now <= node_cap(NODE_SOC) && soc_now > stats_.peak_soc_vmem_bytes) {
+        stats_.peak_soc_vmem_bytes = soc_now;
+    }
+    return true;
+}
+
+bool htp_ext_elastic_vram_rebalancer::grow_session_kv(uint32_t session_id, uint64_t delta_fp16_bytes) {
+    if (session_id == 0u || delta_fp16_bytes == 0u) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    auto * s = find_session(session_id);
+    if (!s || !s->active || delta_fp16_bytes > UINT64_MAX - s->desc.kv_fp16_bytes) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    s->desc.kv_fp16_bytes += delta_fp16_bytes;
+    return true;
+}
+
+bool htp_ext_elastic_vram_rebalancer::release_session(uint32_t session_id) {
+    if (session_id == 0u) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+        if (it->desc.session_id == session_id) {
+            sessions_.erase(it);
+            return true;
+        }
+    }
+    stats_.n_invalid_rejects++;
+    return false;
+}
+
+htp_ext_er_rebalance_result htp_ext_elastic_vram_rebalancer::rebalance() {
+    htp_ext_er_rebalance_result res;
+    const bool hot_or_busy = (skin_temp_c_ >= cfg_.skin_limit_c - 2.0) ||
+                             (cfg_.soc_power_budget_w <= cfg_.soc_busy_floor_w);
+
+    // 1. Orion thermal / 0.8 W busy-rail offload: move non-VOICE_RT sessions off SoC onto healthy eNPUs
+    if (hot_or_busy && healthy_enpu_count() > 0u) {
+        for (auto & s : sessions_) {
+            if (!s.active || s.node_id != NODE_SOC || s.desc.cls == HTP_EXT_ER_VOICE_RT) {
+                continue;
+            }
+            const uint64_t fp = session_footprint(s);
+            const int32_t dst = find_best_enpu(fp, NODE_SOC);
+            if (dst != NODE_UNPLACED) {
+                s.node_id = dst;
+                res.thermal_offloaded = true;
+                res.n_sessions_migrated++;
+                res.migrated_bytes += fp;
+                stats_.n_migrations++;
+                stats_.n_thermal_offloads++;
+            }
+        }
+    }
+
+    // 2. Redistribute AER-displaced sessions onto surviving healthy eNPUs or SoC (stepping down KV tier if needed)
+    for (auto & s : sessions_) {
+        if (!s.active || !s.displaced) continue;
+        int32_t dst = find_best_enpu(session_footprint(s), NODE_UNPLACED);
+        while (dst == NODE_UNPLACED && (uint32_t) s.desc.kv_tier < (uint32_t) s.desc.max_kv_tier) {
+            s.desc.kv_tier = (htp_ext_er_kv_tier) ((uint32_t) s.desc.kv_tier + 1u);
+            res.n_kv_tier_stepdowns++;
+            stats_.n_kv_tier_stepdowns++;
+            dst = find_best_enpu(session_footprint(s), NODE_UNPLACED);
+        }
+        if (dst == NODE_UNPLACED) {
+            // Try SoC CDSP <= 3.60 GiB ceiling
+            const uint64_t soc_cap  = node_cap(NODE_SOC);
+            const uint64_t soc_used = node_used_bytes(NODE_SOC);
+            if (soc_used <= soc_cap && session_footprint(s) <= soc_cap - soc_used) {
+                dst = NODE_SOC;
+            }
+        }
+        if (dst != NODE_UNPLACED) {
+            const uint64_t fp = session_footprint(s);
+            s.node_id   = dst;
+            s.displaced = false;
+            res.aer_redistributed = true;
+            res.n_sessions_migrated++;
+            res.migrated_bytes += fp;
+            stats_.n_migrations++;
+            stats_.n_aer_redistributions++;
+        } else {
+            // Place on SoC temporarily so capacity enforcement below can reclaim/step-down lower-priority peers
+            s.node_id   = NODE_SOC;
+            s.displaced = false;
+            res.aer_redistributed = true;
+            stats_.n_aer_redistributions++;
+        }
+    }
+    aer_pending_ = false;
+
+    // 3. Enforce per-node capacity across SoC and every healthy eNPU:
+    //    (a) step down KV tiers lowest-priority first, (b) migrate to peer with slack, (c) evict unpinned low-priority
+    std::vector<int32_t> nodes;
+    nodes.push_back(NODE_SOC);
+    for (uint32_t i = 0u; i < enpu_online_.size(); ++i) {
+        if (enpu_online_[i]) nodes.push_back((int32_t) i);
+    }
+
+    for (int32_t nid : nodes) {
+        const uint64_t cap = node_cap(nid);
+        // 3a. KV tier step-down loop (BG -> VISION -> LLM -> VOICE_RT if allowed)
+        bool progressed = true;
+        while (node_used_bytes(nid) > cap && progressed) {
+            progressed = false;
+            for (int cls = (int) HTP_EXT_ER_BG_BATCH; cls >= (int) HTP_EXT_ER_VOICE_RT && node_used_bytes(nid) > cap; --cls) {
+                for (auto & s : sessions_) {
+                    if (!s.active || s.node_id != nid || (int) s.desc.cls != cls) continue;
+                    if ((uint32_t) s.desc.kv_tier < (uint32_t) s.desc.max_kv_tier && s.desc.kv_fp16_bytes > 0u) {
+                        s.desc.kv_tier = (htp_ext_er_kv_tier) ((uint32_t) s.desc.kv_tier + 1u);
+                        res.n_kv_tier_stepdowns++;
+                        stats_.n_kv_tier_stepdowns++;
+                        progressed = true;
+                        if (node_used_bytes(nid) <= cap) break;
+                    }
+                }
+            }
+        }
+
+        // 3b. Migrate movable sessions to another healthy node with slack
+        if (node_used_bytes(nid) > cap) {
+            for (int cls = (int) HTP_EXT_ER_BG_BATCH; cls >= (int) HTP_EXT_ER_LLM_LONG_CTX && node_used_bytes(nid) > cap; --cls) {
+                for (auto & s : sessions_) {
+                    if (!s.active || s.node_id != nid || (int) s.desc.cls != cls) continue;
+                    const uint64_t fp = session_footprint(s);
+                    int32_t dst = find_best_enpu(fp, nid);
+                    if (dst == NODE_UNPLACED && nid != NODE_SOC && !hot_or_busy) {
+                        const uint64_t soc_cap  = node_cap(NODE_SOC);
+                        const uint64_t soc_used = node_used_bytes(NODE_SOC);
+                        if (soc_used <= soc_cap && fp <= soc_cap - soc_used) {
+                            dst = NODE_SOC;
+                        }
+                    }
+                    if (dst != NODE_UNPLACED) {
+                        s.node_id = dst;
+                        res.n_sessions_migrated++;
+                        res.migrated_bytes += fp;
+                        stats_.n_migrations++;
+                    }
+                }
+            }
+        }
+
+        // 3c. Evict lowest-priority unpinned sessions (never evict VOICE_RT or pin_no_evict)
+        if (node_used_bytes(nid) > cap) {
+            for (int cls = (int) HTP_EXT_ER_BG_BATCH; cls >= (int) HTP_EXT_ER_LLM_LONG_CTX && node_used_bytes(nid) > cap; --cls) {
+                for (auto & s : sessions_) {
+                    if (!s.active || s.node_id != nid || (int) s.desc.cls != cls || s.desc.pin_no_evict) continue;
+                    s.active  = false;
+                    s.node_id = NODE_UNPLACED;
+                    res.n_sessions_evicted++;
+                    stats_.n_evictions++;
+                    if (node_used_bytes(nid) <= cap) break;
+                }
+            }
+        }
+    }
+
+    // Check invariants and compute telemetry
+    res.soc_used_bytes = node_used_bytes(NODE_SOC);
+    uint64_t enpu_sum  = 0u;
+    bool all_within_cap = (res.soc_used_bytes <= node_cap(NODE_SOC));
+    for (uint32_t i = 0u; i < enpu_online_.size(); ++i) {
+        if (!enpu_online_[i]) continue;
+        const uint64_t u = node_used_bytes((int32_t) i);
+        enpu_sum += u;
+        if (u > cfg_.enpu_vram_bytes_each) {
+            all_within_cap = false;
+        }
+    }
+    res.total_enpu_used_bytes = enpu_sum;
+
+    for (const auto & s : sessions_) {
+        if (s.active) res.n_active_sessions++;
+    }
+
+    const double bytes_per_ms = cfg_.pcie_bw_gbps * 1.0e6;
+    res.migration_ms          = (res.migrated_bytes > 0u)
+                                ? (cfg_.rebalance_overhead_ms + (double) res.migrated_bytes / bytes_per_ms)
+                                : 0.0;
+    res.migration_mj          = res.migration_ms * cfg_.pcie_link_power_w;
+    res.n_voice_rt_evictions  = 0u;
+    res.ok                    = all_within_cap;
+
+    stats_.n_rebalances++;
+    stats_.total_migrated_bytes += res.migrated_bytes;
+    stats_.total_migration_mj   += res.migration_mj;
+    if (res.soc_used_bytes <= SOC_HARD_CEILING_BYTES && res.soc_used_bytes > stats_.peak_soc_vmem_bytes) {
+        stats_.peak_soc_vmem_bytes = res.soc_used_bytes;
+    }
+    return res;
+}

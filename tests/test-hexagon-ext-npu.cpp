@@ -3444,6 +3444,88 @@ static int test_weight_stream_prefetch_overlap_thermal_and_aer() {
     return 0;
 }
 
+// Suite 50: Phase 30 Elastic Multi-Session VRAM/CDSP Partition Rebalancer, KV-Tier Step-Down, Thermal Offload & AER
+static int test_elastic_vram_rebalancer_kv_tier_thermal_and_aer() {
+    htp_ext_er_config cfg;
+    cfg.n_enpus               = 2u;
+    cfg.soc_vmem_cap_bytes    = 2048ULL * 1024ULL * 1024ULL; // 2 GiB SoC slice (<= 3.60 GiB hard ceiling)
+    cfg.enpu_vram_bytes_each  = 2048ULL * 1024ULL * 1024ULL; // 2 GiB per eNPU
+    cfg.pcie_bw_gbps          = 13.5;
+    cfg.pcie_link_power_w     = 1.4;
+    cfg.soc_power_budget_w    = 2.2;
+    cfg.soc_busy_floor_w      = 0.8;
+    cfg.skin_limit_c          = 42.0;
+
+    htp_ext_elastic_vram_rebalancer reb(cfg);
+
+    // 1. Admit Voice RT (pinned on SoC), Vision JEV (on SoC), Long-Context LLM (eNPU 0), and BG Batch (eNPU 1)
+    CHECK(reb.admit_session({ 1u, HTP_EXT_ER_VOICE_RT,     600ULL << 20,  128ULL << 20, HTP_EXT_ER_KV_FP16, HTP_EXT_ER_KV_SPLITZIP, true,  true  }));
+    CHECK(reb.admit_session({ 2u, HTP_EXT_ER_VISION_JEV,   800ULL << 20,  128ULL << 20, HTP_EXT_ER_KV_FP16, HTP_EXT_ER_KV_QJL_2BIT, true,  false }));
+    CHECK(reb.admit_session({ 3u, HTP_EXT_ER_LLM_LONG_CTX, 900ULL << 20,  800ULL << 20, HTP_EXT_ER_KV_FP16, HTP_EXT_ER_KV_TURBO_2BIT, false, false }));
+    CHECK(reb.admit_session({ 4u, HTP_EXT_ER_BG_BATCH,     600ULL << 20,  512ULL << 20, HTP_EXT_ER_KV_FP16, HTP_EXT_ER_KV_TURBO_2BIT, false, false }));
+    CHECK(reb.session_node(1u) == htp_ext_elastic_vram_rebalancer::NODE_SOC);
+    CHECK(reb.session_node(2u) == htp_ext_elastic_vram_rebalancer::NODE_SOC);
+    CHECK(reb.session_node(3u) == 0);
+    CHECK(reb.session_node(4u) == 1);
+
+    // 2. Grow Long-Context LLM KV (+1024 MiB FP16 -> 1824 MiB KV + 900 MiB weights > 2048 MiB eNPU 0)
+    //    Rebalancer steps down LLM KV tier (FP16 -> SplitZip -> QJL_2BIT) cleanly with zero evictions
+    CHECK(reb.grow_session_kv(3u, 1024ULL << 20));
+    auto r_grow = reb.rebalance();
+    CHECK(r_grow.ok);
+    CHECK(r_grow.n_kv_tier_stepdowns >= 2u);
+    CHECK(r_grow.n_sessions_evicted == 0u);
+    CHECK(r_grow.n_voice_rt_evictions == 0u);
+    CHECK((uint32_t) reb.session_kv_tier(3u) >= (uint32_t) HTP_EXT_ER_KV_QJL_2BIT);
+    CHECK(reb.node_used_bytes(0) <= cfg.enpu_vram_bytes_each);
+
+    // 3. Orion 42 C thermal stress (40.5 C) + 0.8 W busy rail: offloads Vision JEV off SoC while Voice RT stays pinned
+    CHECK(reb.set_device_state(40.5, 0.8));
+    auto r_hot = reb.rebalance();
+    CHECK(r_hot.ok && r_hot.thermal_offloaded);
+    CHECK(reb.session_node(1u) == htp_ext_elastic_vram_rebalancer::NODE_SOC);
+    CHECK(reb.session_node(2u) >= 0);
+    CHECK(r_hot.migration_mj > 0.0);
+    CHECK(reb.stats().n_thermal_offloads >= 1u);
+
+    // 4. PCIe AER node loss on eNPU 1 (cool back to 35 C / 2.2 W): BG Batch (and any eNPU 1 peer) redistributes cleanly
+    CHECK(reb.set_device_state(35.0, 2.2));
+    CHECK(reb.set_enpu_health(1u, false));
+    CHECK(reb.healthy_enpu_count() == 1u);
+    auto r_aer = reb.rebalance();
+    CHECK(r_aer.ok && r_aer.aer_redistributed);
+    CHECK(reb.node_used_bytes(1) == 0u);
+    CHECK(reb.node_used_bytes(0) <= cfg.enpu_vram_bytes_each);
+    CHECK(reb.node_used_bytes(htp_ext_elastic_vram_rebalancer::NODE_SOC) <= cfg.soc_vmem_cap_bytes);
+    CHECK(reb.session_active(1u) && reb.session_node(1u) == htp_ext_elastic_vram_rebalancer::NODE_SOC);
+    CHECK(reb.stats().n_voice_rt_evictions == 0u);
+
+    // 5. Severe oversubscription on SoC when last eNPU also drops: BG Batch evicted first, Voice RT NEVER evicted
+    CHECK(reb.set_enpu_health(0u, false));
+    CHECK(reb.healthy_enpu_count() == 0u);
+    auto r_all_down = reb.rebalance();
+    CHECK(r_all_down.ok);
+    CHECK(r_all_down.n_sessions_evicted >= 1u);
+    CHECK(reb.session_active(1u) && reb.session_node(1u) == htp_ext_elastic_vram_rebalancer::NODE_SOC);
+    CHECK(!reb.session_active(4u));
+    CHECK(reb.node_used_bytes(htp_ext_elastic_vram_rebalancer::NODE_SOC) <= htp_ext_elastic_vram_rebalancer::SOC_HARD_CEILING_BYTES);
+    CHECK(reb.stats().n_voice_rt_evictions == 0u);
+
+    // 6. Fail-closed NaN / zero / duplicate / OOB / enum-sentinel guards
+    CHECK(!reb.set_device_state(std::numeric_limits<double>::quiet_NaN(), 2.2));
+    CHECK(!reb.set_device_state(35.0, 0.0));
+    CHECK(!reb.set_enpu_health(9u, false));
+    CHECK(!reb.admit_session({ 0u, HTP_EXT_ER_BG_BATCH, 1024u, 0u, HTP_EXT_ER_KV_FP16, HTP_EXT_ER_KV_FP16, false, false }));
+    CHECK(!reb.admit_session({ 1u, HTP_EXT_ER_BG_BATCH, 1024u, 0u, HTP_EXT_ER_KV_FP16, HTP_EXT_ER_KV_FP16, false, false })); // dup
+    CHECK(!reb.admit_session({ 99u, HTP_EXT_ER_CLASS_COUNT, 1024u, 0u, HTP_EXT_ER_KV_FP16, HTP_EXT_ER_KV_FP16, false, false }));
+    CHECK(!reb.admit_session({ 98u, HTP_EXT_ER_BG_BATCH, 1024u, 0u, HTP_EXT_ER_KV_TIER_COUNT, HTP_EXT_ER_KV_TURBO_2BIT, false, false }));
+    CHECK(!reb.grow_session_kv(999u, 1024u));
+    CHECK(!reb.release_session(999u));
+    CHECK(reb.stats().n_invalid_rejects == 9u);
+    CHECK(reb.stats().peak_soc_vmem_bytes <= htp_ext_elastic_vram_rebalancer::SOC_HARD_CEILING_BYTES);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3494,6 +3576,7 @@ int main() {
     if (test_vc_qos_arbiter_preemption_thermal_and_aer() != 0) return 1;
     if (test_cont_batch_chunked_prefill_defrag_thermal_and_aer() != 0) return 1;
     if (test_weight_stream_prefetch_overlap_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 49 SUITES PASSED\n");
+    if (test_elastic_vram_rebalancer_kv_tier_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 50 SUITES PASSED\n");
     return 0;
 }

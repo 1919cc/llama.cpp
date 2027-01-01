@@ -1450,3 +1450,126 @@ private:
     uint64_t                soc_ring_bytes_   = 0;
     htp_ext_ws_stats        stats_;
 };
+
+// Phase 30: Elastic Multi-Session VRAM/CDSP Partition Rebalancer with KV-Tier Step-Down, Thermal Offload & AER Healing
+// Dynamically balances concurrent Voice RT, Long-Context LLM, Vision JEV, and Background sessions across SoC SM8975
+// (<= 3.60 GiB hard ceiling) and 1..4 discrete PCIe/MHI eNPUs, stepping down KV tiers before evicting, guaranteeing
+// zero Voice RT eviction, offloading SoC load under Orion 42 C / 0.8 W pressure, and healing on PCIe AER node loss.
+enum htp_ext_er_session_class : uint32_t {
+    HTP_EXT_ER_VOICE_RT     = 0,
+    HTP_EXT_ER_LLM_LONG_CTX = 1,
+    HTP_EXT_ER_VISION_JEV   = 2,
+    HTP_EXT_ER_BG_BATCH     = 3,
+    HTP_EXT_ER_CLASS_COUNT  = 4,
+};
+
+enum htp_ext_er_kv_tier : uint32_t {
+    HTP_EXT_ER_KV_FP16       = 0, // 1.000x
+    HTP_EXT_ER_KV_SPLITZIP   = 1, // 0.750x lossless
+    HTP_EXT_ER_KV_QJL_2BIT   = 2, // 0.250x unbiased 2-bit+QJL
+    HTP_EXT_ER_KV_TURBO_2BIT = 3, // 0.15625x TurboQuant 2-bit
+    HTP_EXT_ER_KV_TIER_COUNT = 4,
+};
+
+struct htp_ext_er_config {
+    uint32_t n_enpus               = 2;
+    uint64_t soc_vmem_cap_bytes    = 3200ULL * 1024ULL * 1024ULL;
+    uint64_t enpu_vram_bytes_each  = 8192ULL * 1024ULL * 1024ULL;
+    double   pcie_bw_gbps          = 13.5;
+    double   pcie_link_power_w     = 1.4;
+    double   soc_power_budget_w    = 2.2;
+    double   soc_busy_floor_w      = 0.8;
+    double   skin_limit_c          = 42.0;
+    double   rebalance_overhead_ms = 0.35;
+};
+
+struct htp_ext_er_session_desc {
+    uint32_t                 session_id    = 0;
+    htp_ext_er_session_class cls           = HTP_EXT_ER_LLM_LONG_CTX;
+    uint64_t                 weight_bytes  = 0;
+    uint64_t                 kv_fp16_bytes = 0;
+    htp_ext_er_kv_tier       kv_tier       = HTP_EXT_ER_KV_FP16;
+    htp_ext_er_kv_tier       max_kv_tier   = HTP_EXT_ER_KV_TURBO_2BIT;
+    bool                     prefer_soc    = false;
+    bool                     pin_no_evict  = false;
+};
+
+struct htp_ext_er_rebalance_result {
+    bool     ok                     = false;
+    bool     thermal_offloaded      = false;
+    bool     aer_redistributed      = false;
+    uint32_t n_active_sessions      = 0;
+    uint32_t n_kv_tier_stepdowns    = 0;
+    uint32_t n_sessions_migrated    = 0;
+    uint32_t n_sessions_evicted     = 0;
+    uint32_t n_voice_rt_evictions   = 0;
+    uint64_t soc_used_bytes         = 0;
+    uint64_t total_enpu_used_bytes  = 0;
+    uint64_t migrated_bytes         = 0;
+    double   migration_ms           = 0.0;
+    double   migration_mj           = 0.0;
+};
+
+struct htp_ext_er_stats {
+    uint64_t n_rebalances           = 0;
+    uint64_t n_kv_tier_stepdowns    = 0;
+    uint64_t n_migrations           = 0;
+    uint64_t n_evictions            = 0;
+    uint64_t n_voice_rt_evictions   = 0;
+    uint64_t n_thermal_offloads     = 0;
+    uint64_t n_aer_redistributions  = 0;
+    uint64_t n_invalid_rejects      = 0;
+    uint64_t peak_soc_vmem_bytes    = 0;
+    uint64_t total_migrated_bytes   = 0;
+    double   total_migration_mj     = 0.0;
+};
+
+class htp_ext_elastic_vram_rebalancer {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+    static constexpr int32_t  NODE_SOC               = -1;
+    static constexpr int32_t  NODE_UNPLACED          = -2;
+
+    explicit htp_ext_elastic_vram_rebalancer(const htp_ext_er_config & cfg = htp_ext_er_config{});
+
+    static uint64_t kv_bytes_for_tier(uint64_t kv_fp16_bytes, htp_ext_er_kv_tier tier);
+
+    bool                        set_device_state(double skin_temp_c, double soc_power_budget_w);
+    bool                        set_enpu_health(uint32_t enpu_idx, bool online);
+    bool                        admit_session(const htp_ext_er_session_desc & desc);
+    bool                        grow_session_kv(uint32_t session_id, uint64_t delta_fp16_bytes);
+    bool                        release_session(uint32_t session_id);
+    htp_ext_er_rebalance_result rebalance();
+
+    uint32_t                 healthy_enpu_count() const;
+    uint64_t                 node_used_bytes(int32_t node_id) const;
+    int32_t                  session_node(uint32_t session_id) const;
+    htp_ext_er_kv_tier       session_kv_tier(uint32_t session_id) const;
+    bool                     session_active(uint32_t session_id) const;
+    const htp_ext_er_stats & stats() const { return stats_; }
+    void                     reset();
+
+private:
+    struct session_entry {
+        htp_ext_er_session_desc desc;
+        int32_t                 node_id   = NODE_UNPLACED;
+        bool                    active    = true;
+        bool                    displaced = false;
+    };
+
+    bool     valid_cfg(const htp_ext_er_config & c) const;
+    bool     valid_cls(htp_ext_er_session_class cls) const;
+    bool     valid_tier(htp_ext_er_kv_tier tier) const;
+    uint64_t session_footprint(const session_entry & s) const;
+    uint64_t node_cap(int32_t node_id) const;
+    int32_t  find_best_enpu(uint64_t needed_bytes, int32_t exclude_node) const;
+    session_entry *       find_session(uint32_t session_id);
+    const session_entry * find_session(uint32_t session_id) const;
+
+    htp_ext_er_config          cfg_;
+    std::vector<bool>          enpu_online_;
+    std::vector<session_entry> sessions_;
+    double                     skin_temp_c_    = 34.0;
+    bool                       aer_pending_    = false;
+    htp_ext_er_stats           stats_;
+};
