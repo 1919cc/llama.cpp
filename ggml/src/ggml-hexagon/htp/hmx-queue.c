@@ -12,6 +12,16 @@
 
 #define QURT_LOWEST_PRIO (254)
 
+static inline size_t hmx_queue_clamp_capacity(size_t capacity) {
+    if (capacity < 2u) {
+        return 2u;
+    }
+    if (capacity > (1u << 16)) {
+        return (1u << 16);
+    }
+    return hex_ceil_pow2(capacity);
+}
+
 static inline bool hmx_lock(hmx_queue_t q) {
     if (!q->hmx_locked) {
         if (HAP_compute_res_hmx_lock(q->hap_rctx) == 0 ||
@@ -32,8 +42,9 @@ static inline void hmx_unlock(hmx_queue_t q) {
     }
 }
 
-static inline void hmx_queue_process(hmx_queue_t q, bool * killed) {
+static inline void hmx_queue_process(hmx_queue_t q, bool * killed, bool * suspended) {
     uint32_t ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
+    *suspended = false;
 
     while (ir != atomic_load_explicit(&q->idx_write, memory_order_acquire)) {
         struct hmx_queue_desc * d = &q->desc[ir & q->idx_mask];
@@ -48,11 +59,14 @@ static inline void hmx_queue_process(hmx_queue_t q, bool * killed) {
                 break;
             case HMX_QUEUE_SUSPEND:
                 hmx_unlock(q);
+                *suspended = true;
                 break;
             case HMX_QUEUE_WAKEUP:
                 (void) hmx_lock(q);
+                *suspended = false;
                 break;
             default:
+                *suspended = false;
                 if (sig != 0 && hmx_lock(q)) {
                     htp_trace_event_start(q->th.trace, HTP_TRACE_EVT_HMX_COMP, ir);
                     d->func(&q->th, d->data);
@@ -77,7 +91,8 @@ static void hmx_queue_thread(void * arg) {
 
     FARF(HIGH, "hmx-queue-thread (tid %u): started", q->th.tid);
 
-    bool killed = false;
+    bool killed    = false;
+    bool suspended = false;
 
     unsigned int poll_cnt  = HMX_QUEUE_POLL_COUNT;
     unsigned int prev_seqn = 0;
@@ -85,16 +100,17 @@ static void hmx_queue_thread(void * arg) {
         unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
         if (seqn == prev_seqn) {
             // drop HVX context before spinning/sleeping
-            if (poll_cnt == HMX_QUEUE_POLL_COUNT) {
+            if (poll_cnt == HMX_QUEUE_POLL_COUNT || suspended) {
                 qurt_hvx_unlock();
             }
-            if (--poll_cnt) {
+            if (!suspended && --poll_cnt) {
                 hex_pause();
                 continue;
             }
             FARF(HIGH, "hmx-queue-thread: sleeping");
             // release HMX lock before sleeping so hardware can power-collapse on idle/HVX-only batches
             hmx_unlock(q);
+            suspended = false;
             atomic_store_explicit(&q->sleeping, 1, memory_order_seq_cst);
             if (atomic_load_explicit(&q->seqn, memory_order_seq_cst) == prev_seqn) {
                 qurt_futex_wait(&q->seqn, prev_seqn);
@@ -108,14 +124,16 @@ static void hmx_queue_thread(void * arg) {
 
         FARF(HIGH, "hmx-queue-thread: new work");
 
-        hmx_queue_process(q, &killed);
+        hmx_queue_process(q, &killed, &suspended);
     }
 
+    hmx_unlock(q);
+    qurt_hvx_unlock();
     FARF(HIGH, "hmx-queue-thread (tid %u): stopped", q->th.tid);
 }
 
 size_t hmx_queue_sizeof(size_t capacity, uint32_t stack_size) {
-    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
+    capacity = hmx_queue_clamp_capacity(capacity);
     size_t size_q     = hex_align_up(sizeof(struct hmx_queue_s), HEX_L2_LINE_SIZE);
     size_t size_desc  = hex_align_up(capacity * sizeof(struct hmx_queue_desc), HEX_L2_LINE_SIZE);
     size_t size_stack = stack_size;
@@ -127,11 +145,11 @@ size_t hmx_queue_alignof(void) {
 }
 
 hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    if (!ptr || !dma || stack_size == 0) {
+    if (!ptr || !dma || stack_size < 1024u) {
         return NULL;
     }
 
-    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
+    capacity = hmx_queue_clamp_capacity(capacity);
     size_t size_q    = hex_align_up(sizeof(struct hmx_queue_s), HEX_L2_LINE_SIZE);
     size_t size_desc = hex_align_up(capacity * sizeof(struct hmx_queue_desc), HEX_L2_LINE_SIZE);
 

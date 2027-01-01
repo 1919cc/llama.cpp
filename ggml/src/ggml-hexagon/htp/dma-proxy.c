@@ -9,7 +9,20 @@
 
 #define QURT_LOWEST_PRIO (254)
 
+static inline size_t dma_proxy_clamp_capacity(size_t capacity) {
+    if (capacity < 2u) {
+        return 2u;
+    }
+    if (capacity > (1u << 16)) {
+        return (1u << 16);
+    }
+    return hex_ceil_pow2(capacity);
+}
+
 static bool __attribute__((noinline)) dma_proxy_reap_completed(dma_proxy_t p, bool wait_one) {
+    if (!p || !p->th.dma_q || !p->th.dma_q->ring0) {
+        return false;
+    }
     dma_ring * r  = p->th.dma_q->ring0;
     uint32_t   id = atomic_load_explicit(&p->idx_done, memory_order_relaxed);
     if (id == p->idx_submit) {
@@ -61,10 +74,15 @@ static void dma_proxy_thread(void * arg) {
             const struct dma_proxy_desc * d = &p->desc[p->idx_submit & p->idx_mask];
             const size_t nrows = (d->nrows != 0 && d->row_size != 0) ? d->nrows : 0;
             if (!dma_queue_push(p->th.dma_q, d->ddata, d->dst_stride, d->src_stride, d->row_size, nrows)) {
-                dma_proxy_reap_completed(p, true);
+                while (atomic_load_explicit(&p->idx_done, memory_order_relaxed) != p->idx_submit) {
+                    dma_proxy_reap_completed(p, true);
+                }
                 if (!dma_queue_push(p->th.dma_q, d->ddata, d->dst_stride, d->src_stride, d->row_size, nrows)) {
-                    FARF(ERROR, "dma-proxy: dma_queue_push failed after reap (idx %u)\n", p->idx_submit);
-                    break;
+                    FARF(ERROR, "dma-proxy: dma_queue_push failed after drain (idx %u); retiring slot to avoid deadlock\n", p->idx_submit);
+                    p->idx_submit++;
+                    atomic_store_explicit(&p->idx_done, p->idx_submit, memory_order_release);
+                    did_work = true;
+                    continue;
                 }
             }
             p->idx_submit++;
@@ -114,7 +132,7 @@ static void dma_proxy_thread(void * arg) {
 }
 
 size_t dma_proxy_sizeof(size_t capacity, uint32_t stack_size) {
-    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
+    capacity = dma_proxy_clamp_capacity(capacity);
     size_t size_p     = hex_align_up(sizeof(struct dma_proxy_s), HEX_L2_LINE_SIZE);
     size_t size_desc  = hex_align_up(capacity * sizeof(struct dma_proxy_desc), HEX_L2_LINE_SIZE);
     size_t size_stack = stack_size;
@@ -126,11 +144,11 @@ size_t dma_proxy_alignof(void) {
 }
 
 dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    if (!ptr || !dma || stack_size == 0) {
+    if (!ptr || !dma || stack_size < 1024u) {
         return NULL;
     }
 
-    capacity = hex_ceil_pow2(capacity >= 2 ? capacity : 2);
+    capacity = dma_proxy_clamp_capacity(capacity);
     size_t size_p    = hex_align_up(sizeof(struct dma_proxy_s), HEX_L2_LINE_SIZE);
     size_t size_desc = hex_align_up(capacity * sizeof(struct dma_proxy_desc), HEX_L2_LINE_SIZE);
 

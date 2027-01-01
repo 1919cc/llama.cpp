@@ -129,6 +129,10 @@ bool dma_queue_push_fallback_2d(dma_queue * q, dma_data ddata, size_t dst_stride
         return false;
     }
 
+    if (nrows == 0 || row_size == 0) {
+        return dma_ring_push_single_1d(r0, ddata, /*size=*/ 0);
+    }
+
     r1->tail = r0->tail;
 
     size_t rem_rows    = nrows;
@@ -166,6 +170,10 @@ bool dma_queue_push_fallback_1d(dma_queue * q, dma_data ddata, size_t dst_stride
 
     if (((r0->push_idx + 1) & r0->idx_mask) == r0->pop_idx) {
         return false;
+    }
+
+    if (nrows == 0 || row_size == 0) {
+        return dma_ring_push_single_1d(r0, ddata, /*size=*/ 0);
     }
 
     r1->tail = r0->tail;
