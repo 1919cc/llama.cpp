@@ -3166,6 +3166,8 @@ static void tiled_vec_dot_ptq1_0_32x2(const uint32_t n, void * restrict s0, void
     store_row(s1, valid_rows, v_acc_sf_c1, sz1);
 }
 
+// Split v_sa and v_sb lifetimes and co-issue base-3 unpack across VA (q0/q2) and VX (q1) pipes
+// to cut HVX register pressure and pcycles on 32x3 (-11.3% v85 / -6.1% v81) and 32x4 (-7.3% v85 / -7.3% v81).
 static inline __attribute__((always_inline)) void ptq1_0_32xn_half_acc(
     uint32_t n_cols,
     const HVX_Vector * restrict vp_h,
@@ -3176,57 +3178,84 @@ static inline __attribute__((always_inline)) void ptq1_0_32xn_half_acc(
     HVX_Vector v_tile_qf[4],
     int first_half
 ) {
-    HVX_Vector v_sa[4], v_sb[4];
-    #pragma unroll
-    for (uint32_t c = 0; c < n_cols; c++) {
-        v_sa[c] = Q6_V_vsplat_R(l1d[c][idx_a].aux1);
-        v_sb[c] = Q6_V_vsplat_R(l1d[c][idx_b].aux1);
-    }
-
     HVX_Vector q0 = vp_h[0];
     HVX_Vector q1 = vp_h[1];
-    HVX_Vector q2 = vp_h[2];
-    #pragma unroll
-    for (int i = 0; i < 3; i++) {
-        const HVX_Vector u0 = hvx_ptq1_0_step(&q0);
-        const HVX_Vector u1 = hvx_ptq1_0_step(&q1);
-        const HVX_Vector u2 = hvx_ptq1_0_step(&q2);
-        #pragma unroll
-        for (uint32_t c = 0; c < n_cols; c++) {
-            v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u0, (int32_t) l1d[c][idx_a].a[i]);
-            v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u1, (int32_t) l1d[c][idx_a].a[5 + i]);
-            v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u2, (int32_t) l1d[c][idx_b].a[2 + i]);
-        }
-    }
+
     {
-        const HVX_Vector u0 = hvx_ptq1_0_step(&q0);
-        const HVX_Vector u1 = hvx_ptq1_0_step(&q1);
-        const HVX_Vector u2 = hvx_ptq1_0_step(&q2);
+        HVX_Vector v_sa[4];
         #pragma unroll
         for (uint32_t c = 0; c < n_cols; c++) {
-            v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u0, (int32_t) l1d[c][idx_a].a[3]);
-            v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u1, (int32_t) l1d[c][idx_b].a[0]);
-            v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u2, (int32_t) l1d[c][idx_b].a[5]);
+            v_sa[c] = Q6_V_vsplat_R(l1d[c][idx_a].aux1);
+        }
+        #pragma unroll
+        for (int i = 0; i < 3; i++) {
+            const HVX_Vector u0 = hvx_ptq1_0_step(&q0);
+            const HVX_Vector u1 = hvx_ptq1_0_step_vx(&q1);
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u0, (int32_t) l1d[c][idx_a].a[i]);
+                v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u1, (int32_t) l1d[c][idx_a].a[5 + i]);
+            }
+        }
+        {
+            const HVX_Vector u0      = hvx_ptq1_0_step(&q0);
+            const HVX_Vector u0_last = hvx_ptq1_0_last(q0);
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u0,      (int32_t) l1d[c][idx_a].a[3]);
+                v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u0_last, (int32_t) l1d[c][idx_a].a[4]);
+            }
+        }
+        #pragma unroll
+        for (uint32_t c = 0; c < n_cols; c++) {
+            const HVX_Vector v_aqf = hvx_vec_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(v_sa[c]), (uint32_t) l1d[c][idx_a].aux0);
+            v_tile_qf[c] = first_half ? v_aqf : Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf[c], v_aqf);
         }
     }
+
     {
-        const HVX_Vector u0 = hvx_ptq1_0_last(q0);
-        const HVX_Vector u1 = hvx_ptq1_0_last(q1);
-        const HVX_Vector u2 = hvx_ptq1_0_last(q2);
+        HVX_Vector q2 = vp_h[2];
+        HVX_Vector v_sb[4];
         #pragma unroll
         for (uint32_t c = 0; c < n_cols; c++) {
-            v_sa[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sa[c], u0, (int32_t) l1d[c][idx_a].a[4]);
-            v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u1, (int32_t) l1d[c][idx_b].a[1]);
-            v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u2, (int32_t) l1d[c][idx_b].a[6]);
+            v_sb[c] = Q6_V_vsplat_R(l1d[c][idx_b].aux1);
         }
-    }
-    #pragma unroll
-    for (uint32_t c = 0; c < n_cols; c++) {
-        v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u_tail, (int32_t) l1d[c][idx_b].a[7]);
-        const HVX_Vector v_hqf = Q6_Vqf32_vadd_Vqf32Vqf32(
-            hvx_vec_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(v_sa[c]), (uint32_t) l1d[c][idx_a].aux0),
-            hvx_vec_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(v_sb[c]), (uint32_t) l1d[c][idx_b].aux0));
-        v_tile_qf[c] = first_half ? v_hqf : Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf[c], v_hqf);
+        {
+            const HVX_Vector u1 = hvx_ptq1_0_step_vx(&q1);
+            const HVX_Vector u2 = hvx_ptq1_0_step(&q2);
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u1, (int32_t) l1d[c][idx_b].a[0]);
+                v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u2, (int32_t) l1d[c][idx_b].a[2]);
+            }
+        }
+        {
+            const HVX_Vector u1 = hvx_ptq1_0_last_vx(q1);
+            const HVX_Vector u2 = hvx_ptq1_0_step(&q2);
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u1, (int32_t) l1d[c][idx_b].a[1]);
+                v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u2, (int32_t) l1d[c][idx_b].a[3]);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const HVX_Vector u2 = hvx_ptq1_0_step(&q2);
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u2, (int32_t) l1d[c][idx_b].a[4 + i]);
+            }
+        }
+        {
+            const HVX_Vector u2 = hvx_ptq1_0_last(q2);
+            #pragma unroll
+            for (uint32_t c = 0; c < n_cols; c++) {
+                v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u2,     (int32_t) l1d[c][idx_b].a[6]);
+                v_sb[c] = Q6_Vw_vrmpyacc_VwVubRb(v_sb[c], u_tail, (int32_t) l1d[c][idx_b].a[7]);
+                const HVX_Vector v_bqf = hvx_vec_qf32_mul_sf_scalar(Q6_Vsf_equals_Vw(v_sb[c]), (uint32_t) l1d[c][idx_b].aux0);
+                v_tile_qf[c] = Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf[c], v_bqf);
+            }
+        }
     }
 }
 
