@@ -557,8 +557,9 @@ static inline uint8_t htp_mode_lpm_level(uint32_t power_mode, bool use_mb) {
     return htp_power_profiles[power_mode].sleep_disable;
 }
 
-static inline uint32_t htp_mode_core_perf(uint32_t power_mode, bool use_mb, bool no_hmx) {
+static inline uint32_t htp_mode_core_perf(uint32_t power_mode, bool use_mb, bool use_cap, bool no_hmx) {
     const bool low_power_no_hmx = no_hmx && (
+        use_cap ||
         power_mode == HTP_POWER_MODE_POWER_SAVER ||
         power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER ||
         power_mode == HTP_POWER_MODE_CAPPED);
@@ -588,7 +589,7 @@ static int power_up(struct htp_context * ctx, uint32_t power_mode) {
     }
     const struct htp_power_profile * pwr = &htp_power_profiles[power_mode];
     const uint8_t  sleep_dis = htp_mode_lpm_level(power_mode, false);
-    const uint32_t core_perf = htp_mode_core_perf(power_mode, false, false);
+    const uint32_t core_perf = htp_mode_core_perf(power_mode, false, false, false);
     const uint32_t bus_perf  = htp_mode_bus_perf(power_mode, false);
     const uint32_t hmx_perf  = (pwr->hmx_target_corner == HAP_DCVS_EXP_VCORNER_MIN_SVS) ? HAP_CLK_PERF_LOW : pwr->hmx_perf_mode;
 
@@ -745,6 +746,8 @@ static void power_down(struct htp_context * ctx) {
 #if (__HEXAGON_ARCH__ >= 79)
     HAP_set_dcvs_v3_protected_bus_corners(&request, 0);
     HAP_set_ddr_perf_mode(&request, 0);
+    HAP_set_dcvs_v3_bus_perf_mode(&request, HAP_DCVS_CLK_PERF_LOW);
+    HAP_set_dcvs_v3_core_perf_mode(&request, HAP_DCVS_CLK_PERF_LOW);
 #endif
     if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
         FARF(ERROR, "failed to drop the clock votes : 0x%08x", (unsigned) err);
@@ -755,8 +758,8 @@ static void power_down(struct htp_context * ctx) {
     ctx->clk_bus_min   = 0;
     ctx->clk_bus_max   = 0;
     ctx->clk_bus_tgt   = 0;
-    ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_HIGH;
-    ctx->clk_core_perf = HAP_DCVS_CLK_PERF_HIGH;
+    ctx->clk_bus_perf  = HAP_DCVS_CLK_PERF_LOW;
+    ctx->clk_core_perf = HAP_DCVS_CLK_PERF_LOW;
     ctx->clk_prot_bus  = 0;
     ctx->clk_ddr_perf  = 0;
     ctx->clk_sleep_dis = HAP_DCVS_LPM_ENABLE_ALL;
@@ -826,7 +829,7 @@ static void set_batch_clocks(struct htp_context * ctx, uint32_t req_flags, uint3
                               ctx->power_mode == HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE);
     uint8_t  hmx_gate  = (use_mb || gate_no_hmx) ? mbc->hmx_gate : 0;
     uint32_t bus_perf  = htp_mode_bus_perf(ctx->power_mode, use_mb);
-    uint32_t core_perf = htp_mode_core_perf(ctx->power_mode, use_mb, no_hmx);
+    uint32_t core_perf = htp_mode_core_perf(ctx->power_mode, use_mb, use_cap, no_hmx);
     uint8_t  sleep_dis = htp_mode_lpm_level(ctx->power_mode, use_mb);
     if (use_cap && sleep_dis == HAP_DCVS_LPM_LEVEL1) {
         sleep_dis = HAP_DCVS_LPM_LEVEL2;
@@ -1170,6 +1173,11 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     for (int i = 0; i < ctx->n_threads; i++) {
         dma_ptr_curr = (uint8_t *) hex_align_up((uintptr_t) dma_ptr_curr, dma_queue_alignof());
         ctx->dma[i] = dma_queue_init(dma_ptr_curr, 256, &ctx->trace[i]);
+        if (!ctx->dma[i]) {
+            FARF(ERROR, "Unable to initialize DMA queue %d\n", i);
+            htp_iface_stop(handle);
+            return AEE_ENOMEMORY;
+        }
         dma_ptr_curr += size_dma_q;
     }
 
@@ -1249,8 +1257,9 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     }
     struct htp_context * ctx = h->ctx;
 
+    // Signal termination before closing the queue so callback-mode process_ops stops too
+    atomic_store(&ctx->killed, true);
     if (ctx->main_thread) {
-        atomic_store(&ctx->killed, true);
         int status;
         (void) qurt_thread_join(ctx->main_thread, &status);
         ctx->main_thread = 0;
@@ -1761,7 +1770,7 @@ static bool prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
         if (reuse_buf(ctx, &m_reuse, b)) {
             b_reuse++;
         } else if (!(b->flags & HTP_BUF_EXTENDED)) {
-            e_vmem += b->size;
+            e_vmem = (b->size > UINT64_MAX - e_vmem) ? UINT64_MAX : (e_vmem + b->size);
         }
         FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
     }
@@ -1800,10 +1809,11 @@ static bool prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
     }
 
     if (!mmap_ok) {
-        // Attempt defragmentation: drop 32-bit mappings and remap (pass 2)
-        FARF(HIGH, "prep-bufs : dropping 32-bit mappings to defragment address space");
+        // Attempt defragmentation: drop all 32-bit mappings and unused extended mappings to free slots (pass 2)
+        FARF(HIGH, "prep-bufs : dropping 32-bit and unused extended mappings to defragment address space");
         for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
+            const bool used = (m_reuse & (UINT64_C(1) << i)) != 0;
+            if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED) || !used) {
                 drop_mmap(ctx, ctx->mmap + i);
             }
         }
@@ -1830,9 +1840,9 @@ static bool prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, uint
     uint64_t offset = t->data;
     uint32_t bi     = t->bi;
 
-    if (bi >= n_bufs || bufs[bi].base == 0 || offset > bufs[bi].size) {
-        FARF(ERROR, "prep-tensor #%u: invalid buffer index %u (n-bufs %u) or offset %llu (buf size %llu)",
-             idx, bi, n_bufs, (unsigned long long) offset, bi < n_bufs ? (unsigned long long) bufs[bi].size : 0ULL);
+    if (bi >= n_bufs || bufs[bi].base == 0 || offset > bufs[bi].size || (uint64_t) t->size > bufs[bi].size - offset) {
+        FARF(ERROR, "prep-tensor #%u: invalid buffer index %u (n-bufs %u) or range [%llu +%u] (buf size %llu)",
+             idx, bi, n_bufs, (unsigned long long) offset, t->size, bi < n_bufs ? (unsigned long long) bufs[bi].size : 0ULL);
         return false;
     }
 
@@ -1973,6 +1983,11 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         return;
     }
 
+    if (n_ops == 0) {
+        send_opbatch_rsp(ctx, req, dbuf, HTP_STATUS_OK, NULL);
+        return;
+    }
+
     FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %llu t-size %llu o-size %llu", (unsigned long long) req->seq,
             n_bufs, n_tens, n_ops, req->n_traces, dbuf->size, (unsigned long long) b_size, (unsigned long long) t_size, (unsigned long long) o_size);
 
@@ -2083,7 +2098,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 static inline void htp_get_idle_tuning(uint32_t power_mode,
                                        uint32_t * spin_max, uint32_t * poll_max,
                                        uint32_t * poll_us,  uint32_t * peek_us) {
-    uint32_t spin = 64, poll = 10, pus = 200, pkus = 15000;
+    uint32_t spin = 64, poll = 5, pus = 200, pkus = 5000;
     switch (power_mode) {
         case HTP_POWER_MODE_BURST:
         case HTP_POWER_MODE_BURST_PINNED:
@@ -2203,13 +2218,29 @@ static void htp_main_thread(void * context) {
 
         int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, idle ? DSPQUEUE_IDLE_PEEK_USEC : peek_us);
         if (err == 0) {
-            n_err = 0;
             if (idle) {
                 if (power_wake_hvx(ctx) != AEE_SUCCESS) {
-                    break;
+                    ++n_err;
+                    // Drain one queued batch with an error response so the host never hangs on HVX wake failure
+                    struct htp_opbatch_req req;
+                    uint32_t r_size = sizeof(req);
+                    struct dspqueue_buffer dbuf;
+                    uint32_t n_dbufs = 1;
+                    uint32_t r_flags = 0;
+                    if (dspqueue_read_noblock(ctx->dsp_queue, &r_flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req) == 0 &&
+                        r_size >= sizeof(req) && n_dbufs == 1) {
+                        send_opbatch_rsp(ctx, &req, &dbuf, HTP_STATUS_INTERNAL_ERR, NULL);
+                    }
+                    if (n_err > 100) {
+                        FARF(ERROR, "power_wake_hvx failed %u times in a row, exiting", n_err);
+                        break;
+                    }
+                    qurt_sleep(1000);
+                    continue;
                 }
                 idle = false;
             }
+            n_err = 0;
             process_ops(ctx);
         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
             n_err = 0;
