@@ -3675,6 +3675,128 @@ static int test_spec_tree_batch_sched_depth_mj_thermal_and_aer() {
     return 0;
 }
 
+static int test_enpu_dvfs_power_cap_coord_mj_thermal_and_aer() {
+    htp_ext_dvfs_config cfg;
+    cfg.n_enpus = 2u;
+    htp_ext_enpu_dvfs_power_cap_coord coord(cfg);
+    CHECK(coord.healthy_enpu_count() == 2u);
+
+    // 1. Quiet-screen decode (2.2 W, 34 C, pure-HVX !uses_hmx): stays on SoC with HMX gated + infra decoupled + PCIe L1, slashing mJ/tok vs burst
+    CHECK(coord.set_device_state(34.0, 2.2));
+    htp_ext_dvfs_request dec_req;
+    dec_req.phase          = htp_ext_dvfs_phase::DECODE;
+    dec_req.model_bytes    = 2100ULL * 1024ULL * 1024ULL; // 2.1 GiB fits in 3.60 GiB SoC cap
+    dec_req.batch_tokens   = 1u;
+    dec_req.kv_context_len = 2048u;
+    dec_req.min_tps_target = 14.0;
+    dec_req.uses_hmx       = false;
+    const auto d_quiet = coord.plan_phase(dec_req);
+    CHECK(d_quiet.ok);
+    CHECK(d_quiet.target == htp_ext_dvfs_target::SOC_ONLY);
+    CHECK(d_quiet.hmx_rail_gated);
+    CHECK(d_quiet.infra_bus_decoupled);
+    CHECK(d_quiet.pcie_aspm_l1);
+    CHECK(d_quiet.enpu_pstate == 3u);
+    CHECK(d_quiet.soc_power_w <= 2.2 + 1e-6);
+    CHECK(d_quiet.est_tps >= 14.0);
+    CHECK(d_quiet.mj_savings_pct > 50.0);
+
+    // 2. Large-batch prefill offloads to discrete eNPU (P0), keeping SoC parked at host-park power
+    htp_ext_dvfs_request pf_req;
+    pf_req.phase          = htp_ext_dvfs_phase::PREFILL;
+    pf_req.model_bytes    = 2100ULL * 1024ULL * 1024ULL;
+    pf_req.batch_tokens   = 512u;
+    pf_req.kv_context_len = 2048u;
+    pf_req.uses_hmx       = true;
+    const auto d_pf = coord.plan_phase(pf_req);
+    CHECK(d_pf.ok);
+    CHECK(d_pf.target == htp_ext_dvfs_target::ENPU_OFFLOAD);
+    CHECK(d_pf.enpu_idx >= 0);
+    CHECK(d_pf.enpu_pstate == 0u);
+    CHECK(d_pf.hmx_rail_gated);
+    CHECK(!d_pf.pcie_aspm_l1);
+    CHECK(d_pf.soc_power_w <= 0.35);
+
+    // 3. Busy SoC rail (0.8 W) + Orion 42.5 C thermal limit: decode offloads to eNPU keeping SoC cool
+    CHECK(coord.set_device_state(42.5, 0.8));
+    const auto d_hot = coord.plan_phase(dec_req);
+    CHECK(d_hot.ok);
+    CHECK(d_hot.thermal_derated);
+    CHECK(d_hot.target == htp_ext_dvfs_target::ENPU_OFFLOAD);
+    CHECK(d_hot.soc_power_w <= 0.35);
+    CHECK(d_hot.est_tps >= 14.0);
+
+    // 4. VOICE_RT always executes deterministically on SoC meeting <= 15 ms SLA even under thermal stress
+    htp_ext_dvfs_request v_req;
+    v_req.phase        = htp_ext_dvfs_phase::VOICE_RT;
+    v_req.model_bytes  = 180ULL * 1024ULL * 1024ULL;
+    v_req.batch_tokens = 1u;
+    v_req.uses_hmx     = false;
+    const auto d_voice = coord.plan_phase(v_req);
+    CHECK(d_voice.ok);
+    CHECK(d_voice.target == htp_ext_dvfs_target::SOC_ONLY);
+    CHECK(d_voice.est_latency_ms <= cfg.voice_rt_sla_ms);
+    CHECK(d_voice.hmx_rail_gated);
+    CHECK(d_voice.infra_bus_decoupled);
+    CHECK(d_voice.pcie_aspm_l1);
+
+    // 5. IDLE parks both SoC and eNPU in minimum-power ASPM L1 state
+    htp_ext_dvfs_request idle_req;
+    idle_req.phase = htp_ext_dvfs_phase::IDLE;
+    const auto d_idle = coord.plan_phase(idle_req);
+    CHECK(d_idle.ok);
+    CHECK(d_idle.target == htp_ext_dvfs_target::IDLE_PARK);
+    CHECK(d_idle.enpu_pstate == 3u);
+    CHECK(d_idle.hmx_rail_gated);
+    CHECK(d_idle.infra_bus_decoupled);
+    CHECK(d_idle.pcie_aspm_l1);
+    CHECK(d_idle.total_power_w < 0.25);
+
+    // 6. All-eNPU PCIe AER loss -> seamless SoC-only fallback (capped/paced), oversized >3.60 GiB fails closed, then heals on recovery
+    CHECK(coord.set_enpu_health(0u, false));
+    CHECK(coord.set_enpu_health(1u, false));
+    CHECK(coord.healthy_enpu_count() == 0u);
+    const auto d_aer = coord.plan_phase(dec_req);
+    CHECK(d_aer.ok);
+    CHECK(d_aer.target == htp_ext_dvfs_target::SOC_ONLY);
+    CHECK(d_aer.aer_soc_fallback);
+    CHECK(d_aer.soc_power_w <= 0.8 + 1e-6);
+
+    htp_ext_dvfs_request big_req = dec_req;
+    big_req.model_bytes = htp_ext_enpu_dvfs_power_cap_coord::SOC_HARD_CEILING_BYTES + 1024ULL;
+    const auto d_big_fail = coord.plan_phase(big_req);
+    CHECK(!d_big_fail.ok);
+    CHECK(coord.stats().n_vmem_rejects == 1u);
+
+    // Recover eNPU 1: oversized model now offloads cleanly with vmem_enpu_forced=true
+    CHECK(coord.set_enpu_health(1u, true));
+    const auto d_big_ok = coord.plan_phase(big_req);
+    CHECK(d_big_ok.ok);
+    CHECK(d_big_ok.target == htp_ext_dvfs_target::ENPU_OFFLOAD);
+    CHECK(d_big_ok.enpu_idx == 1);
+    CHECK(d_big_ok.vmem_enpu_forced);
+    CHECK(!d_big_ok.aer_soc_fallback);
+
+    // 7. Fail-closed invalid inputs: NaN/Inf, zero budget, OOB eNPU, enum sentinel, zero model/tokens, negative min_tps
+    CHECK(!coord.set_device_state(std::numeric_limits<double>::quiet_NaN(), 2.2));
+    CHECK(!coord.set_device_state(35.0, 0.0));
+    CHECK(!coord.set_enpu_health(2u, true));
+    htp_ext_dvfs_request bad_req = dec_req;
+    bad_req.phase = htp_ext_dvfs_phase::COUNT;
+    CHECK(!coord.plan_phase(bad_req).ok);
+    bad_req.phase       = htp_ext_dvfs_phase::DECODE;
+    bad_req.model_bytes = 0u;
+    CHECK(!coord.plan_phase(bad_req).ok);
+    bad_req.model_bytes  = 1024ULL;
+    bad_req.batch_tokens = 0u;
+    CHECK(!coord.plan_phase(bad_req).ok);
+    bad_req.batch_tokens   = 1u;
+    bad_req.min_tps_target = -1.0;
+    CHECK(!coord.plan_phase(bad_req).ok);
+    CHECK(coord.stats().n_invalid_rejects == 7u);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3727,6 +3849,7 @@ int main() {
     if (test_weight_stream_prefetch_overlap_thermal_and_aer() != 0) return 1;
     if (test_elastic_vram_rebalancer_kv_tier_thermal_and_aer() != 0) return 1;
     if (test_spec_tree_batch_sched_depth_mj_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 51 SUITES PASSED\n");
+    if (test_enpu_dvfs_power_cap_coord_mj_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 52 SUITES PASSED\n");
     return 0;
 }

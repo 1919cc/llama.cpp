@@ -4856,3 +4856,456 @@ htp_ext_st_schedule_result htp_ext_spec_tree_batch_sched::schedule_step() {
     stats_.total_accepted_tokens += res.total_expected_accepted;
     return res;
 }
+
+// ============================================================================
+// Phase 32: Joint SoC + Discrete eNPU Phase-Aware DVFS, Rail-Cap & mJ/token Coordinator
+// ============================================================================
+
+htp_ext_enpu_dvfs_power_cap_coord::htp_ext_enpu_dvfs_power_cap_coord(const htp_ext_dvfs_config & cfg) {
+    cfg_ = valid_cfg(cfg) ? cfg : htp_ext_dvfs_config{};
+    if (cfg_.n_enpus < 1u) cfg_.n_enpus = 1u;
+    if (cfg_.n_enpus > 16u) cfg_.n_enpus = 16u;
+    if (cfg_.soc_vmem_ceiling_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_vmem_ceiling_bytes = SOC_HARD_CEILING_BYTES;
+    }
+    enpu_online_.assign(cfg_.n_enpus, true);
+    soc_rail_budget_w_ = cfg_.soc_rail_quiet_w;
+}
+
+bool htp_ext_enpu_dvfs_power_cap_coord::valid_cfg(const htp_ext_dvfs_config & c) const {
+    if (c.n_enpus == 0u || c.n_enpus > 16u) return false;
+    if (c.soc_vmem_ceiling_bytes == 0u) return false;
+    if (!std::isfinite(c.total_device_budget_w) || c.total_device_budget_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_rail_quiet_w) || c.soc_rail_quiet_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_rail_busy_w) || c.soc_rail_busy_w <= 0.0) return false;
+    if (c.soc_rail_busy_w > c.soc_rail_quiet_w) return false;
+    if (!std::isfinite(c.enpu_tdp_w) || c.enpu_tdp_w <= 0.0) return false;
+    if (!std::isfinite(c.pcie_link_active_w) || c.pcie_link_active_w < 0.0) return false;
+    if (!std::isfinite(c.pcie_link_l1_w) || c.pcie_link_l1_w < 0.0) return false;
+    if (!std::isfinite(c.skin_warn_c) || !std::isfinite(c.skin_limit_c) || c.skin_warn_c >= c.skin_limit_c) return false;
+    if (!std::isfinite(c.voice_rt_sla_ms) || c.voice_rt_sla_ms <= 0.0) return false;
+    if (!std::isfinite(c.soc_burst_power_w) || c.soc_burst_power_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_adaptive_power_w) || c.soc_adaptive_power_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_capped_power_w) || c.soc_capped_power_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_low_power_w) || c.soc_low_power_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_paced_power_w) || c.soc_paced_power_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_burst_tps) || c.soc_burst_tps <= 0.0) return false;
+    if (!std::isfinite(c.soc_adaptive_tps) || c.soc_adaptive_tps <= 0.0) return false;
+    if (!std::isfinite(c.soc_capped_tps) || c.soc_capped_tps <= 0.0) return false;
+    if (!std::isfinite(c.soc_low_power_tps) || c.soc_low_power_tps <= 0.0) return false;
+    if (!std::isfinite(c.soc_paced_tps) || c.soc_paced_tps <= 0.0) return false;
+    if (!std::isfinite(c.hmx_gate_power_save_w) || c.hmx_gate_power_save_w < 0.0) return false;
+    if (!std::isfinite(c.infra_decouple_power_save_w) || c.infra_decouple_power_save_w < 0.0) return false;
+    if (!std::isfinite(c.soc_host_park_power_w) || c.soc_host_park_power_w < 0.0) return false;
+    if (!std::isfinite(c.soc_idle_park_power_w) || c.soc_idle_park_power_w < 0.0) return false;
+    if (!std::isfinite(c.soc_prefill_tps) || c.soc_prefill_tps <= 0.0) return false;
+    if (!std::isfinite(c.enpu_prefill_tps) || c.enpu_prefill_tps <= 0.0) return false;
+    if (!std::isfinite(c.enpu_prefill_power_w) || c.enpu_prefill_power_w <= 0.0) return false;
+    if (!std::isfinite(c.enpu_decode_p1_tps) || c.enpu_decode_p1_tps <= 0.0) return false;
+    if (!std::isfinite(c.enpu_decode_p1_power_w) || c.enpu_decode_p1_power_w <= 0.0) return false;
+    if (!std::isfinite(c.enpu_decode_p2_tps) || c.enpu_decode_p2_tps <= 0.0) return false;
+    if (!std::isfinite(c.enpu_decode_p2_power_w) || c.enpu_decode_p2_power_w <= 0.0) return false;
+    if (!std::isfinite(c.soc_voice_latency_ms) || c.soc_voice_latency_ms <= 0.0) return false;
+    if (!std::isfinite(c.soc_voice_power_w) || c.soc_voice_power_w <= 0.0) return false;
+    return true;
+}
+
+bool htp_ext_enpu_dvfs_power_cap_coord::valid_phase(htp_ext_dvfs_phase p) const {
+    return static_cast<uint32_t>(p) < static_cast<uint32_t>(htp_ext_dvfs_phase::COUNT);
+}
+
+int32_t htp_ext_enpu_dvfs_power_cap_coord::pick_online_enpu() {
+    const uint32_t n = (uint32_t) enpu_online_.size();
+    for (uint32_t off = 0u; off < n; ++off) {
+        const uint32_t idx = (rr_cursor_ + off) % n;
+        if (enpu_online_[idx]) {
+            rr_cursor_ = (idx + 1u) % n;
+            return (int32_t) idx;
+        }
+    }
+    return -1;
+}
+
+void htp_ext_enpu_dvfs_power_cap_coord::soc_profile_metrics(
+        htp_ext_dvfs_profile prof,
+        bool gate_hmx,
+        bool decouple_infra,
+        double & out_power_w,
+        double & out_tps) const {
+    switch (prof) {
+        case htp_ext_dvfs_profile::BURST:
+            out_power_w = cfg_.soc_burst_power_w;
+            out_tps     = cfg_.soc_burst_tps;
+            break;
+        case htp_ext_dvfs_profile::ADAPTIVE:
+            out_power_w = cfg_.soc_adaptive_power_w;
+            out_tps     = cfg_.soc_adaptive_tps;
+            break;
+        case htp_ext_dvfs_profile::CAPPED:
+            out_power_w = cfg_.soc_capped_power_w;
+            out_tps     = cfg_.soc_capped_tps;
+            break;
+        case htp_ext_dvfs_profile::LOW_POWER:
+            out_power_w = cfg_.soc_low_power_w;
+            out_tps     = cfg_.soc_low_power_tps;
+            break;
+        case htp_ext_dvfs_profile::PACED:
+        default:
+            out_power_w = cfg_.soc_paced_power_w;
+            out_tps     = cfg_.soc_paced_tps;
+            break;
+    }
+    if (gate_hmx) {
+        out_power_w -= cfg_.hmx_gate_power_save_w;
+    }
+    if (decouple_infra) {
+        out_power_w -= cfg_.infra_decouple_power_save_w;
+    }
+    if (out_power_w < cfg_.soc_idle_park_power_w) {
+        out_power_w = cfg_.soc_idle_park_power_w;
+    }
+}
+
+uint32_t htp_ext_enpu_dvfs_power_cap_coord::healthy_enpu_count() const {
+    uint32_t n = 0u;
+    for (bool on : enpu_online_) {
+        if (on) n++;
+    }
+    return n;
+}
+
+bool htp_ext_enpu_dvfs_power_cap_coord::set_device_state(double skin_temp_c, double soc_rail_budget_w) {
+    if (!std::isfinite(skin_temp_c) || skin_temp_c < -20.0 || skin_temp_c > 120.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    if (!std::isfinite(soc_rail_budget_w) || soc_rail_budget_w <= 0.0 || soc_rail_budget_w > 20.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    skin_temp_c_       = skin_temp_c;
+    soc_rail_budget_w_ = soc_rail_budget_w;
+    return true;
+}
+
+bool htp_ext_enpu_dvfs_power_cap_coord::set_enpu_health(uint32_t enpu_idx, bool online) {
+    if (enpu_idx >= enpu_online_.size()) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    enpu_online_[enpu_idx] = online;
+    return true;
+}
+
+void htp_ext_enpu_dvfs_power_cap_coord::reset() {
+    std::fill(enpu_online_.begin(), enpu_online_.end(), true);
+    skin_temp_c_       = 34.0;
+    soc_rail_budget_w_ = cfg_.soc_rail_quiet_w;
+    rr_cursor_         = 0u;
+    stats_             = htp_ext_dvfs_stats{};
+}
+
+htp_ext_dvfs_decision htp_ext_enpu_dvfs_power_cap_coord::plan_phase(const htp_ext_dvfs_request & req) {
+    htp_ext_dvfs_decision dec;
+    if (!valid_phase(req.phase) || !std::isfinite(req.min_tps_target) || req.min_tps_target < 0.0) {
+        stats_.n_invalid_rejects++;
+        return dec;
+    }
+    if (req.phase != htp_ext_dvfs_phase::IDLE && (req.model_bytes == 0u || req.batch_tokens == 0u)) {
+        stats_.n_invalid_rejects++;
+        return dec;
+    }
+
+    const bool   thermal_warn   = (skin_temp_c_ >= cfg_.skin_warn_c);
+    const bool   thermal_severe = (skin_temp_c_ >= cfg_.skin_limit_c);
+    const bool   enpu_available = (healthy_enpu_count() > 0u);
+    const bool   fits_soc_vmem  = (req.model_bytes <= cfg_.soc_vmem_ceiling_bytes);
+    double       eff_soc_cap_w  = soc_rail_budget_w_;
+    if (thermal_severe) {
+        eff_soc_cap_w = std::min(eff_soc_cap_w, cfg_.soc_rail_busy_w);
+    } else if (thermal_warn) {
+        eff_soc_cap_w = std::min(eff_soc_cap_w, 0.70 * cfg_.soc_rail_quiet_w);
+    }
+
+    dec.phase           = req.phase;
+    dec.thermal_derated = thermal_warn || thermal_severe;
+    if (dec.thermal_derated) {
+        stats_.n_thermal_derates++;
+    }
+
+    // 1. IDLE phase: park both SoC and eNPU with HMX gated, infra decoupled, PCIe ASPM L1
+    if (req.phase == htp_ext_dvfs_phase::IDLE) {
+        dec.ok                  = true;
+        dec.target              = htp_ext_dvfs_target::IDLE_PARK;
+        dec.soc_profile         = htp_ext_dvfs_profile::PACED;
+        dec.enpu_idx            = -1;
+        dec.enpu_pstate         = 3u;
+        dec.hmx_rail_gated      = true;
+        dec.infra_bus_decoupled = true;
+        dec.pcie_aspm_l1        = true;
+        dec.soc_power_w         = cfg_.soc_idle_park_power_w;
+        dec.enpu_power_w        = 0.0;
+        dec.pcie_power_w        = enpu_available ? cfg_.pcie_link_l1_w : 0.0;
+        dec.total_power_w       = dec.soc_power_w + dec.pcie_power_w;
+        stats_.n_decisions++;
+        stats_.n_idle_parks++;
+        stats_.n_hmx_gated++;
+        stats_.n_infra_decoupled++;
+        return dec;
+    }
+
+    // 2. VOICE_RT phase: deterministic SoC execution meeting <= voice_rt_sla_ms, immune to eNPU AER
+    if (req.phase == htp_ext_dvfs_phase::VOICE_RT) {
+        if (!fits_soc_vmem) {
+            stats_.n_vmem_rejects++;
+            return dec;
+        }
+        dec.ok                  = true;
+        dec.target              = htp_ext_dvfs_target::SOC_ONLY;
+        dec.soc_profile         = thermal_severe ? htp_ext_dvfs_profile::PACED : htp_ext_dvfs_profile::LOW_POWER;
+        dec.enpu_idx            = -1;
+        dec.enpu_pstate         = 3u;
+        dec.hmx_rail_gated      = !req.uses_hmx;
+        dec.infra_bus_decoupled = true;
+        dec.pcie_aspm_l1        = true;
+        dec.soc_power_w         = cfg_.soc_voice_power_w;
+        dec.enpu_power_w        = 0.0;
+        dec.pcie_power_w        = enpu_available ? cfg_.pcie_link_l1_w : 0.0;
+        dec.total_power_w       = dec.soc_power_w + dec.pcie_power_w;
+        dec.est_latency_ms      = cfg_.soc_voice_latency_ms;
+        dec.est_tps             = (1000.0 * (double) req.batch_tokens) / dec.est_latency_ms;
+        dec.est_mj_per_tok      = (dec.total_power_w * dec.est_latency_ms) / (double) req.batch_tokens;
+        dec.uncapped_burst_mj_per_tok = (cfg_.soc_burst_power_w * dec.est_latency_ms) / (double) req.batch_tokens;
+        dec.mj_savings_pct      = 100.0 * (dec.uncapped_burst_mj_per_tok - dec.est_mj_per_tok) / dec.uncapped_burst_mj_per_tok;
+        stats_.n_decisions++;
+        stats_.n_soc_only++;
+        if (dec.est_latency_ms <= cfg_.voice_rt_sla_ms) stats_.n_voice_sla_met++;
+        if (dec.hmx_rail_gated) stats_.n_hmx_gated++;
+        if (dec.infra_bus_decoupled) stats_.n_infra_decoupled++;
+        return dec;
+    }
+
+    // 3. PREFILL phase: prefer eNPU offload on oversized models, thermal/busy stress, or large batches
+    if (req.phase == htp_ext_dvfs_phase::PREFILL) {
+        const double burst_prefill_mj = (cfg_.soc_burst_power_w / cfg_.soc_prefill_tps) * 1000.0;
+        dec.uncapped_burst_mj_per_tok = burst_prefill_mj;
+
+        if (!fits_soc_vmem && !enpu_available) {
+            stats_.n_vmem_rejects++;
+            return dec;
+        }
+
+        const bool offload_enpu = enpu_available &&
+                                  (!fits_soc_vmem || thermal_warn || eff_soc_cap_w <= cfg_.soc_rail_busy_w + 1e-9 || req.batch_tokens >= 64u);
+        if (offload_enpu) {
+            const int32_t eidx   = pick_online_enpu();
+            const double  p_scale = thermal_severe ? 0.75 : 1.0;
+            const double  e_tps   = cfg_.enpu_prefill_tps * p_scale;
+            const double  e_pwr   = std::min(cfg_.enpu_tdp_w, cfg_.enpu_prefill_power_w * p_scale);
+            dec.ok                  = true;
+            dec.target              = htp_ext_dvfs_target::ENPU_OFFLOAD;
+            dec.soc_profile         = htp_ext_dvfs_profile::PACED;
+            dec.enpu_idx            = eidx;
+            dec.enpu_pstate         = thermal_severe ? 1u : 0u;
+            dec.hmx_rail_gated      = true;
+            dec.infra_bus_decoupled = true;
+            dec.pcie_aspm_l1        = false;
+            dec.vmem_enpu_forced    = !fits_soc_vmem;
+            dec.soc_power_w         = cfg_.soc_host_park_power_w;
+            dec.enpu_power_w        = e_pwr;
+            dec.pcie_power_w        = cfg_.pcie_link_active_w;
+            dec.total_power_w       = dec.soc_power_w + dec.enpu_power_w + dec.pcie_power_w;
+            dec.est_tps             = e_tps;
+            dec.est_latency_ms      = (1000.0 * (double) req.batch_tokens) / e_tps;
+            dec.est_mj_per_tok      = (dec.total_power_w / e_tps) * 1000.0;
+            dec.mj_savings_pct      = 100.0 * (burst_prefill_mj - dec.est_mj_per_tok) / burst_prefill_mj;
+            stats_.n_decisions++;
+            stats_.n_enpu_offloads++;
+            stats_.n_hmx_gated++;
+            stats_.n_infra_decoupled++;
+            return dec;
+        }
+
+        // SoC prefill (either small batch on cool SoC or AER fallback when all eNPUs are down)
+        const bool aer_fb = !enpu_available;
+        const htp_ext_dvfs_profile prof = (eff_soc_cap_w >= cfg_.soc_adaptive_power_w) ? htp_ext_dvfs_profile::ADAPTIVE :
+                                          (eff_soc_cap_w >= cfg_.soc_capped_power_w)   ? htp_ext_dvfs_profile::CAPPED :
+                                          (eff_soc_cap_w >= cfg_.soc_low_power_w)      ? htp_ext_dvfs_profile::LOW_POWER :
+                                                                                         htp_ext_dvfs_profile::PACED;
+        double p_soc = 0.0;
+        double t_dummy = 0.0;
+        soc_profile_metrics(prof, !req.uses_hmx, false, p_soc, t_dummy);
+        const double t_scale    = t_dummy / cfg_.soc_burst_tps;
+        const double p_tps      = cfg_.soc_prefill_tps * t_scale;
+        dec.ok                  = true;
+        dec.target              = htp_ext_dvfs_target::SOC_ONLY;
+        dec.soc_profile         = prof;
+        dec.enpu_idx            = -1;
+        dec.enpu_pstate         = 3u;
+        dec.hmx_rail_gated      = !req.uses_hmx;
+        dec.infra_bus_decoupled = false;
+        dec.pcie_aspm_l1        = true;
+        dec.aer_soc_fallback    = aer_fb;
+        dec.soc_power_w         = p_soc;
+        dec.enpu_power_w        = 0.0;
+        dec.pcie_power_w        = enpu_available ? cfg_.pcie_link_l1_w : 0.0;
+        dec.total_power_w       = dec.soc_power_w + dec.pcie_power_w;
+        dec.est_tps             = p_tps;
+        dec.est_latency_ms      = (1000.0 * (double) req.batch_tokens) / p_tps;
+        dec.est_mj_per_tok      = (dec.total_power_w / p_tps) * 1000.0;
+        dec.mj_savings_pct      = 100.0 * (burst_prefill_mj - dec.est_mj_per_tok) / burst_prefill_mj;
+        stats_.n_decisions++;
+        stats_.n_soc_only++;
+        if (aer_fb) stats_.n_aer_fallbacks++;
+        if (dec.hmx_rail_gated) stats_.n_hmx_gated++;
+        return dec;
+    }
+
+    // 4. DECODE phase: minimize mJ/token with decode HMX gating + infra decoupling under rail & thermal caps
+    const double burst_decode_mj  = (cfg_.soc_burst_power_w / cfg_.soc_burst_tps) * 1000.0;
+    dec.uncapped_burst_mj_per_tok = burst_decode_mj;
+
+    if (!fits_soc_vmem && !enpu_available) {
+        stats_.n_vmem_rejects++;
+        return dec;
+    }
+
+    // Find best feasible SoC operating point (always decouple infra bus during decode; gate HMX if !uses_hmx)
+    const bool gate_hmx_soc = !req.uses_hmx;
+    bool                 has_soc_cand = false;
+    htp_ext_dvfs_profile best_soc_prof = htp_ext_dvfs_profile::PACED;
+    double               best_soc_pwr  = 0.0;
+    double               best_soc_tps  = 0.0;
+    double               best_soc_mj   = 1e30;
+
+    if (fits_soc_vmem) {
+        const htp_ext_dvfs_profile candidates[5] = {
+            htp_ext_dvfs_profile::PACED,
+            htp_ext_dvfs_profile::LOW_POWER,
+            htp_ext_dvfs_profile::CAPPED,
+            htp_ext_dvfs_profile::ADAPTIVE,
+            htp_ext_dvfs_profile::BURST,
+        };
+        const double pcie_l1_w = enpu_available ? cfg_.pcie_link_l1_w : 0.0;
+        for (int i = 0; i < 5; ++i) {
+            double p_w = 0.0;
+            double tps = 0.0;
+            soc_profile_metrics(candidates[i], gate_hmx_soc, true, p_w, tps);
+            if (p_w > eff_soc_cap_w + 1e-9) continue;
+            if (tps < req.min_tps_target) continue;
+            const double mj = ((p_w + pcie_l1_w) / tps) * 1000.0;
+            if (!has_soc_cand || mj < best_soc_mj) {
+                has_soc_cand  = true;
+                best_soc_prof = candidates[i];
+                best_soc_pwr  = p_w;
+                best_soc_tps  = tps;
+                best_soc_mj   = mj;
+            }
+        }
+        // If no profile met min_tps_target within rail cap, keep highest-tps profile within rail cap as AER fallback
+        if (!has_soc_cand && !enpu_available) {
+            for (int i = 4; i >= 0; --i) {
+                double p_w = 0.0;
+                double tps = 0.0;
+                soc_profile_metrics(candidates[i], gate_hmx_soc, true, p_w, tps);
+                if (p_w <= eff_soc_cap_w + 1e-9 || i == 0) {
+                    has_soc_cand  = true;
+                    best_soc_prof = candidates[i];
+                    best_soc_pwr  = p_w;
+                    best_soc_tps  = tps;
+                    best_soc_mj   = (p_w / tps) * 1000.0;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Evaluate discrete eNPU decode candidate (P2 low-power vs P1 balanced)
+    bool     has_enpu_cand = false;
+    uint32_t best_epstate  = 2u;
+    double   best_epwr     = 0.0;
+    double   best_etps     = 0.0;
+    double   best_emj      = 1e30;
+    if (enpu_available) {
+        const uint32_t pstates[2] = { 2u, 1u };
+        const double   epwrs[2]   = { std::min(cfg_.enpu_tdp_w, cfg_.enpu_decode_p2_power_w),
+                                      std::min(cfg_.enpu_tdp_w, cfg_.enpu_decode_p1_power_w) };
+        const double   etpss[2]   = { cfg_.enpu_decode_p2_tps, cfg_.enpu_decode_p1_tps };
+        for (int i = 0; i < 2; ++i) {
+            if (etpss[i] < req.min_tps_target) continue;
+            const double tot_w = cfg_.soc_host_park_power_w + epwrs[i] + cfg_.pcie_link_active_w;
+            const double mj    = (tot_w / etpss[i]) * 1000.0;
+            if (!has_enpu_cand || mj < best_emj) {
+                has_enpu_cand = true;
+                best_epstate  = pstates[i];
+                best_epwr     = epwrs[i];
+                best_etps     = etpss[i];
+                best_emj      = mj;
+            }
+        }
+        if (!has_enpu_cand) {
+            has_enpu_cand = true;
+            best_epstate  = 1u;
+            best_epwr     = std::min(cfg_.enpu_tdp_w, cfg_.enpu_decode_p1_power_w);
+            best_etps     = cfg_.enpu_decode_p1_tps;
+            best_emj      = ((cfg_.soc_host_park_power_w + best_epwr + cfg_.pcie_link_active_w) / best_etps) * 1000.0;
+        }
+    }
+
+    // Offload decode to eNPU when forced by vmem, thermal limit, busy SoC inability to meet min_tps, or lower total mJ/tok
+    const bool pick_enpu = has_enpu_cand &&
+                           (!has_soc_cand || !fits_soc_vmem || thermal_severe || best_emj < best_soc_mj);
+
+    if (pick_enpu) {
+        dec.ok                  = true;
+        dec.target              = htp_ext_dvfs_target::ENPU_OFFLOAD;
+        dec.soc_profile         = htp_ext_dvfs_profile::PACED;
+        dec.enpu_idx            = pick_online_enpu();
+        dec.enpu_pstate         = best_epstate;
+        dec.hmx_rail_gated      = true;
+        dec.infra_bus_decoupled = true;
+        dec.pcie_aspm_l1        = false;
+        dec.vmem_enpu_forced    = !fits_soc_vmem;
+        dec.soc_power_w         = cfg_.soc_host_park_power_w;
+        dec.enpu_power_w        = best_epwr;
+        dec.pcie_power_w        = cfg_.pcie_link_active_w;
+        dec.total_power_w       = dec.soc_power_w + dec.enpu_power_w + dec.pcie_power_w;
+        dec.est_tps             = best_etps;
+        dec.est_latency_ms      = 1000.0 / best_etps;
+        dec.est_mj_per_tok      = best_emj;
+        dec.mj_savings_pct      = 100.0 * (burst_decode_mj - dec.est_mj_per_tok) / burst_decode_mj;
+        stats_.n_decisions++;
+        stats_.n_enpu_offloads++;
+        stats_.n_hmx_gated++;
+        stats_.n_infra_decoupled++;
+        stats_.sum_decode_mj += dec.est_mj_per_tok;
+        stats_.n_decode_decisions++;
+        return dec;
+    }
+
+    dec.ok                  = true;
+    dec.target              = htp_ext_dvfs_target::SOC_ONLY;
+    dec.soc_profile         = best_soc_prof;
+    dec.enpu_idx            = -1;
+    dec.enpu_pstate         = 3u;
+    dec.hmx_rail_gated      = gate_hmx_soc;
+    dec.infra_bus_decoupled = true;
+    dec.pcie_aspm_l1        = true;
+    dec.aer_soc_fallback    = !enpu_available;
+    dec.soc_power_w         = best_soc_pwr;
+    dec.enpu_power_w        = 0.0;
+    dec.pcie_power_w        = enpu_available ? cfg_.pcie_link_l1_w : 0.0;
+    dec.total_power_w       = dec.soc_power_w + dec.pcie_power_w;
+    dec.est_tps             = best_soc_tps;
+    dec.est_latency_ms      = 1000.0 / best_soc_tps;
+    dec.est_mj_per_tok      = best_soc_mj;
+    dec.mj_savings_pct      = 100.0 * (burst_decode_mj - dec.est_mj_per_tok) / burst_decode_mj;
+    stats_.n_decisions++;
+    stats_.n_soc_only++;
+    if (dec.aer_soc_fallback) stats_.n_aer_fallbacks++;
+    if (dec.hmx_rail_gated) stats_.n_hmx_gated++;
+    stats_.n_infra_decoupled++;
+    stats_.sum_decode_mj += dec.est_mj_per_tok;
+    stats_.n_decode_decisions++;
+    return dec;
+}

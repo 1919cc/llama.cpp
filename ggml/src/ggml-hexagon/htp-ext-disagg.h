@@ -1723,3 +1723,148 @@ private:
     uint32_t                   rr_cursor_          = 0u;
     htp_ext_st_stats           stats_;
 };
+
+// ============================================================================
+// Phase 32: Joint SoC + Discrete eNPU Phase-Aware DVFS, Rail-Cap & mJ/token Coordinator
+// ============================================================================
+
+enum class htp_ext_dvfs_phase : uint32_t {
+    PREFILL  = 0,
+    DECODE   = 1,
+    VOICE_RT = 2,
+    IDLE     = 3,
+    COUNT    = 4,
+};
+
+enum class htp_ext_dvfs_profile : uint32_t {
+    BURST     = 0,
+    ADAPTIVE  = 1,
+    CAPPED    = 2,
+    LOW_POWER = 3,
+    PACED     = 4,
+    COUNT     = 5,
+};
+
+enum class htp_ext_dvfs_target : uint32_t {
+    SOC_ONLY     = 0,
+    ENPU_OFFLOAD = 1,
+    HYBRID_SPLIT = 2,
+    IDLE_PARK    = 3,
+    COUNT        = 4,
+};
+
+struct htp_ext_dvfs_config {
+    uint32_t n_enpus                     = 2u;
+    uint64_t soc_vmem_ceiling_bytes      = 3865470566ULL; // 3.60 GiB hard CDSP cap
+    double   total_device_budget_w       = 3.3;
+    double   soc_rail_quiet_w            = 2.2;
+    double   soc_rail_busy_w             = 0.8;
+    double   enpu_tdp_w                  = 8.0;
+    double   pcie_link_active_w          = 0.45;
+    double   pcie_link_l1_w              = 0.04;
+    double   skin_warn_c                 = 40.0;
+    double   skin_limit_c                = 42.0;
+    double   voice_rt_sla_ms             = 15.0;
+    double   soc_burst_power_w           = 5.4;
+    double   soc_adaptive_power_w        = 3.1;
+    double   soc_capped_power_w          = 2.1;
+    double   soc_low_power_w             = 1.15;
+    double   soc_paced_power_w           = 0.72;
+    double   soc_burst_tps               = 29.0;
+    double   soc_adaptive_tps            = 26.5;
+    double   soc_capped_tps              = 21.0;
+    double   soc_low_power_tps           = 15.0;
+    double   soc_paced_tps               = 9.5;
+    double   hmx_gate_power_save_w       = 0.32;
+    double   infra_decouple_power_save_w = 0.24;
+    double   soc_host_park_power_w       = 0.28;
+    double   soc_idle_park_power_w       = 0.14;
+    double   soc_prefill_tps             = 950.0;
+    double   enpu_prefill_tps            = 4800.0;
+    double   enpu_prefill_power_w        = 6.2;
+    double   enpu_decode_p1_tps          = 48.0;
+    double   enpu_decode_p1_power_w      = 3.4;
+    double   enpu_decode_p2_tps          = 30.0;
+    double   enpu_decode_p2_power_w      = 1.85;
+    double   soc_voice_latency_ms        = 8.5;
+    double   soc_voice_power_w           = 0.55;
+};
+
+struct htp_ext_dvfs_request {
+    htp_ext_dvfs_phase phase          = htp_ext_dvfs_phase::DECODE;
+    uint64_t           model_bytes    = 0u;
+    uint32_t           batch_tokens   = 1u;
+    uint32_t           kv_context_len = 2048u;
+    double             min_tps_target = 0.0;
+    bool               uses_hmx       = false;
+};
+
+struct htp_ext_dvfs_decision {
+    bool                 ok                        = false;
+    htp_ext_dvfs_phase   phase                     = htp_ext_dvfs_phase::IDLE;
+    htp_ext_dvfs_target  target                    = htp_ext_dvfs_target::IDLE_PARK;
+    htp_ext_dvfs_profile soc_profile               = htp_ext_dvfs_profile::PACED;
+    int32_t              enpu_idx                  = -1;
+    uint32_t             enpu_pstate               = 3u; // 0=P0 peak, 1=P1 bal, 2=P2 lp, 3=P3 park
+    bool                 hmx_rail_gated            = true;
+    bool                 infra_bus_decoupled       = true;
+    bool                 pcie_aspm_l1              = true;
+    bool                 thermal_derated           = false;
+    bool                 aer_soc_fallback          = false;
+    bool                 vmem_enpu_forced          = false;
+    double               soc_power_w               = 0.0;
+    double               enpu_power_w              = 0.0;
+    double               pcie_power_w              = 0.0;
+    double               total_power_w             = 0.0;
+    double               est_tps                   = 0.0;
+    double               est_latency_ms            = 0.0;
+    double               est_mj_per_tok            = 0.0;
+    double               uncapped_burst_mj_per_tok = 0.0;
+    double               mj_savings_pct            = 0.0;
+};
+
+struct htp_ext_dvfs_stats {
+    uint64_t n_decisions          = 0u;
+    uint64_t n_soc_only           = 0u;
+    uint64_t n_enpu_offloads      = 0u;
+    uint64_t n_idle_parks         = 0u;
+    uint64_t n_voice_sla_met      = 0u;
+    uint64_t n_hmx_gated          = 0u;
+    uint64_t n_infra_decoupled    = 0u;
+    uint64_t n_thermal_derates    = 0u;
+    uint64_t n_aer_fallbacks      = 0u;
+    uint64_t n_vmem_rejects       = 0u;
+    uint64_t n_invalid_rejects    = 0u;
+    double   sum_decode_mj        = 0.0;
+    uint64_t n_decode_decisions   = 0u;
+};
+
+class htp_ext_enpu_dvfs_power_cap_coord {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP cap
+
+    explicit htp_ext_enpu_dvfs_power_cap_coord(const htp_ext_dvfs_config & cfg = htp_ext_dvfs_config{});
+
+    bool                  set_device_state(double skin_temp_c, double soc_rail_budget_w);
+    bool                  set_enpu_health(uint32_t enpu_idx, bool online);
+    htp_ext_dvfs_decision plan_phase(const htp_ext_dvfs_request & req);
+
+    uint32_t                   healthy_enpu_count() const;
+    double                     skin_temp_c() const { return skin_temp_c_; }
+    double                     soc_rail_budget_w() const { return soc_rail_budget_w_; }
+    const htp_ext_dvfs_stats & stats() const { return stats_; }
+    void                       reset();
+
+private:
+    bool    valid_cfg(const htp_ext_dvfs_config & c) const;
+    bool    valid_phase(htp_ext_dvfs_phase p) const;
+    int32_t pick_online_enpu();
+    void    soc_profile_metrics(htp_ext_dvfs_profile prof, bool gate_hmx, bool decouple_infra, double & out_power_w, double & out_tps) const;
+
+    htp_ext_dvfs_config cfg_;
+    std::vector<bool>   enpu_online_;
+    double              skin_temp_c_       = 34.0;
+    double              soc_rail_budget_w_ = 2.2;
+    uint32_t            rr_cursor_         = 0u;
+    htp_ext_dvfs_stats  stats_;
+};
