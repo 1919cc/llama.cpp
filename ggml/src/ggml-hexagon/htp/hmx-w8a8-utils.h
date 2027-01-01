@@ -69,9 +69,11 @@ static inline void hmx_w8a8_emit_scales_and_bias_zp0(
 }
 
 static inline HVX_Vector hmx_w8a8_scale_sf_from_max_f32(HVX_Vector v_max_sf, float num) {
+    // Reject non-finite maxima so Newton-Raphson inverse cannot emit NaN on +Inf rows.
     HVX_VectorPred q_pos  = Q6_Q_vcmp_gt_VsfVsf(v_max_sf, hvx_vec_splat_f32(1e-30f));
+    HVX_VectorPred q_fin  = Q6_Q_vcmp_gt_VuwVuw(Q6_V_vsplat_R((int32_t) 0x7f800000u), v_max_sf);
     HVX_Vector v_inv_raw  = hvx_vec_inverse_f32(v_max_sf);
-    return Q6_V_vmux_QVV(q_pos, hvx_vec_mul_f32_f32(v_inv_raw, hvx_vec_splat_f32(num)), Q6_V_vzero());
+    return Q6_V_vmux_QVV(Q6_Q_and_QQ(q_pos, q_fin), hvx_vec_mul_f32_f32(v_inv_raw, hvx_vec_splat_f32(num)), Q6_V_vzero());
 }
 
 static inline HVX_Vector hmx_w8a8_scale_qf_from_max_f32(HVX_Vector v_max_sf, float num) {
@@ -378,15 +380,10 @@ static inline void hmx_w8a8_f32_inv_scales_quad(
         HVX_Vector * restrict v_inv2,
         HVX_Vector * restrict v_inv3) {
     const HVX_Vector v_inv_127 = hvx_vec_splat_f32(1.0f / 127.0f);
-    const HVX_Vector v_127     = hvx_vec_splat_f32(127.0f);
-    const HVX_Vector v_eps     = hvx_vec_splat_f32(1e-30f);
 
     hvx_vec_store_u(d_a_out, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_m4, v_inv_127));
 
-    HVX_Vector v_inv4 = Q6_V_vmux_QVV(
-        Q6_Q_vcmp_gt_VsfVsf(v_m4, v_eps),
-        hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(v_m4), v_127),
-        Q6_V_vzero());
+    HVX_Vector v_inv4 = hmx_w8a8_scale_sf_from_max_f32(v_m4, 127.0f);
     hmx_w8a8_splat_quad_w(v_inv4, v_inv0, v_inv1, v_inv2, v_inv3);
 }
 
@@ -400,15 +397,10 @@ static inline bool hmx_w8a8_f16_inv_scales_quad(
         HVX_Vector * restrict v_inv2,
         HVX_Vector * restrict v_inv3) {
     const HVX_Vector v_scale_out = hvx_vec_splat_f32(scale_out);
-    const HVX_Vector v_127       = hvx_vec_splat_f32(127.0f);
-    const HVX_Vector v_eps       = hvx_vec_splat_f32(1e-30f);
 
     hvx_vec_store_u(d_a_out, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_m4, v_scale_out));
 
-    HVX_Vector v_inv4 = Q6_V_vmux_QVV(
-        Q6_Q_vcmp_gt_VsfVsf(v_m4, v_eps),
-        hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(v_m4), v_127),
-        Q6_V_vzero());
+    HVX_Vector v_inv4 = hmx_w8a8_scale_sf_from_max_f32(v_m4, 127.0f);
 
     // Use native Vhf multiply when all 4 scales fit in FP16 normal range (<= 32768.0f).
     HVX_Vector v_inv_max = Q6_Vsf_vmax_VsfVsf(v_inv4, Q6_V_vror_VR(v_inv4, 8));

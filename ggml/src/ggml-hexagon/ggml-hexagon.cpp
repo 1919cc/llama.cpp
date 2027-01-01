@@ -553,7 +553,12 @@ static size_t ggml_hexagon_mem_available() {
 static size_t ggml_hexagon_mem_reserve() {
     static const size_t reserve = [] {
         const char * s = getenv("GGML_HEXAGON_MEM_RESERVE");
-        return (size_t) (s ? atoll(s) : 2048) << 20;
+        const long long mb = s ? atoll(s) : 2048;
+        if (mb <= 0) {
+            return (size_t) 0;
+        }
+        const size_t u_mb = (size_t) mb;
+        return u_mb > (SIZE_MAX >> 20) ? SIZE_MAX : (u_mb << 20);
     }();
     return reserve;
 }
@@ -578,27 +583,47 @@ struct ggml_hexagon_rpcmem_block {
     ggml_hexagon_rpcmem_block(size_t size) {
         {
             std::lock_guard<std::mutex> lock(g_rpcmem_mutex);
-            if (g_rpcmem_bytes == 0) {
+            if (g_rpcmem_bytes == 0 || g_rpcmem_baseline == 0) {
                 g_rpcmem_baseline = ggml_hexagon_mem_available();
             }
-            if (g_rpcmem_baseline && g_rpcmem_bytes + size + ggml_hexagon_mem_reserve() > g_rpcmem_baseline) {
+            const size_t reserve = ggml_hexagon_mem_reserve();
+            auto exceeds_budget = [&](size_t baseline) {
+                return baseline && (size > baseline || g_rpcmem_bytes > baseline - size ||
+                                    reserve > baseline - g_rpcmem_bytes - size);
+            };
+            if (exceeds_budget(g_rpcmem_baseline)) {
+                // Re-sample MemAvailable once in case the OS reclaimed memory; never add g_rpcmem_bytes because unfaulted blocks still count as free.
+                const size_t live_avail = ggml_hexagon_mem_available();
+                if (live_avail > g_rpcmem_baseline) {
+                    g_rpcmem_baseline = live_avail;
+                }
+            }
+            if (exceeds_budget(g_rpcmem_baseline)) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "ggml-hex: rpcmem_alloc of %zu MiB (%zu MiB already) would leave less than %zu MiB of the %zu MiB available (GGML_HEXAGON_MEM_RESERVE)",
-                         size >> 20, g_rpcmem_bytes.load() >> 20, ggml_hexagon_mem_reserve() >> 20, g_rpcmem_baseline >> 20);
+                         size >> 20, g_rpcmem_bytes.load() >> 20, reserve >> 20, g_rpcmem_baseline >> 20);
                 throw std::runtime_error(msg);
             }
             g_rpcmem_bytes += size;
         }
         base = (uint8_t *) rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size);
         if (!base) {
+            std::lock_guard<std::mutex> lock(g_rpcmem_mutex);
             g_rpcmem_bytes -= size;
+            if (g_rpcmem_bytes == 0) {
+                g_rpcmem_baseline = 0;
+            }
             throw std::runtime_error("ggml-hex: rpcmem_alloc failed");
         }
         fd = rpcmem_to_fd(base);
         if (fd < 0) {
             rpcmem_free(base);
+            std::lock_guard<std::mutex> lock(g_rpcmem_mutex);
             g_rpcmem_bytes -= size;
+            if (g_rpcmem_bytes == 0) {
+                g_rpcmem_baseline = 0;
+            }
             throw std::runtime_error("ggml-hex: rpcmem_to_fd failed");
         }
         this->size = size;
@@ -607,7 +632,11 @@ struct ggml_hexagon_rpcmem_block {
     ~ggml_hexagon_rpcmem_block() {
         if (base) {
             rpcmem_free(base);
+            std::lock_guard<std::mutex> lock(g_rpcmem_mutex);
             g_rpcmem_bytes -= size;
+            if (g_rpcmem_bytes == 0) {
+                g_rpcmem_baseline = 0;
+            }
         }
     }
 };
