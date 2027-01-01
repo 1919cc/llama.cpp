@@ -4444,3 +4444,415 @@ htp_ext_er_rebalance_result htp_ext_elastic_vram_rebalancer::rebalance() {
     }
     return res;
 }
+
+// ============================================================================
+// Phase 31: Multi-Session Speculative Eagle-3/MTP Tree Batch Verifier &
+//           Dynamic Draft-Depth mJ/token Governor (SoC + Discrete eNPUs)
+// ============================================================================
+
+bool htp_ext_spec_tree_batch_sched::valid_cfg(const htp_ext_st_config & c) const {
+    if (c.n_enpus == 0u || c.n_enpus > 16u) return false;
+    if (c.max_draft_depth == 0u || c.max_draft_depth > MAX_DRAFT_DEPTH_LIMIT) return false;
+    if (c.max_tree_width == 0u || c.max_tree_width > MAX_TREE_WIDTH_LIMIT) return false;
+    if (c.max_verify_batch_tokens == 0u) return false;
+    if (c.soc_vmem_ceiling_bytes == 0u || c.soc_vmem_ceiling_bytes > SOC_HARD_CEILING_BYTES) return false;
+    if (!std::isfinite(c.min_alpha_spec) || c.min_alpha_spec <= 0.0 || c.min_alpha_spec >= 1.0) return false;
+    if (!std::isfinite(c.ewma_decay) || c.ewma_decay <= 0.0 || c.ewma_decay > 1.0) return false;
+    if (!std::isfinite(c.pcie_bw_gbps) || c.pcie_bw_gbps <= 0.0) return false;
+    if (!std::isfinite(c.pcie_link_power_w) || c.pcie_link_power_w < 0.0) return false;
+    if (!std::isfinite(c.soc_ar_mj_per_tok) || c.soc_ar_mj_per_tok <= 0.0) return false;
+    if (!std::isfinite(c.soc_draft_mj_per_tok) || c.soc_draft_mj_per_tok <= 0.0) return false;
+    if (!std::isfinite(c.enpu_verify_base_mj) || c.enpu_verify_base_mj < 0.0) return false;
+    if (!std::isfinite(c.enpu_verify_per_tok_mj) || c.enpu_verify_per_tok_mj <= 0.0) return false;
+    if (!std::isfinite(c.soc_fallback_verify_per_tok_mj) || c.soc_fallback_verify_per_tok_mj <= 0.0) return false;
+    if (!std::isfinite(c.skin_warn_c) || !std::isfinite(c.skin_limit_c) || c.skin_warn_c >= c.skin_limit_c) return false;
+    if (!std::isfinite(c.soc_budget_busy_w) || !std::isfinite(c.soc_budget_quiet_w) ||
+        c.soc_budget_busy_w <= 0.0 || c.soc_budget_quiet_w < c.soc_budget_busy_w) return false;
+    return true;
+}
+
+bool htp_ext_spec_tree_batch_sched::valid_cls(htp_ext_st_session_class cls) const {
+    return static_cast<uint32_t>(cls) < static_cast<uint32_t>(htp_ext_st_session_class::COUNT);
+}
+
+bool htp_ext_spec_tree_batch_sched::valid_codec(htp_ext_st_wire_codec codec) const {
+    return static_cast<uint32_t>(codec) < static_cast<uint32_t>(htp_ext_st_wire_codec::COUNT);
+}
+
+htp_ext_spec_tree_batch_sched::htp_ext_spec_tree_batch_sched(const htp_ext_st_config & cfg) {
+    cfg_ = valid_cfg(cfg) ? cfg : htp_ext_st_config{};
+    enpu_online_.assign(cfg_.n_enpus, true);
+}
+
+double htp_ext_spec_tree_batch_sched::wire_ratio(htp_ext_st_wire_codec codec) {
+    switch (codec) {
+        case htp_ext_st_wire_codec::FP16:   return 1.0;
+        case htp_ext_st_wire_codec::Q8:     return 0.5;
+        case htp_ext_st_wire_codec::W158A4: return 0.25;
+        case htp_ext_st_wire_codec::COUNT:  break;
+    }
+    return 1.0;
+}
+
+double htp_ext_spec_tree_batch_sched::expected_accepted_tokens(double alpha, uint32_t depth, uint32_t width) {
+    if (!std::isfinite(alpha) || alpha <= 0.0 || depth == 0u || width == 0u) {
+        return 1.0;
+    }
+    const double a_clamped = std::min(alpha, 0.99);
+    // Wider tree branches raise effective per-level acceptance via top-w candidate coverage
+    const double eff_a = (width > 1u)
+        ? (1.0 - std::pow(1.0 - a_clamped, 1.0 + 0.35 * std::log2((double) width)))
+        : a_clamped;
+    double sum = 1.0;
+    double p   = 1.0;
+    for (uint32_t i = 0u; i < depth; ++i) {
+        p *= eff_a;
+        sum += p;
+    }
+    return std::min(sum, 1.0 + (double) depth);
+}
+
+void htp_ext_spec_tree_batch_sched::reset() {
+    enpu_online_.assign(cfg_.n_enpus, true);
+    sessions_.clear();
+    skin_temp_c_        = 34.0;
+    soc_power_budget_w_ = cfg_.soc_budget_quiet_w;
+    rr_cursor_          = 0u;
+    stats_              = htp_ext_st_stats{};
+}
+
+htp_ext_spec_tree_batch_sched::session_entry * htp_ext_spec_tree_batch_sched::find_session(uint32_t session_id) {
+    for (auto & s : sessions_) {
+        if (s.active && s.desc.session_id == session_id) return &s;
+    }
+    return nullptr;
+}
+
+const htp_ext_spec_tree_batch_sched::session_entry * htp_ext_spec_tree_batch_sched::find_session(uint32_t session_id) const {
+    for (const auto & s : sessions_) {
+        if (s.active && s.desc.session_id == session_id) return &s;
+    }
+    return nullptr;
+}
+
+uint32_t htp_ext_spec_tree_batch_sched::healthy_enpu_count() const {
+    uint32_t cnt = 0u;
+    for (bool on : enpu_online_) {
+        if (on) cnt++;
+    }
+    return cnt;
+}
+
+uint64_t htp_ext_spec_tree_batch_sched::soc_vmem_used_bytes() const {
+    uint64_t sum = 0u;
+    for (const auto & s : sessions_) {
+        if (s.active) {
+            if (s.desc.soc_resident_bytes > std::numeric_limits<uint64_t>::max() - sum) {
+                return std::numeric_limits<uint64_t>::max();
+            }
+            sum += s.desc.soc_resident_bytes;
+        }
+    }
+    return sum;
+}
+
+double htp_ext_spec_tree_batch_sched::session_alpha(uint32_t session_id) const {
+    const auto * s = find_session(session_id);
+    return s ? s->alpha_ewma : 0.0;
+}
+
+bool htp_ext_spec_tree_batch_sched::session_active(uint32_t session_id) const {
+    return find_session(session_id) != nullptr;
+}
+
+bool htp_ext_spec_tree_batch_sched::set_device_state(double skin_temp_c, double soc_power_budget_w) {
+    if (!std::isfinite(skin_temp_c) || skin_temp_c < -20.0 || skin_temp_c > 120.0 ||
+        !std::isfinite(soc_power_budget_w) || soc_power_budget_w <= 0.0 || soc_power_budget_w > 50.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    skin_temp_c_        = skin_temp_c;
+    soc_power_budget_w_ = soc_power_budget_w;
+    return true;
+}
+
+bool htp_ext_spec_tree_batch_sched::set_enpu_health(uint32_t enpu_idx, bool online) {
+    if (enpu_idx >= enpu_online_.size()) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    enpu_online_[enpu_idx] = online;
+    return true;
+}
+
+bool htp_ext_spec_tree_batch_sched::admit_session(const htp_ext_st_session_desc & desc) {
+    if (desc.session_id == 0u || !valid_cls(desc.cls) || !valid_codec(desc.wire_codec) ||
+        desc.hidden_bytes_per_tok == 0u ||
+        !std::isfinite(desc.initial_alpha) || desc.initial_alpha < 0.0 || desc.initial_alpha > 1.0 ||
+        desc.preferred_depth > cfg_.max_draft_depth ||
+        desc.preferred_width == 0u || desc.preferred_width > cfg_.max_tree_width ||
+        find_session(desc.session_id) != nullptr) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    const uint64_t cur_vmem = soc_vmem_used_bytes();
+    if (desc.soc_resident_bytes > cfg_.soc_vmem_ceiling_bytes ||
+        cur_vmem > cfg_.soc_vmem_ceiling_bytes - desc.soc_resident_bytes) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    session_entry e;
+    e.desc       = desc;
+    e.alpha_ewma = desc.initial_alpha;
+    e.active     = true;
+    sessions_.push_back(e);
+    const uint64_t new_vmem = cur_vmem + desc.soc_resident_bytes;
+    if (new_vmem > stats_.peak_soc_vmem_bytes) {
+        stats_.peak_soc_vmem_bytes = new_vmem;
+    }
+    return true;
+}
+
+bool htp_ext_spec_tree_batch_sched::record_verify_feedback(uint32_t session_id, uint32_t drafted_tokens, uint32_t accepted_tokens) {
+    auto * s = find_session(session_id);
+    if (!s || drafted_tokens == 0u || accepted_tokens > drafted_tokens) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    const double obs = (double) accepted_tokens / (double) drafted_tokens;
+    s->alpha_ewma    = (1.0 - cfg_.ewma_decay) * s->alpha_ewma + cfg_.ewma_decay * obs;
+    stats_.n_feedback_updates++;
+    return true;
+}
+
+bool htp_ext_spec_tree_batch_sched::release_session(uint32_t session_id) {
+    auto * s = find_session(session_id);
+    if (!s) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    s->active = false;
+    return true;
+}
+
+htp_ext_st_schedule_result htp_ext_spec_tree_batch_sched::schedule_step() {
+    htp_ext_st_schedule_result res;
+    res.ar_baseline_mj_per_tok = cfg_.soc_ar_mj_per_tok;
+    res.soc_vmem_bytes         = soc_vmem_used_bytes();
+
+    std::vector<uint32_t> online_enpus;
+    for (uint32_t i = 0u; i < enpu_online_.size(); ++i) {
+        if (enpu_online_[i]) online_enpus.push_back(i);
+    }
+
+    const bool all_enpus_down = online_enpus.empty();
+    const bool thermal_severe = (skin_temp_c_ >= cfg_.skin_limit_c) || (soc_power_budget_w_ <= cfg_.soc_budget_busy_w + 1e-9);
+    const bool thermal_warn   = !thermal_severe && (skin_temp_c_ >= cfg_.skin_warn_c || soc_power_budget_w_ < cfg_.soc_budget_quiet_w - 0.3);
+    res.aer_soc_fallback      = all_enpus_down;
+    res.thermal_throttled     = thermal_severe || thermal_warn;
+
+    // Gather active sessions ordered by priority: VOICE_RT -> INTERACTIVE -> BACKGROUND
+    std::vector<const session_entry *> ordered;
+    for (uint32_t cls_i = 0u; cls_i < static_cast<uint32_t>(htp_ext_st_session_class::COUNT); ++cls_i) {
+        for (const auto & s : sessions_) {
+            if (s.active && static_cast<uint32_t>(s.desc.cls) == cls_i) {
+                ordered.push_back(&s);
+            }
+        }
+    }
+
+    // Count non-voice sessions sharing eNPU verify base energy for amortization
+    uint32_t n_enpu_candidates = 0u;
+    if (!all_enpus_down) {
+        for (const auto * s : ordered) {
+            if (s->desc.cls != htp_ext_st_session_class::VOICE_RT) {
+                n_enpu_candidates++;
+            }
+        }
+    }
+    const double amortized_base_mj = (n_enpu_candidates > 0u)
+        ? (cfg_.enpu_verify_base_mj / (double) n_enpu_candidates)
+        : cfg_.enpu_verify_base_mj;
+
+    const double bytes_per_ms = cfg_.pcie_bw_gbps * 1.0e6;
+    std::vector<uint32_t> enpu_batch_toks(cfg_.n_enpus, 0u);
+
+    for (const auto * s : ordered) {
+        htp_ext_st_session_plan plan;
+        plan.session_id = s->desc.session_id;
+        plan.cls        = s->desc.cls;
+
+        // VOICE_RT always bypasses speculative batching for deterministic ultra-low latency
+        if (s->desc.cls == htp_ext_st_session_class::VOICE_RT) {
+            plan.target            = htp_ext_st_verify_target::VOICE_BYPASS;
+            plan.enpu_idx          = -1;
+            plan.draft_depth       = 0u;
+            plan.tree_width        = 1u;
+            plan.tree_tokens       = 1u;
+            plan.expected_accepted = 1.0;
+            plan.wire_bytes        = 0.0;
+            plan.eff_mj_per_tok    = cfg_.soc_ar_mj_per_tok;
+            res.n_voice_bypass++;
+            res.total_verify_tokens     += 1u;
+            res.total_expected_accepted += 1.0;
+            res.total_step_mj           += cfg_.soc_ar_mj_per_tok;
+            stats_.n_voice_bypasses++;
+            res.plans.push_back(plan);
+            continue;
+        }
+
+        // Determine depth ceiling from preference, thermal state, and acceptance gate
+        uint32_t max_d = std::min(s->desc.preferred_depth, cfg_.max_draft_depth);
+        uint32_t max_w = std::min(s->desc.preferred_width, cfg_.max_tree_width);
+
+        if (s->alpha_ewma < cfg_.min_alpha_spec) {
+            max_d                        = 0u;
+            max_w                        = 1u;
+            plan.spec_disabled_low_alpha = true;
+            stats_.n_spec_disabled_low_alpha++;
+        } else if (thermal_severe) {
+            if (s->desc.cls == htp_ext_st_session_class::BACKGROUND) {
+                if (max_d > 0u) {
+                    max_d                     = 0u;
+                    plan.spec_clamped_thermal = true;
+                    stats_.n_thermal_clamps++;
+                }
+            } else if (max_d > 2u) {
+                max_d                     = 2u;
+                plan.spec_clamped_thermal = true;
+                stats_.n_thermal_clamps++;
+            }
+            if (max_w > 1u) max_w = 1u;
+        } else if (thermal_warn) {
+            if (max_d > 3u) {
+                max_d                     = 3u;
+                plan.spec_clamped_thermal = true;
+                stats_.n_thermal_clamps++;
+            }
+            if (max_w > 2u) max_w = 2u;
+        }
+
+        if (all_enpus_down) {
+            // PCIe AER fallback: SoC-only verify (only speculate depth 1 if energy-positive)
+            uint32_t best_d    = 0u;
+            double   best_mj   = cfg_.soc_ar_mj_per_tok;
+            double   best_acc  = 1.0;
+            uint32_t best_toks = 1u;
+            if (max_d >= 1u) {
+                const double acc1  = expected_accepted_tokens(s->alpha_ewma, 1u, 1u);
+                const double step1 = cfg_.soc_draft_mj_per_tok + 2.0 * cfg_.soc_fallback_verify_per_tok_mj;
+                const double mj1   = step1 / acc1;
+                if (mj1 < best_mj) {
+                    best_d    = 1u;
+                    best_mj   = mj1;
+                    best_acc  = acc1;
+                    best_toks = 2u;
+                }
+            }
+            plan.target            = htp_ext_st_verify_target::SOC_FALLBACK;
+            plan.enpu_idx          = -1;
+            plan.draft_depth       = best_d;
+            plan.tree_width        = 1u;
+            plan.tree_tokens       = best_toks;
+            plan.expected_accepted = best_acc;
+            plan.wire_bytes        = 0.0;
+            plan.eff_mj_per_tok    = best_mj;
+            res.n_soc_fallback++;
+            res.total_verify_tokens     += best_toks;
+            res.total_expected_accepted += best_acc;
+            res.total_step_mj           += best_mj * best_acc;
+            stats_.n_aer_fallbacks++;
+            res.plans.push_back(plan);
+            continue;
+        }
+
+        // Select energy-optimal (depth, width) for eNPU batched verification
+        const double ratio = wire_ratio(s->desc.wire_codec);
+        uint32_t best_d    = 0u;
+        uint32_t best_w    = 1u;
+        uint32_t best_toks = 1u;
+        double   best_acc  = 1.0;
+        double   best_wire = (double) s->desc.hidden_bytes_per_tok * ratio;
+        double   best_step = amortized_base_mj + cfg_.enpu_verify_per_tok_mj + (best_wire / bytes_per_ms) * cfg_.pcie_link_power_w;
+        double   best_mj   = best_step;
+
+        for (uint32_t d = 1u; d <= max_d; ++d) {
+            for (uint32_t w = 1u; w <= max_w; ++w) {
+                const uint32_t toks = 1u + d * w;
+                if (toks > cfg_.max_verify_batch_tokens) continue;
+                const double acc      = expected_accepted_tokens(s->alpha_ewma, d, w);
+                const double wire_b   = (double) toks * (double) s->desc.hidden_bytes_per_tok * ratio;
+                const double wire_mj  = (wire_b / bytes_per_ms) * cfg_.pcie_link_power_w;
+                const double draft_mj = (double) d * cfg_.soc_draft_mj_per_tok;
+                const double ver_mj   = amortized_base_mj + (double) toks * cfg_.enpu_verify_per_tok_mj;
+                const double step_mj  = draft_mj + ver_mj + wire_mj;
+                const double eff_mj   = step_mj / acc;
+                if (eff_mj < best_mj) {
+                    best_d    = d;
+                    best_w    = w;
+                    best_toks = toks;
+                    best_acc  = acc;
+                    best_wire = wire_b;
+                    best_step = step_mj;
+                    best_mj   = eff_mj;
+                }
+            }
+        }
+
+        // Assign to an online eNPU with batch token capacity (round-robin load balance)
+        int32_t chosen_enpu = -1;
+        const uint32_t n_on = (uint32_t) online_enpus.size();
+        for (uint32_t off = 0u; off < n_on; ++off) {
+            const uint32_t idx = online_enpus[(rr_cursor_ + off) % n_on];
+            if (enpu_batch_toks[idx] + best_toks <= cfg_.max_verify_batch_tokens) {
+                chosen_enpu = (int32_t) idx;
+                enpu_batch_toks[idx] += best_toks;
+                rr_cursor_ = (rr_cursor_ + off + 1u) % n_on;
+                break;
+            }
+        }
+
+        if (chosen_enpu < 0) {
+            // Batch full on all eNPUs: degrade cleanly to depth 0 on SoC
+            plan.target            = htp_ext_st_verify_target::SOC_FALLBACK;
+            plan.enpu_idx          = -1;
+            plan.draft_depth       = 0u;
+            plan.tree_width        = 1u;
+            plan.tree_tokens       = 1u;
+            plan.expected_accepted = 1.0;
+            plan.wire_bytes        = 0.0;
+            plan.eff_mj_per_tok    = cfg_.soc_ar_mj_per_tok;
+            res.n_soc_fallback++;
+            res.total_verify_tokens     += 1u;
+            res.total_expected_accepted += 1.0;
+            res.total_step_mj           += cfg_.soc_ar_mj_per_tok;
+            res.plans.push_back(plan);
+            continue;
+        }
+
+        plan.target            = htp_ext_st_verify_target::ENPU_BATCH;
+        plan.enpu_idx          = chosen_enpu;
+        plan.draft_depth       = best_d;
+        plan.tree_width        = best_w;
+        plan.tree_tokens       = best_toks;
+        plan.expected_accepted = best_acc;
+        plan.wire_bytes        = best_wire;
+        plan.eff_mj_per_tok    = best_mj;
+        res.n_enpu_batched++;
+        res.total_verify_tokens     += best_toks;
+        res.total_expected_accepted += best_acc;
+        res.total_step_mj           += best_step;
+        res.plans.push_back(plan);
+    }
+
+    if (res.total_expected_accepted > 0.0) {
+        res.avg_eff_mj_per_tok = res.total_step_mj / res.total_expected_accepted;
+        res.mj_savings_pct     = 100.0 * (cfg_.soc_ar_mj_per_tok - res.avg_eff_mj_per_tok) / cfg_.soc_ar_mj_per_tok;
+    }
+    res.ok = (res.soc_vmem_bytes <= cfg_.soc_vmem_ceiling_bytes);
+
+    stats_.n_schedules++;
+    stats_.total_energy_mj       += res.total_step_mj;
+    stats_.total_accepted_tokens += res.total_expected_accepted;
+    return res;
+}

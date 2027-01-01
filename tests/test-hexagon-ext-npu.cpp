@@ -3526,6 +3526,155 @@ static int test_elastic_vram_rebalancer_kv_tier_thermal_and_aer() {
     return 0;
 }
 
+static int test_spec_tree_batch_sched_depth_mj_thermal_and_aer() {
+    htp_ext_st_config cfg;
+    cfg.n_enpus                 = 2u;
+    cfg.max_draft_depth         = 6u;
+    cfg.max_tree_width          = 4u;
+    cfg.max_verify_batch_tokens = 48u;
+    cfg.min_alpha_spec          = 0.35;
+    cfg.ewma_decay              = 0.50;
+
+    htp_ext_spec_tree_batch_sched sched(cfg);
+    CHECK(sched.healthy_enpu_count() == 2u);
+    CHECK(htp_ext_spec_tree_batch_sched::wire_ratio(htp_ext_st_wire_codec::FP16) == 1.0);
+    CHECK(htp_ext_spec_tree_batch_sched::wire_ratio(htp_ext_st_wire_codec::Q8) == 0.5);
+    CHECK(htp_ext_spec_tree_batch_sched::wire_ratio(htp_ext_st_wire_codec::W158A4) == 0.25);
+
+    // 1. Admit VOICE_RT + two INTERACTIVE + one BACKGROUND session within 3.60 GiB SoC cap
+    htp_ext_st_session_desc voice;
+    voice.session_id         = 1u;
+    voice.cls                = htp_ext_st_session_class::VOICE_RT;
+    voice.wire_codec         = htp_ext_st_wire_codec::FP16;
+    voice.soc_resident_bytes = 256ULL * 1024ULL * 1024ULL;
+    voice.initial_alpha      = 0.80;
+    voice.preferred_depth    = 4u;
+    voice.preferred_width    = 2u;
+    CHECK(sched.admit_session(voice));
+
+    htp_ext_st_session_desc inter_a;
+    inter_a.session_id         = 2u;
+    inter_a.cls                = htp_ext_st_session_class::INTERACTIVE;
+    inter_a.wire_codec         = htp_ext_st_wire_codec::W158A4;
+    inter_a.soc_resident_bytes = 600ULL * 1024ULL * 1024ULL;
+    inter_a.initial_alpha      = 0.82;
+    inter_a.preferred_depth    = 5u;
+    inter_a.preferred_width    = 2u;
+    CHECK(sched.admit_session(inter_a));
+
+    htp_ext_st_session_desc inter_b = inter_a;
+    inter_b.session_id = 3u;
+    inter_b.wire_codec = htp_ext_st_wire_codec::Q8;
+    CHECK(sched.admit_session(inter_b));
+
+    htp_ext_st_session_desc bg;
+    bg.session_id         = 4u;
+    bg.cls                = htp_ext_st_session_class::BACKGROUND;
+    bg.wire_codec         = htp_ext_st_wire_codec::W158A4;
+    bg.soc_resident_bytes = 512ULL * 1024ULL * 1024ULL;
+    bg.initial_alpha      = 0.78;
+    bg.preferred_depth    = 4u;
+    bg.preferred_width    = 2u;
+    CHECK(sched.admit_session(bg));
+
+    // 2. Quiet-screen 2.2 W nominal schedule: VOICE_RT bypasses, LLM sessions speculate on eNPUs and beat AR mJ/tok
+    CHECK(sched.set_device_state(35.0, 2.2));
+    const auto r_nom = sched.schedule_step();
+    CHECK(r_nom.ok);
+    CHECK(!r_nom.aer_soc_fallback);
+    CHECK(!r_nom.thermal_throttled);
+    CHECK(r_nom.n_voice_bypass == 1u);
+    CHECK(r_nom.n_enpu_batched == 3u);
+    CHECK(r_nom.n_soc_fallback == 0u);
+    CHECK(r_nom.plans.size() == 4u);
+    CHECK(r_nom.plans[0].session_id == 1u);
+    CHECK(r_nom.plans[0].target == htp_ext_st_verify_target::VOICE_BYPASS);
+    CHECK(r_nom.plans[0].draft_depth == 0u);
+    CHECK(r_nom.plans[1].draft_depth >= 2u);
+    CHECK(r_nom.plans[1].eff_mj_per_tok < cfg.soc_ar_mj_per_tok);
+    CHECK(r_nom.mj_savings_pct > 20.0);
+    // W158A4 sends strictly half the wire bytes per token compared to Q8
+    CHECK(r_nom.plans[1].wire_bytes / (double) r_nom.plans[1].tree_tokens <
+          r_nom.plans[2].wire_bytes / (double) r_nom.plans[2].tree_tokens);
+
+    // 3. Feedback drops session 3 acceptance below min_alpha_spec -> speculation auto-disabled (depth=0)
+    CHECK(sched.record_verify_feedback(3u, 10u, 0u));
+    CHECK(sched.record_verify_feedback(3u, 10u, 1u));
+    CHECK(sched.session_alpha(3u) < cfg.min_alpha_spec);
+    const auto r_low_a = sched.schedule_step();
+    CHECK(r_low_a.ok);
+    bool found_s3 = false;
+    for (const auto & p : r_low_a.plans) {
+        if (p.session_id == 3u) {
+            found_s3 = true;
+            CHECK(p.spec_disabled_low_alpha);
+            CHECK(p.draft_depth == 0u);
+            CHECK(p.tree_tokens == 1u);
+        }
+    }
+    CHECK(found_s3);
+
+    // 4. Orion 42 C skin thermal limit + 0.8 W busy envelope: BACKGROUND disabled, INTERACTIVE clamped <= 2, VOICE_RT still bypasses
+    CHECK(sched.set_device_state(42.5, 0.8));
+    const auto r_therm = sched.schedule_step();
+    CHECK(r_therm.ok);
+    CHECK(r_therm.thermal_throttled);
+    CHECK(r_therm.n_voice_bypass == 1u);
+    for (const auto & p : r_therm.plans) {
+        if (p.session_id == 2u) {
+            CHECK(p.draft_depth <= 2u);
+            CHECK(p.spec_clamped_thermal);
+        }
+        if (p.session_id == 4u) {
+            CHECK(p.draft_depth == 0u);
+            CHECK(p.spec_clamped_thermal);
+        }
+    }
+
+    // 5. All-eNPU PCIe AER loss -> seamless SoC fallback, then heal back to eNPU batching
+    CHECK(sched.set_device_state(35.0, 2.2));
+    CHECK(sched.set_enpu_health(0u, false));
+    CHECK(sched.set_enpu_health(1u, false));
+    CHECK(sched.healthy_enpu_count() == 0u);
+    const auto r_aer = sched.schedule_step();
+    CHECK(r_aer.ok);
+    CHECK(r_aer.aer_soc_fallback);
+    CHECK(r_aer.n_enpu_batched == 0u);
+    CHECK(r_aer.n_soc_fallback == 3u);
+    CHECK(r_aer.n_voice_bypass == 1u);
+
+    CHECK(sched.set_enpu_health(0u, true));
+    CHECK(sched.healthy_enpu_count() == 1u);
+    const auto r_heal = sched.schedule_step();
+    CHECK(r_heal.ok);
+    CHECK(!r_heal.aer_soc_fallback);
+    CHECK(r_heal.n_enpu_batched == 3u);
+
+    // 6. Fail-closed validation: NaN/Inf, OOB eNPU, duplicate id, enum sentinel, vmem ceiling, invalid feedback
+    CHECK(!sched.set_device_state(std::numeric_limits<double>::quiet_NaN(), 2.2));
+    CHECK(!sched.set_device_state(36.0, 0.0));
+    CHECK(!sched.set_enpu_health(2u, false));
+    CHECK(!sched.admit_session(inter_a)); // duplicate id
+    htp_ext_st_session_desc bad = inter_a;
+    bad.session_id = 99u;
+    bad.cls        = htp_ext_st_session_class::COUNT;
+    CHECK(!sched.admit_session(bad));
+    bad.cls        = htp_ext_st_session_class::INTERACTIVE;
+    bad.wire_codec = htp_ext_st_wire_codec::COUNT;
+    CHECK(!sched.admit_session(bad));
+    bad.wire_codec         = htp_ext_st_wire_codec::Q8;
+    bad.soc_resident_bytes = htp_ext_spec_tree_batch_sched::SOC_HARD_CEILING_BYTES; // exceeds remaining ceiling
+    CHECK(!sched.admit_session(bad));
+    CHECK(!sched.record_verify_feedback(2u, 4u, 5u)); // accepted > drafted
+    CHECK(!sched.record_verify_feedback(2u, 0u, 0u)); // drafted == 0
+    CHECK(!sched.release_session(999u));
+    CHECK(sched.release_session(4u));
+    CHECK(!sched.session_active(4u));
+    CHECK(sched.stats().n_invalid_rejects == 10u);
+    CHECK(sched.stats().peak_soc_vmem_bytes <= htp_ext_spec_tree_batch_sched::SOC_HARD_CEILING_BYTES);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3577,6 +3726,7 @@ int main() {
     if (test_cont_batch_chunked_prefill_defrag_thermal_and_aer() != 0) return 1;
     if (test_weight_stream_prefetch_overlap_thermal_and_aer() != 0) return 1;
     if (test_elastic_vram_rebalancer_kv_tier_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 50 SUITES PASSED\n");
+    if (test_spec_tree_batch_sched_depth_mj_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 51 SUITES PASSED\n");
     return 0;
 }

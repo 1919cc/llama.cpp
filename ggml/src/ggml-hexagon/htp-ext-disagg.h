@@ -1573,3 +1573,153 @@ private:
     bool                       aer_pending_    = false;
     htp_ext_er_stats           stats_;
 };
+
+// ============================================================================
+// Phase 31: Multi-Session Speculative Eagle-3/MTP Tree Batch Verifier &
+//           Dynamic Draft-Depth mJ/token Governor (SoC + Discrete eNPUs)
+// ============================================================================
+
+enum class htp_ext_st_session_class : uint32_t {
+    VOICE_RT    = 0,
+    INTERACTIVE = 1,
+    BACKGROUND  = 2,
+    COUNT       = 3,
+};
+
+enum class htp_ext_st_wire_codec : uint32_t {
+    FP16   = 0,
+    Q8     = 1,
+    W158A4 = 2,
+    COUNT  = 3,
+};
+
+enum class htp_ext_st_verify_target : uint32_t {
+    NONE         = 0,
+    ENPU_BATCH   = 1,
+    SOC_FALLBACK = 2,
+    VOICE_BYPASS = 3,
+};
+
+struct htp_ext_st_config {
+    uint32_t n_enpus                        = 2u;
+    uint32_t max_draft_depth                = 6u;
+    uint32_t max_tree_width                 = 4u;
+    uint32_t max_verify_batch_tokens        = 64u;
+    uint64_t soc_vmem_ceiling_bytes         = 3865470566ULL; // 3.60 GiB hard CDSP cap
+    double   min_alpha_spec                 = 0.35;
+    double   ewma_decay                     = 0.30;
+    double   pcie_bw_gbps                   = 14.0;
+    double   pcie_link_power_w              = 0.45;
+    double   soc_ar_mj_per_tok              = 182.0;
+    double   soc_draft_mj_per_tok           = 12.0;
+    double   enpu_verify_base_mj            = 165.0;
+    double   enpu_verify_per_tok_mj         = 10.0;
+    double   soc_fallback_verify_per_tok_mj = 135.0;
+    double   skin_warn_c                    = 40.0;
+    double   skin_limit_c                   = 42.0;
+    double   soc_budget_busy_w              = 0.8;
+    double   soc_budget_quiet_w             = 2.2;
+};
+
+struct htp_ext_st_session_desc {
+    uint32_t                 session_id           = 0u;
+    htp_ext_st_session_class cls                  = htp_ext_st_session_class::INTERACTIVE;
+    htp_ext_st_wire_codec    wire_codec           = htp_ext_st_wire_codec::Q8;
+    uint64_t                 soc_resident_bytes   = 0u;
+    uint32_t                 hidden_bytes_per_tok = 4096u;
+    double                   initial_alpha        = 0.72;
+    uint32_t                 preferred_depth      = 4u;
+    uint32_t                 preferred_width      = 2u;
+};
+
+struct htp_ext_st_session_plan {
+    uint32_t                 session_id              = 0u;
+    htp_ext_st_session_class cls                     = htp_ext_st_session_class::INTERACTIVE;
+    htp_ext_st_verify_target target                  = htp_ext_st_verify_target::NONE;
+    int32_t                  enpu_idx                = -1;
+    uint32_t                 draft_depth             = 0u;
+    uint32_t                 tree_width              = 1u;
+    uint32_t                 tree_tokens             = 1u;
+    double                   expected_accepted       = 1.0;
+    double                   wire_bytes              = 0.0;
+    double                   eff_mj_per_tok          = 0.0;
+    bool                     spec_disabled_low_alpha = false;
+    bool                     spec_clamped_thermal    = false;
+};
+
+struct htp_ext_st_schedule_result {
+    bool     ok                      = false;
+    bool     aer_soc_fallback        = false;
+    bool     thermal_throttled       = false;
+    uint32_t n_voice_bypass          = 0u;
+    uint32_t n_enpu_batched          = 0u;
+    uint32_t n_soc_fallback          = 0u;
+    uint32_t total_verify_tokens     = 0u;
+    double   total_expected_accepted = 0.0;
+    double   total_step_mj           = 0.0;
+    double   avg_eff_mj_per_tok      = 0.0;
+    double   ar_baseline_mj_per_tok  = 0.0;
+    double   mj_savings_pct          = 0.0;
+    uint64_t soc_vmem_bytes          = 0u;
+    std::vector<htp_ext_st_session_plan> plans;
+};
+
+struct htp_ext_st_stats {
+    uint64_t n_schedules               = 0u;
+    uint64_t n_voice_bypasses          = 0u;
+    uint64_t n_spec_disabled_low_alpha = 0u;
+    uint64_t n_thermal_clamps          = 0u;
+    uint64_t n_aer_fallbacks           = 0u;
+    uint64_t n_feedback_updates        = 0u;
+    uint64_t n_invalid_rejects         = 0u;
+    uint64_t peak_soc_vmem_bytes       = 0u;
+    double   total_energy_mj           = 0.0;
+    double   total_accepted_tokens     = 0.0;
+};
+
+class htp_ext_spec_tree_batch_sched {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+    static constexpr uint32_t MAX_DRAFT_DEPTH_LIMIT  = 8u;
+    static constexpr uint32_t MAX_TREE_WIDTH_LIMIT   = 8u;
+
+    explicit htp_ext_spec_tree_batch_sched(const htp_ext_st_config & cfg = htp_ext_st_config{});
+
+    static double wire_ratio(htp_ext_st_wire_codec codec);
+    static double expected_accepted_tokens(double alpha, uint32_t depth, uint32_t width);
+
+    bool                       set_device_state(double skin_temp_c, double soc_power_budget_w);
+    bool                       set_enpu_health(uint32_t enpu_idx, bool online);
+    bool                       admit_session(const htp_ext_st_session_desc & desc);
+    bool                       record_verify_feedback(uint32_t session_id, uint32_t drafted_tokens, uint32_t accepted_tokens);
+    bool                       release_session(uint32_t session_id);
+    htp_ext_st_schedule_result schedule_step();
+
+    uint32_t                 healthy_enpu_count() const;
+    double                   session_alpha(uint32_t session_id) const;
+    bool                     session_active(uint32_t session_id) const;
+    uint64_t                 soc_vmem_used_bytes() const;
+    const htp_ext_st_stats & stats() const { return stats_; }
+    void                     reset();
+
+private:
+    struct session_entry {
+        htp_ext_st_session_desc desc;
+        double                  alpha_ewma = 0.72;
+        bool                    active     = true;
+    };
+
+    bool                  valid_cfg(const htp_ext_st_config & c) const;
+    bool                  valid_cls(htp_ext_st_session_class cls) const;
+    bool                  valid_codec(htp_ext_st_wire_codec codec) const;
+    session_entry *       find_session(uint32_t session_id);
+    const session_entry * find_session(uint32_t session_id) const;
+
+    htp_ext_st_config          cfg_;
+    std::vector<bool>          enpu_online_;
+    std::vector<session_entry> sessions_;
+    double                     skin_temp_c_        = 34.0;
+    double                     soc_power_budget_w_ = 2.2;
+    uint32_t                   rr_cursor_          = 0u;
+    htp_ext_st_stats           stats_;
+};
