@@ -408,6 +408,68 @@ int main() {
                (int) ok, rmse_2b, rmse_qjl, bias_2b, bias_qjl, max_diff, (int) edge_ok);
     }
 
-    printf("HVX_KV_2BIT_SUITES_PASSED=%d/7 FAILS=%d\n", 7 - fails, fails);
+    // Suite 8: GQA-4 shared-KV 2-bit & Fast-QJL-2-bit FlashAttention decode parity + NaN/mask/invalid guards
+    {
+        constexpr uint32_t G  = 4;
+        constexpr uint32_t D  = 128;
+        constexpr uint32_t NB = D / 32;
+        constexpr uint32_t T  = 97; // non-multiple-of-4 to cover both tiled + tail paths
+        const float scale     = 1.0f / std::sqrt((float) D);
+
+        std::vector<float> Q(G * D), K(T * D), V(T * D), mask(T, 0.0f);
+        std::vector<kv2_fwht32_block> K2(T * NB), V2(T * NB);
+        std::vector<kv2_qjl32_block>  KQ(T * NB);
+
+        for (uint32_t i = 0; i < G * D; ++i) Q[i] = rand_normal(rng) * 0.6f;
+        Q[13] = std::numeric_limits<float>::quiet_NaN();          // NaN lane sanitized to 0
+        Q[D + 47] = std::numeric_limits<float>::infinity();       // Inf lane sanitized to 0
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t i = 0; i < D; ++i) {
+                K[t * D + i] = rand_normal(rng) * 0.5f;
+                V[t * D + i] = rand_normal(rng) * 0.5f;
+            }
+            if (t >= 85) mask[t] = -std::numeric_limits<float>::infinity();
+            for (uint32_t nb = 0; nb < NB; ++nb) {
+                kv2_quantize_block_f32_scalar(&K[t * D + nb * 32], &K2[t * NB + nb]);
+                kv2_qjl_quantize_block_f32_scalar(&K[t * D + nb * 32], &KQ[t * NB + nb]);
+                kv2_quantize_block_f32_scalar(&V[t * D + nb * 32], &V2[t * NB + nb]);
+            }
+        }
+
+        std::vector<float> out_g2(G * D, 0.0f), ref_g2(G * D, 0.0f);
+        std::vector<float> out_gq(G * D, 0.0f), ref_gq(G * D, 0.0f);
+        const int rc2 = kv2_gqa4_fa_decode_seq_f32_scalar(Q.data(), G, K2.data(), V2.data(), NB, T, scale, 30.0f, mask.data(), out_g2.data());
+        const int rcq = kv2_qjl_gqa4_fa_decode_seq_f32_scalar(Q.data(), G, KQ.data(), V2.data(), NB, T, scale, 30.0f, mask.data(), out_gq.data());
+        for (uint32_t h = 0; h < G; ++h) {
+            kv2_fa_decode_seq_f32_scalar(&Q[h * D], K2.data(), V2.data(), NB, T, scale, 30.0f, mask.data(), &ref_g2[h * D]);
+            kv2_qjl_fa_decode_seq_f32_scalar(&Q[h * D], KQ.data(), V2.data(), NB, T, scale, 30.0f, mask.data(), &ref_gq[h * D]);
+        }
+
+        double diff_2b = 0.0, diff_qjl = 0.0;
+        for (uint32_t i = 0; i < G * D; ++i) {
+            diff_2b  = std::fmax(diff_2b,  std::fabs((double) out_g2[i] - (double) ref_g2[i]));
+            diff_qjl = std::fmax(diff_qjl, std::fabs((double) out_gq[i] - (double) ref_gq[i]));
+        }
+
+        // All-masked + invalid n_q_heads / softcap / null guards
+        std::vector<float> all_mask(T, -std::numeric_limits<float>::infinity());
+        std::vector<float> out_z(G * D, 1.0f);
+        const int rc_z2  = kv2_gqa4_fa_decode_seq_f32_scalar(Q.data(), G, K2.data(), V2.data(), NB, T, scale, 0.0f, all_mask.data(), out_z.data());
+        const int rc_zq  = kv2_qjl_gqa4_fa_decode_seq_f32_scalar(Q.data(), G, KQ.data(), V2.data(), NB, T, scale, 0.0f, all_mask.data(), out_z.data());
+        const int rc_b0  = kv2_gqa4_fa_decode_seq_f32_scalar(Q.data(), 0, K2.data(), V2.data(), NB, T, scale, 0.0f, nullptr, out_z.data());
+        const int rc_b5  = kv2_qjl_gqa4_fa_decode_seq_f32_scalar(Q.data(), 5, KQ.data(), V2.data(), NB, T, scale, 0.0f, nullptr, out_z.data());
+        const int rc_bn  = kv2_gqa4_fa_decode_seq_f32_scalar(Q.data(), G, K2.data(), V2.data(), NB, T, std::numeric_limits<float>::quiet_NaN(), 0.0f, nullptr, out_z.data());
+        bool edge_ok = (rc2 == 1 && rcq == 1 && rc_z2 == 1 && rc_zq == 1 && rc_b0 == 0 && rc_b5 == 0 && rc_bn == 0);
+        for (uint32_t i = 0; i < G * D; ++i) {
+            if (out_z[i] != 0.0f || !std::isfinite(out_g2[i]) || !std::isfinite(out_gq[i])) edge_ok = false;
+        }
+
+        const bool ok = edge_ok && (diff_2b < 1e-5) && (diff_qjl < 1e-5);
+        if (!ok) ++fails;
+        printf("Suite 8 (GQA-4 shared-KV 2-bit & Fast-QJL FA): ok=%d diff_2b=%.2e diff_qjl=%.2e edge=%d\n",
+               (int) ok, diff_2b, diff_qjl, (int) edge_ok);
+    }
+
+    printf("HVX_KV_2BIT_SUITES_PASSED=%d/8 FAILS=%d\n", 8 - fails, fails);
     return fails ? 1 : 0;
 }
