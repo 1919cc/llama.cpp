@@ -61,11 +61,57 @@ struct htp_ssm_scan_unit {
     uint32_t nrows;
 };
 
-static inline HVX_Vector ssm_scan_vec_softplus_f32(HVX_Vector vx) {
+static inline HVX_Vector ssm_scan_splat_nosink_f32(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    __asm__("" : "+r"(u));
+    return Q6_V_vsplat_R((int32_t) u);
+}
+
+static __attribute__((noinline)) HVX_Vector ssm_scan_vec_softplus_f32(HVX_Vector vx) {
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector     zero   = Q6_V_vzero();
+    const HVX_Vector     max_ax = ssm_scan_splat_nosink_f32(86.5f);
+    const HVX_Vector     ax_raw = hvx_vec_abs_f32(vx);
+    const HVX_VectorPred in_rng = Q6_Q_vcmp_gt_VsfVsf(max_ax, ax_raw);
+    const HVX_Vector     ax     = Q6_Vsf_vmin_VsfVsf(max_ax, ax_raw);
+
+    const HVX_Vector magic = ssm_scan_splat_nosink_f32(12582912.0f); // 0x4B400000
+    const HVX_Vector u     = Q6_Vsf_vmpy_VsfVsf(ssm_scan_splat_nosink_f32(-1.4426950408889634f), ax);
+    HVX_Vector n_mag       = Q6_Vsf_vadd_VsfVsf(u, magic);
+    __asm__("" : "+v"(n_mag));
+    const HVX_Vector r     = Q6_Vsf_vsub_VsfVsf(u, Q6_Vsf_vsub_VsfVsf(n_mag, magic));
+    const HVX_Vector k     = Q6_Vw_vsub_VwVw(n_mag, magic);
+
+    const HVX_Vector r2    = Q6_Vsf_vmpy_VsfVsf(r, r);
+    const HVX_Vector r4    = Q6_Vsf_vmpy_VsfVsf(r2, r2);
+    const HVX_Vector p01   = Q6_Vsf_vadd_VsfVsf(ssm_scan_splat_nosink_f32(1.0f),
+        Q6_Vsf_vmpy_VsfVsf(ssm_scan_splat_nosink_f32(0.693147182f), r));
+    const HVX_Vector p23   = Q6_Vsf_vadd_VsfVsf(ssm_scan_splat_nosink_f32(0.240221068f),
+        Q6_Vsf_vmpy_VsfVsf(ssm_scan_splat_nosink_f32(0.0555035695f), r));
+    const HVX_Vector p45   = Q6_Vsf_vadd_VsfVsf(ssm_scan_splat_nosink_f32(0.00967603177f),
+        Q6_Vsf_vmpy_VsfVsf(ssm_scan_splat_nosink_f32(0.00133908633f), r));
+    const HVX_Vector e_raw = Q6_Vw_vaslacc_VwVwR(
+        Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(p01, Q6_Vsf_vmpy_VsfVsf(p23, r2)), Q6_Vsf_vmpy_VsfVsf(p45, r4)),
+        k, IEEE_VSF_MANTLEN);
+    const HVX_Vector e     = Q6_V_vmux_QVV(in_rng, e_raw, zero);
+
+    HVX_Vector q = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(ssm_scan_splat_nosink_f32(0.00718410546f), e), ssm_scan_splat_nosink_f32(-0.037107572f));
+    q = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(q, e), ssm_scan_splat_nosink_f32(0.090190582f));
+    q = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(q, e), ssm_scan_splat_nosink_f32(-0.146362603f));
+    q = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(q, e), ssm_scan_splat_nosink_f32(0.195396289f));
+    q = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(q, e), ssm_scan_splat_nosink_f32(-0.249462306f));
+    q = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(q, e), ssm_scan_splat_nosink_f32(0.333308607f));
+    q = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(q, e), ssm_scan_splat_nosink_f32(-0.499999821f));
+    const HVX_Vector log1p_e = Q6_Vsf_vadd_VsfVsf(e, Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(e, e), q));
+
+    return Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmax_VsfVsf(vx, zero), log1p_e);
+#else
     const HVX_Vector     v20 = hvx_vec_splat_f32(20.0f);
     const HVX_VectorPred gt  = Q6_Q_vcmp_gt_VsfVsf(vx, v20);
     const HVX_Vector     sp  = hvx_vec_log1p_f32(hvx_vec_exp_f32(vx));
     return Q6_V_vmux_QVV(gt, vx, sp);
+#endif
 }
 
 static inline struct htp_ssm_scan_unit ssm_scan_decode_unit(
