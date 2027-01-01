@@ -3707,3 +3707,318 @@ htp_ext_cb_step_plan htp_ext_cont_batch_sched::schedule_step() {
     stats_.total_energy_mj        += plan.est_step_mj;
     return plan;
 }
+
+// -----------------------------------------------------------------------------
+// Phase 29: Layer-Wise Async PCIe/MHI Weight Streaming & Double-Buffered Ping-Pong Prefetch Manager
+// -----------------------------------------------------------------------------
+
+uint64_t htp_ext_weight_stream_prefetch_mgr::wire_bytes_for_format(uint64_t raw_fp16_bytes, htp_ext_ws_wire_fmt fmt) {
+    if (raw_fp16_bytes == 0u) {
+        return 0u;
+    }
+    switch (fmt) {
+        case HTP_EXT_WS_FMT_FP16:   return raw_fp16_bytes;
+        case HTP_EXT_WS_FMT_Q4_0:   return std::max<uint64_t>(1u, (raw_fp16_bytes * 9ULL + 31ULL) / 32ULL);
+        case HTP_EXT_WS_FMT_Q2_0:   return std::max<uint64_t>(1u, (raw_fp16_bytes * 5ULL + 31ULL) / 32ULL);
+        case HTP_EXT_WS_FMT_PTQ1_0: return std::max<uint64_t>(1u, (raw_fp16_bytes + 7ULL) / 8ULL);
+        case HTP_EXT_WS_FMT_COUNT:  break;
+    }
+    return raw_fp16_bytes;
+}
+
+bool htp_ext_weight_stream_prefetch_mgr::valid_fmt(htp_ext_ws_wire_fmt fmt) const {
+    return fmt == HTP_EXT_WS_FMT_FP16 || fmt == HTP_EXT_WS_FMT_Q4_0 ||
+           fmt == HTP_EXT_WS_FMT_Q2_0 || fmt == HTP_EXT_WS_FMT_PTQ1_0;
+}
+
+bool htp_ext_weight_stream_prefetch_mgr::valid_cfg(const htp_ext_ws_config & c) const {
+    return c.enpu_vram_budget_bytes > 0u &&
+           c.soc_vmem_cap_bytes > 0u &&
+           std::isfinite(c.pcie_bw_gbps) && c.pcie_bw_gbps > 0.0 &&
+           std::isfinite(c.soc_lpddr_bw_gbps) && c.soc_lpddr_bw_gbps > 0.0 &&
+           std::isfinite(c.pcie_link_power_w) && c.pcie_link_power_w >= 0.0 &&
+           std::isfinite(c.enpu_compute_power_w) && c.enpu_compute_power_w > 0.0 &&
+           std::isfinite(c.soc_power_budget_w) && c.soc_power_budget_w > 0.0 &&
+           std::isfinite(c.soc_busy_floor_w) && c.soc_busy_floor_w > 0.0 &&
+           std::isfinite(c.skin_limit_c) && c.skin_limit_c >= 25.0 && c.skin_limit_c <= 65.0;
+}
+
+htp_ext_weight_stream_prefetch_mgr::htp_ext_weight_stream_prefetch_mgr(const htp_ext_ws_config & cfg) {
+    if (valid_cfg(cfg)) {
+        cfg_ = cfg;
+    } else {
+        cfg_ = htp_ext_ws_config{};
+    }
+    if (cfg_.soc_vmem_cap_bytes > SOC_HARD_CEILING_BYTES) {
+        cfg_.soc_vmem_cap_bytes = SOC_HARD_CEILING_BYTES;
+    }
+}
+
+void htp_ext_weight_stream_prefetch_mgr::reset() {
+    layers_.clear();
+    enpu_online_     = true;
+    aer_active_      = false;
+    placement_valid_ = false;
+    skin_temp_c_     = 34.0;
+    enpu_res_bytes_  = 0u;
+    enpu_ring_bytes_ = 0u;
+    soc_res_bytes_   = 0u;
+    soc_ring_bytes_  = 0u;
+    stats_           = htp_ext_ws_stats{};
+}
+
+htp_ext_ws_wire_fmt htp_ext_weight_stream_prefetch_mgr::effective_fmt(
+        const htp_ext_ws_layer_desc & d, bool hot_or_busy) const {
+    if (!hot_or_busy || !cfg_.auto_compress_on_hot || d.pin_resident) {
+        return d.wire_fmt;
+    }
+    // Under Orion 42 C skin or 0.8 W busy-rail pressure, step FP16/Q4_0 streamed layers down to Q2_0
+    if (d.wire_fmt == HTP_EXT_WS_FMT_FP16 || d.wire_fmt == HTP_EXT_WS_FMT_Q4_0) {
+        return HTP_EXT_WS_FMT_Q2_0;
+    }
+    return d.wire_fmt;
+}
+
+bool htp_ext_weight_stream_prefetch_mgr::set_device_state(
+        bool enpu_online, double skin_temp_c, double soc_power_budget_w) {
+    if (!std::isfinite(skin_temp_c) || skin_temp_c < -20.0 || skin_temp_c > 115.0 ||
+        !std::isfinite(soc_power_budget_w) || soc_power_budget_w <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    const bool went_offline = (enpu_online_ && !enpu_online);
+    enpu_online_            = enpu_online;
+    skin_temp_c_            = skin_temp_c;
+    cfg_.soc_power_budget_w = soc_power_budget_w;
+    if (went_offline) {
+        aer_active_ = true;
+        stats_.n_aer_failovers++;
+        enpu_res_bytes_  = 0u;
+        enpu_ring_bytes_ = 0u;
+    } else if (enpu_online) {
+        aer_active_ = false;
+    }
+    placement_valid_ = false;
+    return true;
+}
+
+bool htp_ext_weight_stream_prefetch_mgr::register_layer(const htp_ext_ws_layer_desc & desc) {
+    if (desc.raw_fp16_bytes == 0u || !valid_fmt(desc.wire_fmt) ||
+        !std::isfinite(desc.compute_ms_enpu) || desc.compute_ms_enpu <= 0.0 ||
+        !std::isfinite(desc.compute_ms_soc) || desc.compute_ms_soc <= 0.0) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    for (const auto & s : layers_) {
+        if (s.desc.layer_id == desc.layer_id) {
+            stats_.n_invalid_rejects++;
+            return false;
+        }
+    }
+    layer_slot slot;
+    slot.desc        = desc;
+    layers_.push_back(slot);
+    placement_valid_ = false;
+    return true;
+}
+
+bool htp_ext_weight_stream_prefetch_mgr::set_layer_wire_format(uint32_t layer_id, htp_ext_ws_wire_fmt fmt) {
+    if (!valid_fmt(fmt)) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+    for (auto & s : layers_) {
+        if (s.desc.layer_id == layer_id) {
+            s.desc.wire_fmt  = fmt;
+            placement_valid_ = false;
+            return true;
+        }
+    }
+    stats_.n_invalid_rejects++;
+    return false;
+}
+
+bool htp_ext_weight_stream_prefetch_mgr::plan_placement() {
+    if (layers_.empty()) {
+        stats_.n_invalid_rejects++;
+        return false;
+    }
+
+    const bool hot_or_busy = (skin_temp_c_ >= cfg_.skin_limit_c - 2.0) ||
+                             (cfg_.soc_power_budget_w <= cfg_.soc_busy_floor_w);
+    const uint64_t cap = enpu_online_ ? cfg_.enpu_vram_budget_bytes
+                                      : std::min(cfg_.soc_vmem_cap_bytes, SOC_HARD_CEILING_BYTES);
+
+    uint64_t total_all = 0u;
+    uint64_t max_non_pinned = 0u;
+    for (auto & s : layers_) {
+        const uint64_t wb = wire_bytes_for_format(s.desc.raw_fp16_bytes, effective_fmt(s.desc, hot_or_busy));
+        if (wb > UINT64_MAX - total_all) {
+            stats_.n_vmem_rejects++;
+            return false;
+        }
+        total_all += wb;
+        if (!s.desc.pin_resident && wb > max_non_pinned) {
+            max_non_pinned = wb;
+        }
+        s.resident       = false;
+        s.ping_pong_slot = 0u;
+    }
+
+    // Fast path: full model fits resident with zero streaming ring needed
+    if (total_all <= cap) {
+        for (auto & s : layers_) {
+            s.resident = true;
+        }
+        if (enpu_online_) {
+            enpu_res_bytes_  = total_all;
+            enpu_ring_bytes_ = 0u;
+            soc_res_bytes_   = 0u;
+            soc_ring_bytes_  = 0u;
+            if (enpu_res_bytes_ > stats_.peak_enpu_vram_bytes) stats_.peak_enpu_vram_bytes = enpu_res_bytes_;
+        } else {
+            soc_res_bytes_   = total_all;
+            soc_ring_bytes_  = 0u;
+            enpu_res_bytes_  = 0u;
+            enpu_ring_bytes_ = 0u;
+            if (soc_res_bytes_ > stats_.peak_soc_vmem_bytes) stats_.peak_soc_vmem_bytes = soc_res_bytes_;
+        }
+        placement_valid_ = true;
+        return true;
+    }
+
+    // Reserve 2-slot double-buffered ping-pong staging ring for streamed layers
+    if (max_non_pinned == 0u || max_non_pinned > cap / 2ULL) {
+        stats_.n_vmem_rejects++;
+        placement_valid_ = false;
+        return false;
+    }
+    const uint64_t ring_bytes = 2ULL * max_non_pinned;
+    const uint64_t res_cap    = cap - ring_bytes;
+    uint64_t       res_used   = 0u;
+
+    // 1. Place pinned layers first (fail closed if pinned layers + ping-pong ring exceed cap)
+    for (auto & s : layers_) {
+        if (!s.desc.pin_resident) continue;
+        const uint64_t wb = wire_bytes_for_format(s.desc.raw_fp16_bytes, effective_fmt(s.desc, hot_or_busy));
+        if (wb > res_cap || res_used > res_cap - wb) {
+            stats_.n_vmem_rejects++;
+            placement_valid_ = false;
+            return false;
+        }
+        s.resident = true;
+        res_used  += wb;
+    }
+
+    // 2. Pack remaining layers into resident budget; spill overflow into double-buffered ping-pong stream
+    uint8_t next_slot = 0u;
+    for (auto & s : layers_) {
+        if (s.resident) continue;
+        const uint64_t wb = wire_bytes_for_format(s.desc.raw_fp16_bytes, effective_fmt(s.desc, hot_or_busy));
+        if (wb <= res_cap && res_used <= res_cap - wb) {
+            s.resident = true;
+            res_used  += wb;
+        } else {
+            s.resident       = false;
+            s.ping_pong_slot = next_slot;
+            next_slot       ^= 1u;
+        }
+    }
+
+    const uint64_t total_mem = res_used + ring_bytes;
+    if (enpu_online_) {
+        enpu_res_bytes_  = res_used;
+        enpu_ring_bytes_ = ring_bytes;
+        soc_res_bytes_   = 0u;
+        soc_ring_bytes_  = 0u;
+        if (total_mem > stats_.peak_enpu_vram_bytes) stats_.peak_enpu_vram_bytes = total_mem;
+    } else {
+        soc_res_bytes_   = res_used;
+        soc_ring_bytes_  = ring_bytes;
+        enpu_res_bytes_  = 0u;
+        enpu_ring_bytes_ = 0u;
+        if (total_mem > stats_.peak_soc_vmem_bytes) stats_.peak_soc_vmem_bytes = total_mem;
+    }
+    placement_valid_ = true;
+    return true;
+}
+
+uint64_t htp_ext_weight_stream_prefetch_mgr::planned_resident_bytes(bool on_enpu) const {
+    return on_enpu ? enpu_res_bytes_ : soc_res_bytes_;
+}
+
+uint64_t htp_ext_weight_stream_prefetch_mgr::planned_ring_bytes(bool on_enpu) const {
+    return on_enpu ? enpu_ring_bytes_ : soc_ring_bytes_;
+}
+
+htp_ext_ws_step_result htp_ext_weight_stream_prefetch_mgr::execute_token_pass() {
+    htp_ext_ws_step_result res;
+    if (layers_.empty()) {
+        stats_.n_invalid_rejects++;
+        return res;
+    }
+    if (!placement_valid_ && !plan_placement()) {
+        return res;
+    }
+
+    const bool hot_or_busy = (skin_temp_c_ >= cfg_.skin_limit_c - 2.0) ||
+                             (cfg_.soc_power_budget_w <= cfg_.soc_busy_floor_w);
+    res.on_enpu              = enpu_online_;
+    res.aer_failover_active  = aer_active_;
+    res.thermal_paced        = hot_or_busy;
+    res.resident_bytes       = enpu_online_ ? enpu_res_bytes_ : soc_res_bytes_;
+    res.ping_pong_ring_bytes = enpu_online_ ? enpu_ring_bytes_ : soc_ring_bytes_;
+
+    // Effective link/bus bandwidth (thermal pacing scales transfer rate down 25% when skin is hot)
+    const double base_bw_gbps = enpu_online_ ? cfg_.pcie_bw_gbps : cfg_.soc_lpddr_bw_gbps;
+    const double eff_bw_gbps  = hot_or_busy ? (base_bw_gbps * 0.75) : base_bw_gbps;
+    const double bytes_per_ms = eff_bw_gbps * 1.0e6;
+    const double compute_mult = (!enpu_online_ && hot_or_busy) ? 1.35 : 1.0;
+
+    // Ping-pong overlap pipeline: while layer L computes in slot (s), layer L+1 prefetches into slot (s^1)
+    double prev_compute_ms = 0.0;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const auto & s  = layers_[i];
+        const double cm = (enpu_online_ ? s.desc.compute_ms_enpu : s.desc.compute_ms_soc) * compute_mult;
+
+        if (s.resident) {
+            res.n_resident_layers++;
+            res.total_compute_ms += cm;
+            prev_compute_ms       = cm;
+        } else {
+            const uint64_t wb    = wire_bytes_for_format(s.desc.raw_fp16_bytes, effective_fmt(s.desc, hot_or_busy));
+            const double dma_ms  = (double) wb / bytes_per_ms;
+            // Layer 0 cannot overlap with a preceding layer; layers >= 1 overlap with prev_compute_ms
+            const double hidden  = (i > 0u) ? std::min(dma_ms, prev_compute_ms) : 0.0;
+            const double stall   = std::max(0.0, dma_ms - hidden);
+
+            res.n_streamed_layers++;
+            res.total_streamed_bytes += wb;
+            res.total_dma_ms         += dma_ms;
+            res.hidden_dma_ms        += hidden;
+            res.exposed_stall_ms     += stall;
+            res.total_compute_ms     += cm;
+            prev_compute_ms           = cm;
+            stats_.n_streamed_transfers++;
+            stats_.total_wire_bytes  += wb;
+        }
+    }
+
+    res.ok               = true;
+    res.overlap_ratio    = (res.total_dma_ms > 1e-12) ? (res.hidden_dma_ms / res.total_dma_ms) : 1.0;
+    res.token_latency_ms = res.total_compute_ms + res.exposed_stall_ms;
+    res.est_tok_per_sec  = (res.token_latency_ms > 1e-12) ? (1000.0 / res.token_latency_ms) : 0.0;
+
+    const double comp_w = enpu_online_ ? cfg_.enpu_compute_power_w
+                                       : std::min(cfg_.soc_power_budget_w, 2.2);
+    const double link_w = enpu_online_ ? cfg_.pcie_link_power_w : 0.35;
+    res.est_link_mj     = res.total_dma_ms * link_w;
+    res.est_total_mj    = res.token_latency_ms * comp_w + res.est_link_mj;
+
+    stats_.n_tokens_executed++;
+    if (hot_or_busy) {
+        stats_.n_thermal_paced_steps++;
+    }
+    stats_.total_energy_mj += res.est_total_mj;
+    return res;
+}

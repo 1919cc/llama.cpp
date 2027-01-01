@@ -1339,3 +1339,114 @@ private:
     bool                   aer_pending_     = false;
     htp_ext_cb_stats       stats_;
 };
+
+// Phase 29: Layer-Wise Async PCIe/MHI Weight Streaming & Double-Buffered Ping-Pong Prefetch Manager
+// Streams oversized model layers (> eNPU VRAM or <= 3.60 GiB SoC CDSP ceiling) via 2-slot ping-pong staging
+// overlapped with HMX/HVX layer compute, using 2-bit/PTQ1_0 wire compression to hide PCIe stall and cut mJ/tok,
+// with Orion 2.2 W / 0.8 W rail & 42 C skin pacing and automatic PCIe AER failover to SoC quantized streaming.
+enum htp_ext_ws_wire_fmt : uint32_t {
+    HTP_EXT_WS_FMT_FP16   = 0, // 16.0 bpw (1.000x)
+    HTP_EXT_WS_FMT_Q4_0   = 1, // 4.5 bpw  (18 B / 32)
+    HTP_EXT_WS_FMT_Q2_0   = 2, // 2.5 bpw  (10 B / 32)
+    HTP_EXT_WS_FMT_PTQ1_0 = 3, // 2.0 bpw  (packed 5-trit + K-group scales)
+    HTP_EXT_WS_FMT_COUNT  = 4,
+};
+
+struct htp_ext_ws_config {
+    uint64_t enpu_vram_budget_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t soc_vmem_cap_bytes     = 2800ULL * 1024ULL * 1024ULL;
+    double   pcie_bw_gbps           = 13.5;
+    double   soc_lpddr_bw_gbps      = 45.0;
+    double   pcie_link_power_w      = 1.4;
+    double   enpu_compute_power_w   = 3.0;
+    double   soc_power_budget_w     = 2.2;
+    double   soc_busy_floor_w       = 0.8;
+    double   skin_limit_c           = 42.0;
+    bool     auto_compress_on_hot   = true;
+};
+
+struct htp_ext_ws_layer_desc {
+    uint32_t            layer_id        = 0;
+    uint64_t            raw_fp16_bytes  = 0;
+    htp_ext_ws_wire_fmt wire_fmt        = HTP_EXT_WS_FMT_Q4_0;
+    double              compute_ms_enpu = 0.45;
+    double              compute_ms_soc  = 1.10;
+    bool                pin_resident    = false;
+};
+
+struct htp_ext_ws_step_result {
+    bool     ok                    = false;
+    bool     on_enpu               = false;
+    bool     aer_failover_active   = false;
+    bool     thermal_paced         = false;
+    uint32_t n_resident_layers     = 0;
+    uint32_t n_streamed_layers     = 0;
+    uint64_t resident_bytes        = 0;
+    uint64_t ping_pong_ring_bytes  = 0;
+    uint64_t total_streamed_bytes  = 0;
+    double   total_compute_ms      = 0.0;
+    double   total_dma_ms          = 0.0;
+    double   hidden_dma_ms         = 0.0;
+    double   exposed_stall_ms      = 0.0;
+    double   overlap_ratio         = 0.0;
+    double   token_latency_ms      = 0.0;
+    double   est_tok_per_sec       = 0.0;
+    double   est_link_mj           = 0.0;
+    double   est_total_mj          = 0.0;
+};
+
+struct htp_ext_ws_stats {
+    uint64_t n_tokens_executed     = 0;
+    uint64_t n_streamed_transfers  = 0;
+    uint64_t n_thermal_paced_steps = 0;
+    uint64_t n_aer_failovers       = 0;
+    uint64_t n_vmem_rejects        = 0;
+    uint64_t n_invalid_rejects     = 0;
+    uint64_t peak_soc_vmem_bytes   = 0;
+    uint64_t peak_enpu_vram_bytes  = 0;
+    uint64_t total_wire_bytes      = 0;
+    double   total_energy_mj       = 0.0;
+};
+
+class htp_ext_weight_stream_prefetch_mgr {
+public:
+    static constexpr uint64_t SOC_HARD_CEILING_BYTES = 3865470566ULL; // 3.60 GiB CDSP limit
+
+    explicit htp_ext_weight_stream_prefetch_mgr(const htp_ext_ws_config & cfg = htp_ext_ws_config{});
+
+    static uint64_t wire_bytes_for_format(uint64_t raw_fp16_bytes, htp_ext_ws_wire_fmt fmt);
+
+    bool                    set_device_state(bool enpu_online, double skin_temp_c, double soc_power_budget_w);
+    bool                    register_layer(const htp_ext_ws_layer_desc & desc);
+    bool                    set_layer_wire_format(uint32_t layer_id, htp_ext_ws_wire_fmt fmt);
+    bool                    plan_placement();
+    htp_ext_ws_step_result  execute_token_pass();
+    uint32_t                layer_count() const { return (uint32_t) layers_.size(); }
+    uint64_t                planned_resident_bytes(bool on_enpu) const;
+    uint64_t                planned_ring_bytes(bool on_enpu) const;
+    const htp_ext_ws_stats & stats() const { return stats_; }
+    void                    reset();
+
+private:
+    struct layer_slot {
+        htp_ext_ws_layer_desc desc;
+        bool                  resident = false;
+        uint8_t               ping_pong_slot = 0;
+    };
+
+    bool valid_cfg(const htp_ext_ws_config & c) const;
+    bool valid_fmt(htp_ext_ws_wire_fmt fmt) const;
+    htp_ext_ws_wire_fmt effective_fmt(const htp_ext_ws_layer_desc & d, bool hot_or_busy) const;
+
+    htp_ext_ws_config       cfg_;
+    std::vector<layer_slot> layers_;
+    bool                    enpu_online_      = true;
+    bool                    aer_active_       = false;
+    bool                    placement_valid_  = false;
+    double                  skin_temp_c_      = 34.0;
+    uint64_t                enpu_res_bytes_   = 0;
+    uint64_t                enpu_ring_bytes_  = 0;
+    uint64_t                soc_res_bytes_    = 0;
+    uint64_t                soc_ring_bytes_   = 0;
+    htp_ext_ws_stats        stats_;
+};

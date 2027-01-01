@@ -3364,6 +3364,86 @@ static int test_cont_batch_chunked_prefill_defrag_thermal_and_aer() {
     return 0;
 }
 
+// Suite 49: Phase 29 Layer-Wise Async PCIe/MHI Weight Streaming, Ping-Pong Prefetch Overlap, Compression, Thermal & AER
+static int test_weight_stream_prefetch_overlap_thermal_and_aer() {
+    htp_ext_ws_config cfg;
+    cfg.enpu_vram_budget_bytes = 2048ULL * 1024ULL * 1024ULL; // 2 GiB eNPU VRAM slice (forces streaming for 16x 192 MiB Q4)
+    cfg.soc_vmem_cap_bytes     = 1600ULL * 1024ULL * 1024ULL; // 1.6 GiB SoC slice (<= 3.60 GiB hard ceiling)
+    cfg.pcie_bw_gbps           = 13.5;
+    cfg.soc_lpddr_bw_gbps      = 45.0;
+    cfg.pcie_link_power_w      = 1.4;
+    cfg.enpu_compute_power_w   = 3.0;
+    cfg.soc_power_budget_w     = 2.2;
+    cfg.soc_busy_floor_w       = 0.8;
+    cfg.skin_limit_c           = 42.0;
+    cfg.auto_compress_on_hot   = true;
+
+    htp_ext_weight_stream_prefetch_mgr mgr(cfg);
+    // Register 16 layers of 1024 MiB FP16 each (Q4_0 = 288 MiB, Q2_0 = 160 MiB, PTQ1_0 = 128 MiB)
+    for (uint32_t i = 0; i < 16u; ++i) {
+        htp_ext_ws_layer_desc ld;
+        ld.layer_id        = i;
+        ld.raw_fp16_bytes  = 1024ULL * 1024ULL * 1024ULL;
+        ld.wire_fmt        = HTP_EXT_WS_FMT_Q4_0;
+        ld.compute_ms_enpu = 10.5;
+        ld.compute_ms_soc  = 18.0;
+        ld.pin_resident    = (i == 0u || i == 15u);
+        CHECK(mgr.register_layer(ld));
+    }
+
+    // 1. Q4_0 baseline: 16 layers exceed 2 GiB VRAM -> ping-pong ring allocated, partial PCIe stall exposed
+    CHECK(mgr.plan_placement());
+    CHECK(mgr.planned_ring_bytes(true) == 2ULL * htp_ext_weight_stream_prefetch_mgr::wire_bytes_for_format(
+            1024ULL * 1024ULL * 1024ULL, HTP_EXT_WS_FMT_Q4_0));
+    auto r_q4 = mgr.execute_token_pass();
+    CHECK(r_q4.ok && r_q4.on_enpu && !r_q4.aer_failover_active);
+    CHECK(r_q4.n_resident_layers >= 2u && r_q4.n_streamed_layers > 0u);
+    CHECK(r_q4.hidden_dma_ms > 0.0 && r_q4.exposed_stall_ms > 0.0);
+    CHECK(r_q4.resident_bytes + r_q4.ping_pong_ring_bytes <= cfg.enpu_vram_budget_bytes);
+
+    // 2. Switch non-pinned layers to PTQ1_0 (2.0 bpw): cuts streamed bytes >2x, hides ~100% PCIe DMA, lowers mJ/tok & latency
+    for (uint32_t i = 1u; i < 15u; ++i) {
+        CHECK(mgr.set_layer_wire_format(i, HTP_EXT_WS_FMT_PTQ1_0));
+    }
+    auto r_ptq = mgr.execute_token_pass();
+    CHECK(r_ptq.ok && r_ptq.on_enpu);
+    CHECK(r_ptq.overlap_ratio >= 0.99);
+    CHECK(r_ptq.exposed_stall_ms < 1e-6);
+    CHECK(r_ptq.est_tok_per_sec > r_q4.est_tok_per_sec);
+    CHECK(r_ptq.est_total_mj < r_q4.est_total_mj);
+    CHECK(r_ptq.est_link_mj < r_q4.est_link_mj);
+
+    // 3. Orion 42 C thermal & 0.8 W busy-rail auto-compression: Q4_0 non-pinned layers step down to Q2_0
+    for (uint32_t i = 1u; i < 15u; ++i) {
+        CHECK(mgr.set_layer_wire_format(i, HTP_EXT_WS_FMT_Q4_0));
+    }
+    CHECK(mgr.set_device_state(true, 40.5, 0.8));
+    auto r_hot = mgr.execute_token_pass();
+    CHECK(r_hot.ok && r_hot.thermal_paced);
+    CHECK(r_hot.total_streamed_bytes < r_q4.total_streamed_bytes);
+    CHECK(mgr.stats().n_thermal_paced_steps >= 1u);
+
+    // 4. PCIe AER fatal failover: shifts cleanly to SoC-only double-buffered LPDDR5X streaming <= 3.60 GiB cap
+    CHECK(mgr.set_device_state(false, 35.0, 2.2));
+    auto r_aer = mgr.execute_token_pass();
+    CHECK(r_aer.ok && !r_aer.on_enpu && r_aer.aer_failover_active);
+    CHECK(mgr.planned_resident_bytes(true) == 0u && mgr.planned_ring_bytes(true) == 0u);
+    CHECK(r_aer.resident_bytes + r_aer.ping_pong_ring_bytes <= cfg.soc_vmem_cap_bytes);
+    CHECK(r_aer.resident_bytes + r_aer.ping_pong_ring_bytes <= htp_ext_weight_stream_prefetch_mgr::SOC_HARD_CEILING_BYTES);
+    CHECK(mgr.stats().n_aer_failovers == 1u);
+
+    // 5. Fail-closed NaN / duplicate / unknown format / zero-size rejection
+    CHECK(!mgr.set_device_state(false, std::numeric_limits<double>::quiet_NaN(), 2.2));
+    CHECK(!mgr.set_device_state(false, 35.0, 0.0));
+    CHECK(!mgr.register_layer({ 0u, 1024u, HTP_EXT_WS_FMT_Q4_0, 1.0, 1.0, false })); // duplicate layer_id
+    CHECK(!mgr.register_layer({ 99u, 0u, HTP_EXT_WS_FMT_Q4_0, 1.0, 1.0, false }));   // zero bytes
+    CHECK(!mgr.set_layer_wire_format(999u, HTP_EXT_WS_FMT_Q2_0));                    // unknown layer_id
+    CHECK(!mgr.set_layer_wire_format(1u, HTP_EXT_WS_FMT_COUNT));                     // invalid enum sentinel
+    CHECK(mgr.stats().n_invalid_rejects == 6u);
+    CHECK(mgr.stats().peak_soc_vmem_bytes <= htp_ext_weight_stream_prefetch_mgr::SOC_HARD_CEILING_BYTES);
+    return 0;
+}
+
 int main() {
     if (test_discover_and_profiles() != 0) return 1;
     if (test_vram_allocator_64bit() != 0) return 1;
@@ -3413,6 +3493,7 @@ int main() {
     if (test_ring_attention_kv_shard_overlap_thermal_and_aer_heal() != 0) return 1;
     if (test_vc_qos_arbiter_preemption_thermal_and_aer() != 0) return 1;
     if (test_cont_batch_chunked_prefill_defrag_thermal_and_aer() != 0) return 1;
-    std::printf("test-hexagon-ext-npu: ALL 48 SUITES PASSED\n");
+    if (test_weight_stream_prefetch_overlap_thermal_and_aer() != 0) return 1;
+    std::printf("test-hexagon-ext-npu: ALL 49 SUITES PASSED\n");
     return 0;
 }
